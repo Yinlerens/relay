@@ -957,13 +957,47 @@ enum ZzzStyle {
         return "Lv.\(skill.level)"
     }
 
+    private static let iconMapLabels: [(String, String)] = [
+        ("<IconMap:Icon_Normal>", "[普攻]"),
+        ("<IconMap:Icon_SpecialReady>", "[强化特殊技]"),
+        ("<IconMap:Icon_Special>", "[特殊技]"),
+        ("<IconMap:Icon_Evade>", "[闪避]"),
+        ("<IconMap:Icon_UltimateReady>", "[终结技]"),
+        ("<IconMap:Icon_Ultimate>", "[终结技]"),
+        ("<IconMap:Icon_SwitchNext>", "[切换角色]"),
+        ("<IconMap:Icon_SwitchPrev>", "[切换角色]"),
+        ("<IconMap:Icon_Switch>", "[切换角色]"),
+        ("<IconMap:Icon_Assist>", "[支援技]"),
+        ("<IconMap:Icon_Support>", "[支援技]"),
+        ("<IconMap:Icon_Core>", "[核心技]"),
+        ("<IconMap:Icon_JoyStick>", "[方向键]"),
+        ("<IconMap:Icon_Move>", "[方向键]"),
+        ("<IconMap:Icon_Space>", "[冲刺]"),
+    ]
+
     static func stripGameTags(_ raw: String) -> String {
         var out = raw
-            .replacingOccurrences(of: #"\\n"#, with: "\n")
-            .replacingOccurrences(of: #"<color=[^>]+>"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: "</color>", with: "")
-            .replacingOccurrences(of: "<b>", with: "")
-            .replacingOccurrences(of: "</b>", with: "")
+            .replacingOccurrences(of: #"\r\n"#, with: "\n")
+            .replacingOccurrences(of: #"\n"#, with: "\n")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+
+        for (token, label) in iconMapLabels {
+            out = out.replacingOccurrences(of: token, with: label, options: .caseInsensitive)
+        }
+
+        out = out
+            .replacingOccurrences(of: #"<IconMap:[^>]+>"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"<\/?[A-Za-z][^>]*>"#, with: "", options: .regularExpression)
+
+        let lines = out
+            .components(separatedBy: "\n")
+            .map { line in
+                line
+                    .replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+            }
+        out = lines.joined(separator: "\n")
         out = out.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }

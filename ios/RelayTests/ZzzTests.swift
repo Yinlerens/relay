@@ -136,6 +136,12 @@ final class ZzzTests: XCTestCase {
         XCTAssertEqual(ZzzStyle.formatSkillLevel(detail.skills[1]), "F")
     }
 
+    func testStripGameTagsHandlesNewlinesIconMapAndMarkup() {
+        let raw = "长按 <IconMap:Icon_Normal> 发动：\\n快速攻击；\\n点按 <IconMap:Icon_SpecialReady> 或 <IconMap:Icon_Evade> 接招 <IconMap:Icon_Custom>，当生命值 < 50% 时触发<color=#FF0000><b>暴击</b></color>。"
+        let expected = "长按 [普攻] 发动：\n快速攻击；\n点按 [强化特殊技] 或 [闪避] 接招 ，当生命值 < 50% 时触发暴击。"
+        XCTAssertEqual(ZzzStyle.stripGameTags(raw), expected)
+    }
+
     // MARK: - Disc Scorer (Official & Fallback)
 
     func testDiscScorerOfficialAndFallback() {

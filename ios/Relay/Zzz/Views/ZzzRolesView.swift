@@ -10,7 +10,7 @@ struct ZzzRolesView: View {
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 10), count: 4)
 
     private var displayedAgents: [ZzzAgentBasic] {
-        Array(zzz.snapshot.agents.reversed())
+        zzz.snapshot.agents
     }
 
     var body: some View {
@@ -152,15 +152,8 @@ private struct AgentAvatarTile: View {
         let elColor = ZzzStyle.elementColor(elementType: agent.elementType, subElementType: agent.subElementType)
         let rarColor = ZzzStyle.rarityColor(agent.rarity)
 
-        ZStack(alignment: .topTrailing) {
-            ZzzRemoteImage(
-                urlString: agent.avatarUrl,
-                fallbackText: agent.name,
-                tint: elColor,
-                contentMode: .fill
-            )
-            .frame(maxWidth: .infinity)
-            .aspectRatio(1, contentMode: .fill)
+        Color.clear
+            .aspectRatio(1, contentMode: .fit)
             .background(
                 LinearGradient(
                     colors: [elColor.opacity(0.24), Palette.surfaceRaised],
@@ -168,6 +161,15 @@ private struct AgentAvatarTile: View {
                     endPoint: .bottom
                 )
             )
+            .overlay {
+                ZzzRemoteImage(
+                    urlString: agent.avatarUrl,
+                    fallbackText: agent.name,
+                    tint: elColor,
+                    contentMode: .fill
+                )
+            }
+            .clipped()
             .overlay(alignment: .bottom) {
                 LinearGradient(
                     colors: [.clear, Color.black.opacity(0.68)],
@@ -197,29 +199,29 @@ private struct AgentAvatarTile: View {
                 .padding(.horizontal, 6)
                 .padding(.bottom, 5)
             }
+            .overlay(alignment: .topTrailing) {
+                Text("\(agent.rank)影")
+                    .font(.system(size: 10, weight: .bold))
+                    .monospacedDigit()
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(rankBadgeColor(rank: agent.rank, elColor: elColor))
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .stroke(Color.white.opacity(0.32), lineWidth: 0.5)
+                    )
+                    .padding(4.5)
+            }
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .stroke(agent.rarity.uppercased() == "S" ? rarColor.opacity(0.55) : Palette.hairline, lineWidth: 0.9)
             )
-
-            Text("\(agent.rank)影")
-                .font(.system(size: 10, weight: .bold))
-                .monospacedDigit()
-                .foregroundStyle(.white)
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 2)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(rankBadgeColor(rank: agent.rank, elColor: elColor))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .stroke(Color.white.opacity(0.32), lineWidth: 0.5)
-                )
-                .padding(4.5)
-        }
-        .accessibilityLabel("\(agent.name)，\(agent.rank)影，\(agent.level)级")
+            .accessibilityLabel("\(agent.name)，\(agent.rank)影，\(agent.level)级")
     }
 
     private func rankBadgeColor(rank: Int, elColor: Color) -> Color {

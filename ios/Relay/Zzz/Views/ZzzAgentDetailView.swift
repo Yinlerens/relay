@@ -109,9 +109,13 @@ struct ZzzAgentDetailView: View {
 
         return VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 14) {
-                ZzzRemoteImage(urlString: artUrl, fallbackText: detail.name, tint: tint, contentMode: .fill)
+                Color.clear
                     .frame(width: 86, height: 106)
                     .background(tint.opacity(0.12))
+                    .overlay {
+                        ZzzRemoteImage(urlString: artUrl, fallbackText: detail.name, tint: tint, contentMode: .fill)
+                    }
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -300,11 +304,13 @@ struct ZzzAgentDetailView: View {
                     Spacer(minLength: 0)
                 }
 
+                let cleanedTitle = ZzzStyle.stripGameTags(w.talentTitle)
                 let cleanedContent = ZzzStyle.stripGameTags(w.talentContent)
                 if !cleanedContent.isEmpty {
-                    DisclosureGroup(w.talentTitle.isEmpty ? "音擎效果说明" : w.talentTitle) {
+                    DisclosureGroup(cleanedTitle.isEmpty ? "音擎效果说明" : cleanedTitle) {
                         Text(cleanedContent)
                             .font(.system(size: 12.5))
+                            .lineSpacing(3)
                             .foregroundStyle(Palette.textSecondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.top, 6)
@@ -354,11 +360,13 @@ struct ZzzAgentDetailView: View {
                                     if !s.desc1.isEmpty {
                                         Text("2件套：\(ZzzStyle.stripGameTags(s.desc1))")
                                             .font(.system(size: 11.5))
+                                            .lineSpacing(3)
                                             .foregroundStyle(Palette.textSecondary)
                                     }
                                     if s.activeBonus >= 4 && !s.desc2.isEmpty {
                                         Text("4件套：\(ZzzStyle.stripGameTags(s.desc2))")
                                             .font(.system(size: 11.5))
+                                            .lineSpacing(3)
                                             .foregroundStyle(Palette.textSecondary)
                                     }
                                 }
@@ -802,13 +810,15 @@ struct ZzzAgentDetailView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array(sk.items.enumerated()), id: \.offset) { _, item in
                         VStack(alignment: .leading, spacing: 2) {
-                            if !item.title.isEmpty {
-                                Text(item.title)
+                            let cleanTitle = ZzzStyle.stripGameTags(item.title)
+                            if !cleanTitle.isEmpty {
+                                Text(cleanTitle)
                                     .font(.system(size: 12.5, weight: .semibold))
                                     .foregroundStyle(Palette.textPrimary)
                             }
                             Text(ZzzStyle.stripGameTags(item.text))
                                 .font(.system(size: 12))
+                                .lineSpacing(3)
                                 .foregroundStyle(Palette.textSecondary)
                         }
                     }
@@ -872,10 +882,11 @@ struct ZzzAgentDetailView: View {
             if let pos = selectedMindscapePos,
                let ms = sortedRanks.first(where: { $0.pos == pos }) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("\(ms.pos)影 · \(ms.name)（\(ms.isUnlocked ? "已解锁" : "未解锁")）")
+                    Text("\(ms.pos)影 · \(ZzzStyle.stripGameTags(ms.name))（\(ms.isUnlocked ? "已解锁" : "未解锁")）")
                         .font(.system(size: 13, weight: .semibold))
                     Text(ZzzStyle.stripGameTags(ms.desc))
                         .font(.system(size: 12))
+                        .lineSpacing(3)
                         .foregroundStyle(Palette.textSecondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
