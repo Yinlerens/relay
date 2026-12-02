@@ -48,6 +48,24 @@ export interface WuwaResonatorHistoryEntry {
   detail: Record<string, unknown> | null;
 }
 
+export interface ZzzAgentHistoryEntry {
+  id: number;
+  gameRoleId: string;
+  agentId: number;
+  fingerprint: string;
+  recordedAt: string;
+  level: number;
+  rank: number;
+  weaponName: string;
+  weaponLevel: number;
+  weaponStar: number;
+  validHits: number;
+  equipRating: string;
+  properties: unknown[];
+  discs: unknown[];
+  detail: Record<string, unknown> | null;
+}
+
 function parseIsoTimestampMs(raw: string): number {
   const trimmed = String(raw || "").trim();
   if (!trimmed) return Number.NaN;
@@ -271,6 +289,27 @@ export class RelayDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_wuwa_hist_role_res
       ON wuwa_resonator_history(game_role_id, resonator_id, recorded_at DESC, id DESC);
+
+      CREATE TABLE IF NOT EXISTS zzz_agent_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        game_role_id TEXT NOT NULL,
+        agent_id INTEGER NOT NULL,
+        fingerprint TEXT NOT NULL,
+        recorded_at TEXT NOT NULL,
+        level INTEGER NOT NULL,
+        rank INTEGER NOT NULL DEFAULT 0,
+        weapon_name TEXT NOT NULL DEFAULT '',
+        weapon_level INTEGER NOT NULL DEFAULT 0,
+        weapon_star INTEGER NOT NULL DEFAULT 0,
+        valid_hits INTEGER NOT NULL DEFAULT 0,
+        equip_rating TEXT NOT NULL DEFAULT '',
+        properties_json TEXT NOT NULL DEFAULT '[]',
+        discs_json TEXT NOT NULL DEFAULT '[]',
+        detail_json TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_zzz_hist_role_agent
+      ON zzz_agent_history(game_role_id, agent_id, recorded_at DESC, id DESC);
     `);
 
     // Idempotent column migration on existing sessions table
@@ -1352,6 +1391,179 @@ export class RelayDatabase {
 
     const countRow = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM wuwa_resonator_history")
+      .get() as { cnt?: number };
+    return { added: netAdded, total: Number(countRow?.cnt || 0) };
+  }
+
+  // MARK: - Zenless Zone Zero (绝区零) History Sync
+
+  private mapZzzHistory(row: Record<string, unknown>): ZzzAgentHistoryEntry {
+    const detail = row.detail_json
+      ? safeJson<Record<string, unknown> | null>(row.detail_json, null)
+      : null;
+    return {
+      id: Number(row.id),
+      gameRoleId: String(row.game_role_id),
+      agentId: Number(row.agent_id),
+      fingerprint: String(row.fingerprint),
+      recordedAt: String(row.recorded_at),
+      level: Number(row.level),
+      rank: Number(row.rank || 0),
+      weaponName: String(row.weapon_name || ""),
+      weaponLevel: Number(row.weapon_level || 0),
+      weaponStar: Number(row.weapon_star || 0),
+      validHits: Number(row.valid_hits || 0),
+      equipRating: String(row.equip_rating || ""),
+      properties: safeJson<unknown[]>(row.properties_json, []),
+      discs: safeJson<unknown[]>(row.discs_json, []),
+      detail,
+    };
+  }
+
+  listZzzAgentHistory(gameRoleId?: string): ZzzAgentHistoryEntry[] {
+    const trimmed = gameRoleId?.trim();
+    const rows = trimmed
+      ? (this.db
+          .prepare(
+            "SELECT * FROM zzz_agent_history WHERE game_role_id = ? ORDER BY recorded_at DESC, id DESC"
+          )
+          .all(trimmed) as Record<string, unknown>[])
+      : (this.db
+          .prepare("SELECT * FROM zzz_agent_history ORDER BY recorded_at DESC, id DESC")
+          .all() as Record<string, unknown>[]);
+    return rows
+      .map((row) => this.mapZzzHistory(row))
+      .sort((a, b) => compareRecordedAtAsc(b.recordedAt, a.recordedAt) || b.id - a.id);
+  }
+
+  mergeZzzAgentHistory(entries: ZzzAgentHistoryEntry[]): {
+    added: number;
+    total: number;
+  } {
+    if (entries.length === 0) {
+      const countRow = this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM zzz_agent_history")
+        .get() as { cnt?: number };
+      return { added: 0, total: Number(countRow?.cnt || 0) };
+    }
+
+    const groups = new Map<
+      string,
+      { gameRoleId: string; agentId: number; items: ZzzAgentHistoryEntry[] }
+    >();
+    for (const raw of entries) {
+      if (!raw || !raw.gameRoleId || !raw.agentId || !raw.fingerprint || !raw.recordedAt) continue;
+      const gameRoleId = String(raw.gameRoleId).trim();
+      const agentId = Math.trunc(Number(raw.agentId));
+      if (!gameRoleId || !Number.isFinite(agentId) || agentId <= 0) continue;
+      const key = `${gameRoleId}::${agentId}`;
+      const existingGroup = groups.get(key);
+      const detailWeapon = raw.detail?.weapon as Record<string, unknown> | undefined;
+      const normalized: ZzzAgentHistoryEntry = {
+        id: Math.trunc(Number(raw.id || 0)),
+        gameRoleId,
+        agentId,
+        fingerprint: String(raw.fingerprint),
+        recordedAt: String(raw.recordedAt),
+        level: Math.trunc(Number(raw.level || 0)),
+        rank: Math.trunc(Number(raw.rank || 0)),
+        weaponName: String(raw.weaponName || detailWeapon?.name || ""),
+        weaponLevel:
+          Math.trunc(Number(raw.weaponLevel || 0)) ||
+          Math.trunc(Number(detailWeapon?.level || 0)),
+        weaponStar:
+          Math.trunc(Number(raw.weaponStar || 0)) ||
+          Math.trunc(Number(detailWeapon?.star || 0)),
+        validHits: Math.trunc(Number(raw.validHits || 0)),
+        equipRating: String(raw.equipRating || ""),
+        properties: Array.isArray(raw.properties) ? raw.properties : [],
+        discs: Array.isArray(raw.discs) ? raw.discs : [],
+        detail: raw.detail && typeof raw.detail === "object" ? raw.detail : null,
+      };
+      if (existingGroup) {
+        existingGroup.items.push(normalized);
+      } else {
+        groups.set(key, { gameRoleId, agentId, items: [normalized] });
+      }
+    }
+
+    const selectGroupStmt = this.db.prepare(
+      "SELECT * FROM zzz_agent_history WHERE game_role_id = ? AND agent_id = ?"
+    );
+    const deleteGroupStmt = this.db.prepare(
+      "DELETE FROM zzz_agent_history WHERE game_role_id = ? AND agent_id = ?"
+    );
+    const insertRowStmt = this.db.prepare(
+      `INSERT INTO zzz_agent_history (
+        game_role_id, agent_id, fingerprint, recorded_at,
+        level, rank, weapon_name, weapon_level, weapon_star,
+        valid_hits, equip_rating, properties_json, discs_json, detail_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    let netAdded = 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const group of groups.values()) {
+        const existingRows = (
+          selectGroupStmt.all(group.gameRoleId, group.agentId) as Record<string, unknown>[]
+        ).map((row) => this.mapZzzHistory(row));
+
+        const combined = [...existingRows, ...group.items].sort((a, b) =>
+          compareRecordedAtAsc(a.recordedAt, b.recordedAt)
+        );
+
+        const folded: ZzzAgentHistoryEntry[] = [];
+        for (const item of combined) {
+          const prev = folded[folded.length - 1];
+          if (prev && prev.fingerprint === item.fingerprint) {
+            folded[folded.length - 1] = {
+              ...prev,
+              detail: prev.detail ?? item.detail,
+              properties: prev.properties.length > 0 ? prev.properties : item.properties,
+              discs: prev.discs.length > 0 ? prev.discs : item.discs,
+              weaponName: prev.weaponName || item.weaponName,
+              weaponLevel: prev.weaponLevel || item.weaponLevel,
+              weaponStar: prev.weaponStar || item.weaponStar,
+              validHits: prev.validHits || item.validHits,
+              equipRating: prev.equipRating || item.equipRating,
+            };
+          } else {
+            folded.push(item);
+          }
+        }
+
+        const capped = folded.slice(-50);
+        netAdded += Math.max(0, capped.length - existingRows.length);
+
+        deleteGroupStmt.run(group.gameRoleId, group.agentId);
+        for (const item of capped) {
+          insertRowStmt.run(
+            item.gameRoleId,
+            item.agentId,
+            item.fingerprint,
+            item.recordedAt,
+            item.level,
+            item.rank,
+            item.weaponName,
+            item.weaponLevel,
+            item.weaponStar,
+            item.validHits,
+            item.equipRating,
+            JSON.stringify(item.properties),
+            JSON.stringify(item.discs),
+            item.detail ? JSON.stringify(item.detail) : null
+          );
+        }
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+
+    const countRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM zzz_agent_history")
       .get() as { cnt?: number };
     return { added: netAdded, total: Number(countRow?.cnt || 0) };
   }

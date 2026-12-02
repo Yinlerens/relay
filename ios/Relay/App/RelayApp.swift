@@ -5,6 +5,7 @@ import UIKit
 struct RelayApp: App {
     @State private var store = AppStore()
     @State private var wuwaStore = WuwaStore()
+    @State private var zzzStore = ZzzStore()
     @AppStorage(SettingsKey.appearance) private var appearance: AppearanceMode = .system
 
     init() {
@@ -24,11 +25,16 @@ struct RelayApp: App {
             RootView()
                 .environment(store)
                 .environment(wuwaStore)
+                .environment(zzzStore)
                 .onAppear {
                     appearance.applyToWindows()
                     NotificationManager.shared.configure()
                     wuwaStore.relayAPIProvider = { [weak store] in store?.api }
                     wuwaStore.onBanner = { [weak store] message, isError in
+                        store?.showBanner(message, isError: isError)
+                    }
+                    zzzStore.relayAPIProvider = { [weak store] in store?.api }
+                    zzzStore.onBanner = { [weak store] message, isError in
                         store?.showBanner(message, isError: isError)
                     }
                 }
@@ -45,6 +51,7 @@ struct RelayApp: App {
 struct RootView: View {
     @Environment(AppStore.self) private var store
     @Environment(WuwaStore.self) private var wuwaStore
+    @Environment(ZzzStore.self) private var zzzStore
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -79,6 +86,9 @@ struct RootView: View {
                 await store.start()
                 if wuwaStore.hasBootstrapped {
                     await wuwaStore.syncFromRelayServer()
+                }
+                if zzzStore.hasBootstrapped {
+                    await zzzStore.syncFromRelayServer()
                 }
             }
         }

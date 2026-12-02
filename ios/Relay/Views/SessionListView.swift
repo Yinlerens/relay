@@ -16,6 +16,7 @@ enum AgentFilter: Hashable {
 struct SessionListView: View {
     @Environment(AppStore.self) private var store
     @Environment(WuwaStore.self) private var wuwaStore
+    @Environment(ZzzStore.self) private var zzzStore
     @State private var agentPath = NavigationPath()
     @State private var tavernPath = NavigationPath()
     @State private var sessionTrail: [String] = []
@@ -84,6 +85,14 @@ struct SessionListView: View {
         ].filter { !$0.sessions.isEmpty }
     }
 
+    private var tabTintColor: Color? {
+        switch store.homeSection {
+        case .tavern: return TavernTheme.tint
+        case .zzz: return ZzzStyle.accent
+        case .agent, .wuwa: return nil
+        }
+    }
+
     var body: some View {
         @Bindable var bindableStore = store
 
@@ -99,15 +108,21 @@ struct SessionListView: View {
             Tab("鸣潮", systemImage: "waveform.circle.fill", value: HomeSection.wuwa) {
                 WuwaRootView(showSettings: $showSettings)
             }
+
+            Tab("绝区零", systemImage: "opticaldisc.fill", value: HomeSection.zzz) {
+                ZzzRootView(showSettings: $showSettings)
+            }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
-        .tint(store.homeSection == .tavern ? TavernTheme.tint : nil)
+        .tint(tabTintColor)
         .onChange(of: store.homeSection) { _, newSection in
             Haptics.selection()
             if newSection == .tavern && store.tavernStatus == nil {
                 Task { await store.loadTavernOverview() }
             } else if newSection == .wuwa {
                 Task { await wuwaStore.bootstrapIfNeeded() }
+            } else if newSection == .zzz {
+                Task { await zzzStore.bootstrapIfNeeded() }
             }
         }
         .sheet(isPresented: $showSettings) {

@@ -13,6 +13,7 @@ import { registerSwarmRoutes } from "./routes/swarms.js";
 import { registerTavernRoutes } from "./routes/tavern.js";
 import { registerUploadRoutes } from "./routes/uploads.js";
 import { registerWuwaRoutes } from "./routes/wuwa.js";
+import { registerZzzRoutes } from "./routes/zzz.js";
 import { SwarmManager } from "./swarm/manager.js";
 import { registerSwarmMcpRoutes } from "./swarm/mcp.js";
 import { TavernBridge } from "./tavern/bridge.js";
@@ -98,6 +99,7 @@ export async function createRelayServer(
   registerSwarmMcpRoutes(app, swarmManager);
   registerTavernRoutes(app, config, tavernBridge);
   registerWuwaRoutes(app, db);
+  registerZzzRoutes(app, db);
 
   app.get("/ws", { websocket: true }, (socket) => {
     const unsubscribe = manager.subscribe((ev) => {

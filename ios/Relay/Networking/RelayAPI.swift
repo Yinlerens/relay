@@ -578,4 +578,26 @@ struct RelayAPI: Sendable {
         )
         return try await send(request, as: WuwaSyncPushResponse.self)
     }
+
+    // MARK: Zenless Zone Zero (绝区零) History Sync endpoints
+
+    func fetchZzzSync(gameRoleId: String? = nil) async throws -> ZzzSyncPayload {
+        var request = authorizedRequest("/api/zzz/sync")
+        request.timeoutInterval = 45
+        if let gameRoleId, !gameRoleId.isEmpty,
+           let base = request.url,
+           var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) {
+            comps.queryItems = [URLQueryItem(name: "gameRoleId", value: gameRoleId)]
+            request.url = comps.url ?? base
+        }
+        return try await send(request, as: ZzzSyncPayload.self)
+    }
+
+    func pushZzzSync(histories: [ZzzAgentHistoryEntry]) async throws -> ZzzSyncPushResponse {
+        var request = authorizedRequest("/api/zzz/sync", method: "POST")
+        request.timeoutInterval = 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(ZzzSyncPushRequest(histories: histories))
+        return try await send(request, as: ZzzSyncPushResponse.self)
+    }
 }

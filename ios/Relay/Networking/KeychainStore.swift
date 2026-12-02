@@ -10,6 +10,9 @@ enum KeychainStore {
         case bearerToken
         case kuroSession
         case kuroDeviceId
+        case zzzSession
+        case zzzDeviceId
+        case zzzDeviceFp
     }
 
     static func string(for key: Key) -> String? {
