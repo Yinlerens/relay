@@ -197,6 +197,12 @@ final class ZzzTests: XCTestCase {
         XCTAssertEqual(officialScore.discs.first?.validHits, 4)
         XCTAssertEqual(officialScore.discs.first?.allHit, true)
 
+        XCTAssertEqual(ZzzDiscScorer.mapOfficialRating("ER_SS"), "SS")
+        XCTAssertEqual(ZzzDiscScorer.mapOfficialRating("ER_SSS"), "SSS")
+        XCTAssertEqual(ZzzDiscScorer.mapOfficialRating("ER_SS_PLUS"), "SS+")
+        XCTAssertNotEqual(ZzzStyle.gradeColor("SS"), Palette.textSecondary)
+        XCTAssertNotEqual(ZzzStyle.gradeColor("SSS"), Palette.textSecondary)
+
         // Fallback without official plan & with valid=false flags (uses profession=1 Attack rule)
         let unflaggedDiscs = discs.map { d in
             ZzzDriveDisc(

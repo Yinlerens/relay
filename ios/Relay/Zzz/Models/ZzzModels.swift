@@ -925,12 +925,23 @@ enum ZzzStyle {
     }
 
     static func gradeColor(_ grade: String) -> Color {
-        switch grade.uppercased() {
-        case "S+": return Color.adaptive(light: 0xC43248, dark: 0xFF6E7F)
-        case "S": return Color.adaptive(light: 0xBA7206, dark: 0xF7B838)
-        case "A": return Color.adaptive(light: 0x7A47B8, dark: 0xBA82FF)
-        case "B": return Color.adaptive(light: 0x227BB5, dark: 0x5EC0FF)
-        default: return Palette.textSecondary
+        let g = grade.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        switch g {
+        case "SSS", "SSS+", "ACE", "MAX":
+            return Color.adaptive(light: 0xB81D38, dark: 0xFF5270)
+        case "SS+", "SS", "S+":
+            return Color.adaptive(light: 0xD1364B, dark: 0xFF7082)
+        case "S":
+            return Color.adaptive(light: 0xBA7206, dark: 0xF7B838)
+        case "A":
+            return Color.adaptive(light: 0x7A47B8, dark: 0xBA82FF)
+        case "B":
+            return Color.adaptive(light: 0x227BB5, dark: 0x5EC0FF)
+        default:
+            if g.hasPrefix("S") {
+                return Color.adaptive(light: 0xD1364B, dark: 0xFF7082)
+            }
+            return Palette.textSecondary
         }
     }
 

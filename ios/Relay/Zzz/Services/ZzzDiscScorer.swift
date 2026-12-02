@@ -7,6 +7,10 @@ enum ZzzDiscScorer {
         let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !upper.isEmpty else { return "" }
         switch upper {
+        case "ER_SSS+", "ER_SSS_PLUS", "SSS+": return "SSS+"
+        case "ER_SSS", "SSS": return "SSS"
+        case "ER_SS+", "ER_SS_PLUS", "SS+": return "SS+"
+        case "ER_SS", "SS": return "SS"
         case "ER_S+", "ER_S_PLUS", "ER_SP", "S+": return "S+"
         case "ER_S", "S": return "S"
         case "ER_A", "A": return "A"
@@ -67,7 +71,8 @@ enum ZzzDiscScorer {
 
     static func overallGrade(totalValidHits: Int) -> String {
         switch totalValidHits {
-        case 34...: return "S+"
+        case 36...: return "SSS"
+        case 32...: return "SS"
         case 28...: return "S"
         case 22...: return "A"
         case 15...: return "B"
