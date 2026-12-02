@@ -144,22 +144,26 @@ final class ZzzTests: XCTestCase {
 
         let discs = [
             ZzzDriveDisc(
-                id: 1, slot: 1, suit: suitA,
+                id: 1,
                 subProperties: [
                     ZzzEquipProperty(propertyName: "暴击率", propertyId: 20103, base: "4.8%", level: 2, valid: true),
                     ZzzEquipProperty(propertyName: "暴击伤害", propertyId: 21103, base: "9.6%", level: 2, valid: true),
-                ]
+                ],
+                suit: suitA,
+                slot: 1
             ),
             ZzzDriveDisc(
-                id: 2, slot: 2, suit: suitA,
+                id: 2,
                 subProperties: [
                     ZzzEquipProperty(propertyName: "攻击力", propertyId: 12102, base: "6%", level: 2, valid: false),
-                ]
+                ],
+                suit: suitA,
+                slot: 2
             ),
-            ZzzDriveDisc(id: 3, slot: 3, suit: suitA),
-            ZzzDriveDisc(id: 4, slot: 4, suit: suitA),
-            ZzzDriveDisc(id: 5, slot: 5, suit: suitB),
-            ZzzDriveDisc(id: 6, slot: 6, suit: suitB),
+            ZzzDriveDisc(id: 3, suit: suitA, slot: 3),
+            ZzzDriveDisc(id: 4, suit: suitA, slot: 4),
+            ZzzDriveDisc(id: 5, suit: suitB, slot: 5),
+            ZzzDriveDisc(id: 6, suit: suitB, slot: 6),
         ]
 
         let officialPlan = ZzzEquipPlanInfo(
@@ -191,11 +195,11 @@ final class ZzzTests: XCTestCase {
         let unflaggedDiscs = discs.map { d in
             ZzzDriveDisc(
                 id: d.id,
-                slot: d.slot,
-                suit: d.suit,
                 subProperties: d.subProperties.map {
                     ZzzEquipProperty(propertyName: $0.propertyName, propertyId: $0.propertyId, base: $0.base, level: $0.level, valid: false)
-                }
+                },
+                suit: d.suit,
+                slot: d.slot
             )
         }
         let fallbackDetail = ZzzAgentDetail(id: 1021, name: "艾莲", profession: 1, discs: unflaggedDiscs, equipPlanInfo: nil)
@@ -212,16 +216,18 @@ final class ZzzTests: XCTestCase {
         let storage = ZzzStorage(directory: tmp)
 
         let discA = ZzzDriveDisc(
-            id: 11, slot: 4,
-            suit: ZzzEquipSuit(suitId: 31000, name: "啄木鸟电音"),
+            id: 11,
+            subProperties: [ZzzEquipProperty(propertyName: "暴击率", propertyId: 20103, base: "7.2%", level: 3, valid: true)],
             mainProperties: [ZzzEquipProperty(propertyName: "暴击伤害", propertyId: 21103, base: "48%")],
-            subProperties: [ZzzEquipProperty(propertyName: "暴击率", propertyId: 20103, base: "7.2%", level: 3, valid: true)]
+            suit: ZzzEquipSuit(suitId: 31000, name: "啄木鸟电音"),
+            slot: 4
         )
         let discB = ZzzDriveDisc(
-            id: 22, slot: 4,
-            suit: ZzzEquipSuit(suitId: 31000, name: "啄木鸟电音"),
+            id: 22,
+            subProperties: [ZzzEquipProperty(propertyName: "暴击伤害", propertyId: 21103, base: "19.2%", level: 4, valid: true)],
             mainProperties: [ZzzEquipProperty(propertyName: "暴击率", propertyId: 20103, base: "24%")],
-            subProperties: [ZzzEquipProperty(propertyName: "暴击伤害", propertyId: 21103, base: "19.2%", level: 4, valid: true)]
+            suit: ZzzEquipSuit(suitId: 31000, name: "啄木鸟电音"),
+            slot: 4
         )
 
         let detailA = ZzzAgentDetail(

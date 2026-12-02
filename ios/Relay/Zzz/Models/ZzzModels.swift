@@ -755,7 +755,7 @@ struct ZzzAgentDetail: Codable, Hashable, Sendable {
 
 // MARK: - Scoring & History
 
-enum ZzzScoreSource: String, Codable, Sendable {
+enum ZzzScoreSource: String, Codable, Equatable, Hashable, Sendable {
     case official
     case cachedRule
     case fallback
