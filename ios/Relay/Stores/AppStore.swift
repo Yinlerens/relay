@@ -101,6 +101,7 @@ final class AppStore {
     @ObservationIgnored var latestChatByChar: [Int: String] = [:]
     @ObservationIgnored var latestChatHydrated = false
     @ObservationIgnored var lastNotifiedTavernErrorId: String? = nil
+    @ObservationIgnored var tavernSelectSeq: Int = 0
     @ObservationIgnored var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored var draftsSaveTask: Task<Void, Never>? = nil
 

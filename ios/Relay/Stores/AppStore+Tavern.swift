@@ -190,6 +190,20 @@ extension AppStore {
         TavernStateMerger.merge(incoming: incoming, existing: existing, isReset: isReset)
     }
 
+    private func syncTavernStatusIntoState(_ status: TavernStatus) {
+        tavernStatus = status
+        syncGenerationError(from: status, notifyIfNew: false)
+        if var cur = tavernState {
+            cur.status = status
+            if !status.isGenerating {
+                for idx in cur.messages.indices where cur.messages[idx].isStreaming {
+                    cur.messages[idx].isStreaming = false
+                }
+            }
+            tavernState = cur
+        }
+    }
+
     func loadTavernOverview() async {
         guard let api else { return }
         if tavernCharacters.isEmpty, let cached = await RelayDiskCache.shared.loadTavernOverview() {
@@ -202,16 +216,14 @@ extension AppStore {
         defer { isLoadingTavern = false }
         do {
             let statusRes = try await api.tavernStatus()
-            tavernStatus = statusRes.status
-            syncGenerationError(from: statusRes.status, notifyIfNew: false)
+            syncTavernStatusIntoState(statusRes.status)
             if let users = statusRes.loginUsers {
                 tavernLoginUsers = users
             }
             tavernError = nil
             if statusRes.status.enabled && statusRes.status.ready && !statusRes.status.needsLogin {
                 let charsRes = try await api.tavernCharacters()
-                tavernStatus = charsRes.status
-                syncGenerationError(from: charsRes.status, notifyIfNew: false)
+                syncTavernStatusIntoState(charsRes.status)
                 withAnimation(.easeOut(duration: 0.22)) {
                     tavernCharacters = charsRes.characters
                 }
@@ -309,6 +321,8 @@ extension AppStore {
         forceFull: Bool = false
     ) async {
         guard let api else { return }
+        tavernSelectSeq += 1
+        let seq = tavernSelectSeq
         if createNew || forceFull || (tavernGenerationError?.characterId != nil && tavernGenerationError?.characterId != id) {
             tavernGenerationError = nil
         }
@@ -317,6 +331,7 @@ extension AppStore {
         if !createNew && !forceFull {
             cached = await cachedTavernConversation(characterId: id, chatFile: chatFile)
         }
+        guard seq == tavernSelectSeq else { return }
 
         if let cached {
             let alreadyShowingSame =
@@ -328,6 +343,9 @@ extension AppStore {
                 baseStatus.currentCharacterId = id
                 baseStatus.currentCharacterName = cached.character?.name ?? tavernCharacter(id: id)?.name
                 baseStatus.currentChatFile = cached.chatFile
+                if baseStatus.isGenerating && tavernStatus?.currentCharacterId != id {
+                    baseStatus.isGenerating = false
+                }
                 let hydrated = TavernChatState(
                     status: baseStatus,
                     character: cached.character ?? tavernCharacter(id: id),
@@ -346,7 +364,11 @@ extension AppStore {
         } else {
             isLoadingTavernChat = true
         }
-        defer { isLoadingTavernChat = false }
+        defer {
+            if seq == tavernSelectSeq {
+                isLoadingTavernChat = false
+            }
+        }
 
         var knownChatFile: String? = nil
         var knownHashes: [String: String]? = nil
@@ -373,6 +395,7 @@ extension AppStore {
                 knownChatFile: knownChatFile,
                 knownHashes: knownHashes
             )
+            guard seq == tavernSelectSeq else { return }
             let merged = mergeTavernState(
                 incoming: res.state,
                 existing: cached,
@@ -384,6 +407,7 @@ extension AppStore {
                 Task { await self.loadTavernChats(characterId: id) }
             }
         } catch {
+            guard seq == tavernSelectSeq else { return }
             Haptics.error()
             if cached == nil {
                 showBanner("切换角色聊天失败：\(error.localizedDescription)")

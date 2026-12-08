@@ -13,7 +13,10 @@ import {
   extractTavernResponseError,
   formatTavernHttpError,
 } from "../src/tavern/bridge.js";
-import { TAVERN_REFRESH_CHARACTERS_SCRIPT } from "../src/tavern/page-scripts.js";
+import {
+  TAVERN_BIND_PAGE_EVENTS_SCRIPT,
+  TAVERN_REFRESH_CHARACTERS_SCRIPT,
+} from "../src/tavern/page-scripts.js";
 import {
   applyIncrementalChatDiff,
   buildExtractChatMessagesScript,
@@ -1234,5 +1237,53 @@ describe("Tavern Bridge Utilities & Routes", () => {
     });
     assert.deepEqual(activeDeleted.result, { changedSet: true, activeDeleted: true });
     assert.equal(activeDeleted.getCharactersCalls, 0);
+  });
+
+  it("ignores dryRun and quiet GENERATION_STARTED events while forwarding real generations", () => {
+    const handlers = new Map<string, (...args: unknown[]) => void>();
+    const emitted: Array<{ name: string; payload: Record<string, unknown> }> = [];
+    const ctx = {
+      eventSource: {
+        on: (ev: string, fn: (...args: unknown[]) => void) => handlers.set(ev, fn),
+      },
+      eventTypes: {
+        GENERATION_STARTED: "generation_started",
+      },
+    };
+    const sandbox: Record<string, unknown> = {
+      window: {
+        SillyTavern: { getContext: () => ctx },
+        getComputedStyle: () => ({ display: "none", visibility: "hidden" }),
+        __relayTavernEvent: (name: string, payload: Record<string, unknown>) => {
+          emitted.push({ name, payload });
+        },
+      },
+      document: {
+        body: { dataset: {} },
+        querySelector: () => null,
+      },
+      MutationObserver: undefined,
+    };
+    (sandbox.window as Record<string, unknown>).window = sandbox.window;
+
+    vm.runInNewContext(TAVERN_BIND_PAGE_EVENTS_SCRIPT, sandbox);
+    const handler = handlers.get("generation_started");
+    assert.ok(handler);
+
+    // 1. PromptManager token-counting dryRun on character switch must be ignored
+    handler("normal", {}, true);
+    assert.equal(emitted.length, 0);
+
+    // 2. Background quiet generation or quiet_prompt must be ignored
+    handler("quiet", {}, false);
+    handler("normal", { quiet_prompt: "summarize" }, false);
+    assert.equal(emitted.length, 0);
+
+    // 3. Real user generation must emit GENERATION_STARTED
+    handler("normal", {}, false);
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].name, "GENERATION_STARTED");
+    assert.equal(emitted[0].payload.genType, "normal");
+    assert.equal(emitted[0].payload.dryRun, false);
   });
 });

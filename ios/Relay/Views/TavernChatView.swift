@@ -55,7 +55,11 @@ struct TavernChatView: View {
     }
 
     private var isGenerating: Bool {
-        store.isTavernGenerating
+        guard store.isTavernGenerating else { return false }
+        if let currentId = store.tavernStatus?.currentCharacterId, currentId != characterId {
+            return false
+        }
+        return true
     }
 
     private var canSend: Bool {

@@ -766,7 +766,7 @@ export class TavernBridge implements TavernBridgeLike {
     const stale =
       this.sawLiveGenerating ||
       this.generationStartedAt === 0 ||
-      Date.now() - this.generationStartedAt > 8_000;
+      Date.now() - this.generationStartedAt > 3_000;
     if (stale) {
       this.isGenerating = false;
       this.sawLiveGenerating = false;
@@ -801,6 +801,10 @@ export class TavernBridge implements TavernBridgeLike {
 
     switch (eventName) {
       case "GENERATION_STARTED": {
+        const genType = typeof payloadObj?.genType === "string" ? payloadObj.genType.toLowerCase() : "";
+        if (payloadObj?.dryRun === true || payloadObj?.isQuiet === true || genType === "quiet") {
+          return;
+        }
         this.clearFinalizationTimers();
         this.lastGenerationError = null;
         this.isGenerating = true;
@@ -944,7 +948,7 @@ export class TavernBridge implements TavernBridgeLike {
 
       if (!snap.isLiveGenerating) {
         const timedOut =
-          this.generationStartedAt > 0 && Date.now() - this.generationStartedAt > 8_000;
+          this.generationStartedAt > 0 && Date.now() - this.generationStartedAt > 3_000;
         if (this.sawLiveGenerating || timedOut) {
           const shouldNotify = this.sawLiveGenerating;
           this.stopStreamPolling();
@@ -1188,6 +1192,9 @@ export class TavernBridge implements TavernBridgeLike {
   async listCharacters(): Promise<{ status: TavernStatus; characters: TavernCharacter[] }> {
     return this.enqueue(async () => {
       await this.ensureInitialized();
+      if (this.ready && this.page && !this.page.isClosed()) {
+        await this.syncCurrentSelectionMeta();
+      }
       if (this.ready && this.page && !this.page.isClosed() && !this.isGenerating) {
         const res = await this.page
           .evaluate<{ changedSet?: boolean; activeDeleted?: boolean }>(TAVERN_REFRESH_CHARACTERS_SCRIPT)
@@ -1326,6 +1333,13 @@ export class TavernBridge implements TavernBridgeLike {
 
       const fullState = await this.extractChatState();
       if (!hitFastPath) {
+        if (this.isGenerating && !this.sawLiveGenerating && fullState.status.isGenerating) {
+          this.isGenerating = false;
+          this.generationStartedAt = 0;
+          this.stopStreamPolling();
+          fullState.status.isGenerating = false;
+          this.emitStatus();
+        }
         this.markLocalMutationAndSnapshot();
       }
       if (!hitFastPath || externallyReloaded) {

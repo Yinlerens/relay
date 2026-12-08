@@ -77,8 +77,24 @@ export const TAVERN_BIND_PAGE_EVENTS_SCRIPT = `(() => {
   const bind = (eventKey, fallbackName, tag) => {
     const evName = et[eventKey] || fallbackName;
     if (evName && typeof es.on === "function") {
-      es.on(evName, (data) => {
+      es.on(evName, (data, options, dryRun) => {
         try {
+          if (tag === "GENERATION_STARTED") {
+            if (dryRun === true) return;
+            const genType = typeof data === "string" ? data.toLowerCase() : "";
+            const isQuiet =
+              genType === "quiet" ||
+              Boolean(options && typeof options === "object" && options.quiet_prompt);
+            if (isQuiet) return;
+            emit(tag, {
+              value: typeof data === "string" || typeof data === "number" ? data : null,
+              genType: typeof data === "string" ? data : null,
+              dryRun: false,
+              isQuiet: false,
+              isLiveGenerating: isLiveGen(),
+            });
+            return;
+          }
           emit(tag, {
             value: typeof data === "string" || typeof data === "number" ? data : null,
             isLiveGenerating: isLiveGen(),
