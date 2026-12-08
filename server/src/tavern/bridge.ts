@@ -1186,12 +1186,24 @@ export class TavernBridge implements TavernBridgeLike {
   }
 
   async listCharacters(): Promise<{ status: TavernStatus; characters: TavernCharacter[] }> {
-    await this.ensureInitialized();
-    if (this.ready && this.page && !this.page.isClosed() && !this.isGenerating) {
-      await this.page.evaluate(TAVERN_REFRESH_CHARACTERS_SCRIPT).catch(() => {});
-    }
-    const characters = this.ready ? await this.extractCharactersInternal() : [];
-    return { status: this.buildStatus(), characters };
+    return this.enqueue(async () => {
+      await this.ensureInitialized();
+      if (this.ready && this.page && !this.page.isClosed() && !this.isGenerating) {
+        const res = await this.page
+          .evaluate<{ changedSet?: boolean; activeDeleted?: boolean }>(TAVERN_REFRESH_CHARACTERS_SCRIPT)
+          .catch(() => undefined);
+        if (res?.activeDeleted && this.page && !this.page.isClosed()) {
+          await this.page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+          await this.waitForAppOrLogin(false);
+        } else if (res?.changedSet) {
+          await this.syncCurrentSelectionMeta();
+          this.captureBaselineDiskSnapshot();
+          this.emitStatus();
+        }
+      }
+      const characters = this.ready ? await this.extractCharactersInternal() : [];
+      return { status: this.buildStatus(), characters };
+    });
   }
 
   async listCharacterChats(

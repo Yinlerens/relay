@@ -241,25 +241,78 @@ export const TAVERN_EXTRACT_CHARACTERS_SCRIPT = `(() => {
 export const TAVERN_REFRESH_CHARACTERS_SCRIPT = `(async () => {
   const st = window.SillyTavern;
   const ctx = st && typeof st.getContext === "function" ? st.getContext() : null;
-  if (!ctx || !Array.isArray(ctx.characters)) return;
+  if (!ctx || !Array.isArray(ctx.characters)) {
+    return { changedSet: false, activeDeleted: false };
+  }
   const res = await fetch("/api/characters/all", {
     method: "POST",
     headers: ctx.getRequestHeaders(),
     body: JSON.stringify({}),
   });
-  if (!res.ok) return;
+  if (!res.ok) {
+    return { changedSet: false, activeDeleted: false };
+  }
   const freshList = await res.json();
-  if (!Array.isArray(freshList)) return;
-  const byAvatar = new Map();
+  if (!Array.isArray(freshList)) {
+    return { changedSet: false, activeDeleted: false };
+  }
+
+  const freshByAvatar = new Map();
   for (const item of freshList) {
-    if (item && item.avatar) byAvatar.set(String(item.avatar), item);
+    if (item && item.avatar) freshByAvatar.set(String(item.avatar), item);
   }
+  const existingAvatars = new Set();
   for (const ch of ctx.characters) {
-    if (!ch || !ch.avatar) continue;
-    const fresh = byAvatar.get(String(ch.avatar));
-    if (!fresh) continue;
-    if (fresh.chat) ch.chat = String(fresh.chat);
-    if (fresh.date_last_chat !== undefined) ch.date_last_chat = fresh.date_last_chat;
-    if (fresh.last_mes !== undefined) ch.last_mes = fresh.last_mes;
+    if (ch && ch.avatar) existingAvatars.add(String(ch.avatar));
   }
+
+  let changedSet =
+    freshList.length !== ctx.characters.length ||
+    freshByAvatar.size !== existingAvatars.size;
+  if (!changedSet) {
+    for (const av of freshByAvatar.keys()) {
+      if (!existingAvatars.has(av)) {
+        changedSet = true;
+        break;
+      }
+    }
+  }
+
+  if (!changedSet) {
+    for (const ch of ctx.characters) {
+      if (!ch || !ch.avatar) continue;
+      const fresh = freshByAvatar.get(String(ch.avatar));
+      if (!fresh) continue;
+      if (fresh.name !== undefined) ch.name = String(fresh.name);
+      if (fresh.chat) ch.chat = String(fresh.chat);
+      if (fresh.date_last_chat !== undefined) ch.date_last_chat = fresh.date_last_chat;
+      if (fresh.last_mes !== undefined) ch.last_mes = fresh.last_mes;
+      if (fresh.description !== undefined) ch.description = String(fresh.description);
+      if (fresh.creatorcomment !== undefined) ch.creatorcomment = String(fresh.creatorcomment);
+      if (Array.isArray(fresh.tags)) ch.tags = fresh.tags;
+      if (fresh.data && typeof fresh.data === "object") {
+        if (!ch.data || typeof ch.data !== "object") ch.data = {};
+        if (fresh.data.creator_notes !== undefined) ch.data.creator_notes = fresh.data.creator_notes;
+        if (Array.isArray(fresh.data.tags)) ch.data.tags = fresh.data.tags;
+      }
+    }
+    return { changedSet: false, activeDeleted: false };
+  }
+
+  const rawId = ctx.characterId;
+  const idNum = rawId !== undefined && rawId !== null && rawId !== "" ? Number(rawId) : NaN;
+  const activeAvatar =
+    Number.isFinite(idNum) && ctx.characters[idNum] && ctx.characters[idNum].avatar
+      ? String(ctx.characters[idNum].avatar)
+      : null;
+  if (activeAvatar && !freshByAvatar.has(activeAvatar)) {
+    return { changedSet: true, activeDeleted: true };
+  }
+
+  if (typeof ctx.getCharacters === "function") {
+    await ctx.getCharacters();
+  } else {
+    ctx.characters.splice(0, ctx.characters.length, ...freshList);
+  }
+  return { changedSet: true, activeDeleted: false };
 })()`;

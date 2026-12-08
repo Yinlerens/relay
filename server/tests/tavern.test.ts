@@ -4,6 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import vm from "node:vm";
 import { createRelayServer, type RelayServerInstance } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
 import { TavernAuthStore } from "../src/tavern/auth-store.js";
@@ -12,6 +13,7 @@ import {
   extractTavernResponseError,
   formatTavernHttpError,
 } from "../src/tavern/bridge.js";
+import { TAVERN_REFRESH_CHARACTERS_SCRIPT } from "../src/tavern/page-scripts.js";
 import {
   applyIncrementalChatDiff,
   buildExtractChatMessagesScript,
@@ -1150,5 +1152,87 @@ describe("Tavern Bridge Utilities & Routes", () => {
       "",
     ].join("\n");
     assert.equal(extractTavernResponseError(200, "text/event-stream", sseNormal), null);
+  });
+
+  it("refreshes existing characters in place, adds new cards via getCharacters, and flags deleted active cards", async () => {
+    const runRefresh = async (opts: {
+      initial: Array<Record<string, unknown>>;
+      fresh: Array<Record<string, unknown>>;
+      characterId?: number;
+    }) => {
+      let getCharactersCalls = 0;
+      const characters = opts.initial.map((c) => ({ ...c }));
+      const ctx: Record<string, unknown> = {
+        characterId: opts.characterId,
+        characters,
+        getRequestHeaders: () => ({ "X-CSRF-Token": "tok" }),
+        getCharacters: async () => {
+          getCharactersCalls++;
+          characters.splice(0, characters.length, ...opts.fresh.map((c) => ({ ...c })));
+        },
+      };
+      const sandbox = {
+        window: { SillyTavern: { getContext: () => ctx } },
+        fetch: async () => ({
+          ok: true,
+          json: async () => opts.fresh,
+        }),
+        Map,
+        Set,
+      };
+      const rawResult = (await vm.runInNewContext(TAVERN_REFRESH_CHARACTERS_SCRIPT, sandbox)) as {
+        changedSet: boolean;
+        activeDeleted: boolean;
+      };
+      return {
+        result: {
+          changedSet: Boolean(rawResult.changedSet),
+          activeDeleted: Boolean(rawResult.activeDeleted),
+        },
+        characters,
+        getCharactersCalls,
+      };
+    };
+
+    // 1. Unchanged character set patches metadata in place without calling getCharacters
+    const unchanged = await runRefresh({
+      initial: [
+        { name: "Old", avatar: "a.png", chat: "chat-1", date_last_chat: 10 },
+      ],
+      fresh: [
+        { name: "Renamed", avatar: "a.png", chat: "chat-2", date_last_chat: 20, description: "desc" },
+      ],
+    });
+    assert.deepEqual(unchanged.result, { changedSet: false, activeDeleted: false });
+    assert.equal(unchanged.getCharactersCalls, 0);
+    assert.equal(unchanged.characters[0].name, "Renamed");
+    assert.equal(unchanged.characters[0].chat, "chat-2");
+    assert.equal(unchanged.characters[0].date_last_chat, 20);
+
+    // 2. Newly added character triggers ctx.getCharacters() and populates the new card
+    const added = await runRefresh({
+      initial: [{ name: "Old", avatar: "a.png", chat: "chat-1", date_last_chat: 10 }],
+      fresh: [
+        { name: "Old", avatar: "a.png", chat: "chat-1", date_last_chat: 10 },
+        { name: "比翼之星", avatar: "new.png", chat: "new-chat", date_last_chat: 30 },
+      ],
+      characterId: 0,
+    });
+    assert.deepEqual(added.result, { changedSet: true, activeDeleted: false });
+    assert.equal(added.getCharactersCalls, 1);
+    assert.equal(added.characters.length, 2);
+    assert.equal(added.characters[1].name, "比翼之星");
+
+    // 3. Deleted active character skips ctx.getCharacters() (avoids blocking popup) and requests reload
+    const activeDeleted = await runRefresh({
+      initial: [
+        { name: "DeletedActive", avatar: "gone.png", chat: "chat-1" },
+        { name: "Keep", avatar: "keep.png", chat: "chat-2" },
+      ],
+      fresh: [{ name: "Keep", avatar: "keep.png", chat: "chat-2" }],
+      characterId: 0,
+    });
+    assert.deepEqual(activeDeleted.result, { changedSet: true, activeDeleted: true });
+    assert.equal(activeDeleted.getCharactersCalls, 0);
   });
 });
