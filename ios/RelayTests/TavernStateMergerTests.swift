@@ -172,4 +172,54 @@ final class TavernStateMergerTests: XCTestCase {
         XCTAssertNil(store.tavernGenerationError(for: 1))
         XCTAssertEqual(store.tavernState(for: 1)?.messages.count, 2)
     }
+
+    func testRelayFormatHandlesWindowsAndPosixPaths() {
+        XCTAssertEqual(RelayFormat.lastPathComponent("C:\\Users\\19195\\Desktop"), "Desktop")
+        XCTAssertEqual(RelayFormat.lastPathComponent("/home/ubuntu/relay"), "relay")
+        XCTAssertEqual(RelayFormat.shortPath("C:\\Users\\19195\\Desktop\\project"), "…\\Desktop\\project")
+        XCTAssertEqual(RelayFormat.shortPath("/home/ubuntu/work/relay"), "…/work/relay")
+    }
+
+    @MainActor
+    func testAppStoreMergesAndRoutesPrimaryAndLocalSessionsWithoutCrossOverwrite() {
+        let store = AppStore()
+        store.primaryAgents = [AgentInfo(id: "agy", name: "Antigravity")]
+        store.localAgents = [AgentInfo(id: "dsh", name: "DeepSeek Harness", accent: "amber")]
+
+        let primarySess = SessionSummary(
+            id: "p-1",
+            agentId: "agy",
+            title: "Cloud Task",
+            cwd: "/home/ubuntu",
+            updatedAt: 100
+        )
+        let localSess = SessionSummary(
+            id: "l-1",
+            agentId: "dsh",
+            title: "PC DSH Task",
+            cwd: "C:\\Users\\19195\\Desktop",
+            updatedAt: 200
+        )
+        store.upsertSession(primarySess, isLocal: false)
+        store.upsertSession(localSess, isLocal: true)
+
+        XCTAssertEqual(store.agents.map(\.id), ["agy", "dsh"])
+        XCTAssertEqual(store.sessions.map(\.id), ["l-1", "p-1"])
+        XCTAssertTrue(store.isLocalAgent("dsh"))
+        XCTAssertFalse(store.isLocalAgent("agy"))
+        XCTAssertTrue(store.isLocalSession("l-1"))
+        XCTAssertFalse(store.isLocalSession("p-1"))
+
+        // Local WebSocket session_created routes to localSessions cleanly
+        let wsCreated = """
+        {"type":"session_created","sessionId":"l-2","payload":{"session":{"id":"l-2","agentId":"dsh","title":"New PC Chat","cwd":"C:\\\\Users\\\\19195\\\\Desktop","updatedAt":300}}}
+        """
+        store.handleSocketData(Data(wsCreated.utf8), isLocal: true)
+        XCTAssertTrue(store.isLocalSession("l-2"))
+        XCTAssertEqual(store.sessions.first?.id, "l-2")
+
+        // Disconnecting primary does not strip local node data
+        store.signOut()
+        XCTAssertTrue(store.isLocalSession("l-1"))
+    }
 }

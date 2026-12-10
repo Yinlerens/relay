@@ -52,12 +52,63 @@ export function registerSessionRoutes(
 
   app.get("/api/workspaces", async () => {
     const candidates = new Set<string>([config.defaultCwd]);
+    const isWin = process.platform === "win32";
+    const windowsSkipDirs = new Set([
+      "appdata",
+      "application data",
+      "cookies",
+      "local settings",
+      "my documents",
+      "nethood",
+      "printhood",
+      "recent",
+      "sendto",
+      "start menu",
+      "templates",
+      "contacts",
+      "favorites",
+      "links",
+      "saved games",
+      "searches",
+      "music",
+      "pictures",
+      "videos",
+      "intelgraphicsprofiles",
+      "3d objects",
+    ]);
+
+    if (isWin) {
+      for (const rel of [
+        "Desktop",
+        "Documents",
+        "Downloads",
+        path.join(".gemini", "antigravity", "scratch"),
+      ]) {
+        const p = path.join(config.homeDir, rel);
+        try {
+          if (fs.existsSync(p) && fs.statSync(p).isDirectory()) {
+            fs.accessSync(p, fs.constants.R_OK);
+            candidates.add(p);
+          }
+        } catch {
+          // ignore inaccessible folders
+        }
+      }
+    }
+
     try {
       const entries = fs.readdirSync(config.homeDir, { withFileTypes: true });
       for (const entry of entries) {
         if (!entry.isDirectory()) continue;
         if (entry.name.startsWith(".")) continue;
-        candidates.add(path.join(config.homeDir, entry.name));
+        if (isWin && windowsSkipDirs.has(entry.name.toLowerCase())) continue;
+        const fullPath = path.join(config.homeDir, entry.name);
+        try {
+          fs.accessSync(fullPath, fs.constants.R_OK);
+          candidates.add(fullPath);
+        } catch {
+          // ignore inaccessible junctions
+        }
       }
     } catch {
       // ignore

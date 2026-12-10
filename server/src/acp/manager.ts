@@ -12,6 +12,7 @@ import { cleanupUploadsByIds } from "../utils/uploads-cleanup.js";
 import { AcpClient } from "./client.js";
 import type {
   AcpConfigOption,
+  AcpConfigOptionChoice,
   AcpModeInfo,
   AcpModelInfo,
   AcpSessionLaunchOptions,
@@ -65,7 +66,13 @@ interface WorkerEntry {
   acpSessionId: string;
   agent: AgentProfile;
   client: AcpClient;
+  usesConfigModel: boolean;
   idleTimer: NodeJS.Timeout | null;
+}
+
+interface PreparedPromptBlock {
+  block: Record<string, unknown>;
+  fallbackText?: string;
 }
 
 interface ActiveTurn {
@@ -253,7 +260,7 @@ function extractModes(raw: unknown): {
   return { currentModeId, availableModes };
 }
 
-function extractConfigOptions(raw: unknown): AcpConfigOption[] {
+export function extractConfigOptions(raw: unknown): AcpConfigOption[] {
   if (!Array.isArray(raw)) return [];
   const result: AcpConfigOption[] = [];
   for (const item of raw as Array<Record<string, unknown>>) {
@@ -262,15 +269,70 @@ function extractConfigOptions(raw: unknown): AcpConfigOption[] {
     const val = item.currentValue;
     const currentValue: ConfigValue =
       typeof val === "boolean" ? val : typeof val === "string" ? val : "";
-    const options = Array.isArray(item.options)
-      ? (item.options as Array<Record<string, unknown>>)
-          .filter((o) => typeof o.value === "string" && typeof o.name === "string")
-          .map((o) => ({
-            value: String(o.value),
-            name: String(o.name),
-            ...(typeof o.description === "string" ? { description: o.description } : {}),
-          }))
-      : undefined;
+
+    let options: AcpConfigOptionChoice[] | undefined;
+    if (Array.isArray(item.options)) {
+      const collected: Array<{
+        value: string;
+        name: string;
+        description?: string;
+        groupName?: string;
+      }> = [];
+      for (const entry of item.options as Array<Record<string, unknown>>) {
+        if (!entry || typeof entry !== "object") continue;
+        if (typeof entry.value === "string" && typeof entry.name === "string") {
+          collected.push({
+            value: String(entry.value),
+            name: String(entry.name),
+            ...(typeof entry.description === "string" ? { description: entry.description } : {}),
+          });
+        } else if (Array.isArray(entry.options)) {
+          const groupName =
+            typeof entry.name === "string" && entry.name.trim()
+              ? entry.name.trim()
+              : typeof entry.group === "string"
+                ? entry.group.trim()
+                : "";
+          for (const sub of entry.options as Array<Record<string, unknown>>) {
+            if (!sub || typeof sub !== "object") continue;
+            if (typeof sub.value !== "string" || typeof sub.name !== "string") continue;
+            collected.push({
+              value: String(sub.value),
+              name: String(sub.name),
+              ...(typeof sub.description === "string" ? { description: sub.description } : {}),
+              ...(groupName ? { groupName } : {}),
+            });
+          }
+        }
+      }
+
+      const groupsPerName = new Map<string, Set<string>>();
+      for (const c of collected) {
+        if (!c.groupName) continue;
+        let set = groupsPerName.get(c.name);
+        if (!set) {
+          set = new Set<string>();
+          groupsPerName.set(c.name, set);
+        }
+        set.add(c.groupName);
+      }
+
+      options = collected.map((c) => {
+        const duplicateAcrossGroups = Boolean(c.groupName && (groupsPerName.get(c.name)?.size ?? 0) > 1);
+        const displayName = duplicateAcrossGroups && c.groupName ? `${c.name} (${c.groupName})` : c.name;
+        const description =
+          duplicateAcrossGroups || !c.groupName
+            ? c.description
+            : c.description
+              ? `[${c.groupName}] ${c.description}`
+              : c.groupName;
+        return {
+          value: c.value,
+          name: displayName,
+          ...(description ? { description } : {}),
+        };
+      });
+    }
 
     result.push({
       id: item.id,
@@ -283,6 +345,58 @@ function extractConfigOptions(raw: unknown): AcpConfigOption[] {
     });
   }
   return result;
+}
+
+export function extractEffectiveModels(
+  rawModels: unknown,
+  configOptions: AcpConfigOption[]
+): {
+  currentModelId: string | null;
+  availableModels: AcpModelInfo[];
+  usesConfigModel: boolean;
+} {
+  const direct = extractModels(rawModels);
+  if (direct.availableModels.length > 0) {
+    return { ...direct, usesConfigModel: false };
+  }
+  const modelOpt = configOptions.find(
+    (c) => (c.id === "model" || c.category === "model") && (c.options?.length ?? 0) > 0
+  );
+  if (!modelOpt || !modelOpt.options) {
+    return { ...direct, usesConfigModel: false };
+  }
+  const availableModels: AcpModelInfo[] = modelOpt.options.map((o) => ({
+    modelId: o.value,
+    name: o.name,
+    ...(o.description ? { description: o.description } : {}),
+  }));
+  const currentModelId =
+    typeof modelOpt.currentValue === "string" && modelOpt.currentValue
+      ? modelOpt.currentValue
+      : direct.currentModelId;
+  return { currentModelId, availableModels, usesConfigModel: true };
+}
+
+function isMethodNotFoundError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes("-32601") || /method not found/i.test(msg);
+}
+
+async function applyModelOnClient(
+  client: AcpClient,
+  acpSessionId: string,
+  modelId: string,
+  preferConfigOption: boolean
+): Promise<Record<string, unknown>> {
+  if (preferConfigOption) {
+    return client.setConfigOption(acpSessionId, "model", modelId);
+  }
+  try {
+    return await client.setModel(acpSessionId, modelId);
+  } catch (err) {
+    if (!isMethodNotFoundError(err)) throw err;
+    return client.setConfigOption(acpSessionId, "model", modelId);
+  }
 }
 
 function extractCommands(raw: unknown): AcpSlashCommand[] {
@@ -465,7 +579,8 @@ export class SessionManager {
     try {
       await client.initialize();
       const res = await client.newSession(this.config.defaultCwd);
-      const extracted = extractModels(res.models);
+      const cfg = extractConfigOptions(res.configOptions);
+      const extracted = extractEffectiveModels(res.models, cfg);
       const defaultModelId = resolvePreferredDefaultModelId(
         agent,
         extracted.availableModels,
@@ -517,9 +632,9 @@ export class SessionManager {
     result: Record<string, unknown>,
     opts?: { preserveExistingModel?: boolean }
   ): void {
-    const models = extractModels(result.models);
-    const modes = extractModes(result.modes);
     const configOptions = extractConfigOptions(result.configOptions);
+    const models = extractEffectiveModels(result.models, configOptions);
+    const modes = extractModes(result.modes);
 
     const modeFromConfig = configOptions.find((c) => c.id === "mode")?.currentValue;
     const modelFromConfig = configOptions.find((c) => c.id === "model")?.currentValue;
@@ -570,11 +685,29 @@ export class SessionManager {
       let createdFresh = false;
 
       if (acpSessionId) {
-        try {
-          initRes = await client.loadSession(acpSessionId, cwd, launchOptions);
-        } catch {
-          initRes = null;
-          acpSessionId = null;
+        if (client.supportsResumeSession && !client.supportsLoadSession) {
+          try {
+            initRes = await client.resumeSession(acpSessionId, cwd, launchOptions);
+          } catch {
+            initRes = null;
+            acpSessionId = null;
+          }
+        } else {
+          try {
+            initRes = await client.loadSession(acpSessionId, cwd, launchOptions);
+          } catch (err) {
+            if (isMethodNotFoundError(err)) {
+              try {
+                initRes = await client.resumeSession(acpSessionId, cwd, launchOptions);
+              } catch {
+                initRes = null;
+                acpSessionId = null;
+              }
+            } else {
+              initRes = null;
+              acpSessionId = null;
+            }
+          }
         }
       }
 
@@ -592,7 +725,8 @@ export class SessionManager {
         preserveExistingModel: Boolean(savedModelId),
       });
 
-      const initModels = extractModels(initRes.models);
+      const initConfigOptions = extractConfigOptions(initRes.configOptions);
+      const initModels = extractEffectiveModels(initRes.models, initConfigOptions);
       const desiredModelId =
         savedModelId ??
         resolvePreferredDefaultModelId(
@@ -609,16 +743,26 @@ export class SessionManager {
           initModels.currentModelId !== desiredModelId)
       ) {
         try {
-          const setRes = await client.setModel(acpSessionId, desiredModelId);
+          const setRes = await applyModelOnClient(
+            client,
+            acpSessionId,
+            desiredModelId,
+            initModels.usesConfigModel
+          );
           const patch: Parameters<RelayDatabase["updateSession"]>[1] = {
             currentModelId: desiredModelId,
             touchUpdatedAt: false,
           };
           const setCfg = extractConfigOptions(setRes?.configOptions);
-          const baseCfg =
-            setCfg.length > 0 ? setCfg : extractConfigOptions(initRes.configOptions);
+          const baseCfg = setCfg.length > 0 ? setCfg : initConfigOptions;
           if (baseCfg.length > 0) {
             patch.configOptions = syncModelConfigOption(baseCfg, desiredModelId);
+            if (initModels.usesConfigModel) {
+              const refreshedModels = extractEffectiveModels(setRes?.models, baseCfg);
+              if (refreshedModels.availableModels.length > 0) {
+                patch.availableModels = refreshedModels.availableModels;
+              }
+            }
           }
           this.db.updateSession(session.id, patch);
         } catch {
@@ -631,6 +775,7 @@ export class SessionManager {
         acpSessionId,
         agent,
         client,
+        usesConfigModel: initModels.usesConfigModel,
         idleTimer: null,
       };
       this.workers.set(session.id, entry);
@@ -670,9 +815,9 @@ export class SessionManager {
         throw new Error("ACP session/new missing sessionId");
       }
 
-      const models = extractModels(res.models);
-      const modes = extractModes(res.modes);
       let configOptions = extractConfigOptions(res.configOptions);
+      let models = extractEffectiveModels(res.models, configOptions);
+      const modes = extractModes(res.modes);
       const requestedModelId = input.initialModelId?.trim() || null;
       const targetModelId =
         requestedModelId ??
@@ -684,11 +829,22 @@ export class SessionManager {
         (targetModelId !== currentModelId || agent.id === "codebuddy")
       ) {
         try {
-          const setRes = await client.setModel(acpSessionId, targetModelId);
+          const setRes = await applyModelOnClient(
+            client,
+            acpSessionId,
+            targetModelId,
+            models.usesConfigModel
+          );
           currentModelId = targetModelId;
           const updatedCfg = extractConfigOptions(setRes?.configOptions);
           if (updatedCfg.length > 0) {
             configOptions = updatedCfg;
+            if (models.usesConfigModel) {
+              const refreshedModels = extractEffectiveModels(setRes?.models, updatedCfg);
+              if (refreshedModels.availableModels.length > 0) {
+                models = { ...refreshedModels, usesConfigModel: true };
+              }
+            }
           }
         } catch {
           // Keep agent default model if targetModelId is rejected
@@ -720,6 +876,7 @@ export class SessionManager {
         acpSessionId,
         agent,
         client,
+        usesConfigModel: models.usesConfigModel,
         idleTimer: null,
       };
       this.workers.set(id, entry);
@@ -791,13 +948,24 @@ export class SessionManager {
 
     if (input.kind === "model") {
       if (typeof input.value !== "string") throw new Error("Model ID must be a string");
-      const res = await worker.client.setModel(worker.acpSessionId, input.value);
+      const res = await applyModelOnClient(
+        worker.client,
+        worker.acpSessionId,
+        input.value,
+        worker.usesConfigModel
+      );
       const patch: Parameters<RelayDatabase["updateSession"]>[1] = {
         currentModelId: input.value,
       };
       const cfg = extractConfigOptions(res.configOptions);
       if (cfg.length > 0) {
         patch.configOptions = syncModelConfigOption(cfg, input.value);
+        if (worker.usesConfigModel) {
+          const refreshedModels = extractEffectiveModels(res.models, cfg);
+          if (refreshedModels.availableModels.length > 0) {
+            patch.availableModels = refreshedModels.availableModels;
+          }
+        }
       } else if (session.configOptions.length > 0) {
         patch.configOptions = syncModelConfigOption(session.configOptions, input.value);
       }
@@ -874,7 +1042,7 @@ export class SessionManager {
     }
 
     const attachmentRefs: AttachmentRef[] = [];
-    const promptBlocks: Array<Record<string, unknown>> = [];
+    const preparedBlocks: PreparedPromptBlock[] = [];
     const fileNotes: string[] = [];
 
     for (const uploadId of input.attachmentIds || []) {
@@ -891,10 +1059,13 @@ export class SessionManager {
 
       if (isImage) {
         const b64 = fs.readFileSync(rec.diskPath).toString("base64");
-        promptBlocks.push({
-          type: "image",
-          data: b64,
-          mimeType: rec.mimeType,
+        preparedBlocks.push({
+          block: {
+            type: "image",
+            data: b64,
+            mimeType: rec.mimeType,
+          },
+          fallbackText: `[已上传图片附件: ${rec.filename} (${rec.mimeType}) -> ${rec.diskPath}]`,
         });
       } else {
         let snippet = "";
@@ -922,9 +1093,9 @@ export class SessionManager {
 
     const combinedText = [prefixNote, rawText, ...fileNotes].filter(Boolean).join("\n\n");
     if (combinedText) {
-      promptBlocks.unshift({ type: "text", text: combinedText });
+      preparedBlocks.unshift({ block: { type: "text", text: combinedText } });
     }
-    if (promptBlocks.length === 0) {
+    if (preparedBlocks.length === 0) {
       throw new Error("Prompt cannot be empty");
     }
 
@@ -983,7 +1154,7 @@ export class SessionManager {
       session: this.db.getSession(sessionId, this.getRunningSessionIds()),
     });
 
-    void this.runTurn(session, turn, promptBlocks);
+    void this.runTurn(session, turn, preparedBlocks);
 
     return { userMessage, assistantMessage };
   }
@@ -991,7 +1162,7 @@ export class SessionManager {
   private async runTurn(
     session: SessionSummary,
     turn: ActiveTurn,
-    promptBlocks: Array<Record<string, unknown>>
+    preparedBlocks: PreparedPromptBlock[]
   ): Promise<void> {
     try {
       const worker = await this.ensureWorker(session);
@@ -1026,6 +1197,28 @@ export class SessionManager {
           userCancelled: turn.userCancelled,
         });
         return;
+      }
+
+      const supportsImages = worker.client.supportsImagePrompt;
+      const promptBlocks: Array<Record<string, unknown>> = [];
+      const imageFallbackNotes: string[] = [];
+      for (const item of preparedBlocks) {
+        if (item.block.type === "image" && !supportsImages) {
+          if (item.fallbackText) imageFallbackNotes.push(item.fallbackText);
+        } else {
+          promptBlocks.push({ ...item.block });
+        }
+      }
+      if (imageFallbackNotes.length > 0) {
+        const noteText = imageFallbackNotes.join("\n");
+        const firstText = promptBlocks.find(
+          (b) => b.type === "text" && typeof b.text === "string"
+        );
+        if (firstText) {
+          firstText.text = `${String(firstText.text)}\n\n${noteText}`;
+        } else {
+          promptBlocks.push({ type: "text", text: noteText });
+        }
       }
 
       turn.acceptingUpdates = true;

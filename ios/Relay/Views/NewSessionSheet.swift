@@ -37,9 +37,9 @@ struct NewSessionSheet: View {
                                     Divider().overlay(Palette.hairline).padding(.leading, 16)
                                 }
                                 SelectionRow(
-                                    title: (path as NSString).lastPathComponent,
+                                    title: RelayFormat.lastPathComponent(path),
                                     subtitle: path,
-                                    badge: path == store.defaultCwd ? "默认" : nil,
+                                    badge: path == store.defaultCwd(forAgent: selectedAgent ?? "") ? "默认" : nil,
                                     isSelected: customCwd.isEmpty && selectedCwd == path,
                                     isPending: false,
                                     tint: tint
@@ -95,11 +95,25 @@ struct NewSessionSheet: View {
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .task {
-            if selectedAgent == nil { selectedAgent = store.agents.first?.id }
-            if selectedCwd.isEmpty { selectedCwd = store.defaultCwd }
-            let list = await store.fetchWorkspaces()
-            withAnimation(.easeOut(duration: 0.25)) {
-                workspaces = list.isEmpty ? [store.defaultCwd].filter { !$0.isEmpty } : list
+            let initialAgent = selectedAgent ?? store.agents.first?.id
+            if selectedAgent == nil { selectedAgent = initialAgent }
+            await reloadWorkspaces(for: initialAgent)
+        }
+        .onChange(of: selectedAgent) { _, nextAgent in
+            Task { await reloadWorkspaces(for: nextAgent) }
+        }
+    }
+
+    private func reloadWorkspaces(for agentId: String?) async {
+        let defCwd = store.defaultCwd(forAgent: agentId ?? "")
+        selectedCwd = defCwd
+        customCwd = ""
+        workspaces = []
+        let list = await store.fetchWorkspaces(forAgent: agentId)
+        withAnimation(.easeOut(duration: 0.25)) {
+            workspaces = list.isEmpty ? [defCwd].filter { !$0.isEmpty } : list
+            if selectedCwd.isEmpty, let first = workspaces.first {
+                selectedCwd = first
             }
         }
     }
@@ -120,9 +134,19 @@ struct NewSessionSheet: View {
             HStack(spacing: 14) {
                 AgentGlyph(style: style, size: 42)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(agent.name)
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Palette.textPrimary)
+                    HStack(spacing: 6) {
+                        Text(agent.name)
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(Palette.textPrimary)
+                        if store.isLocalAgent(agent.id) {
+                            Text("电脑局域网")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(style.tint)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 2)
+                                .background(Capsule().fill(style.wash))
+                        }
+                    }
                     if !agent.subtitle.isEmpty {
                         Text(agent.subtitle)
                             .font(.system(size: 12.5))

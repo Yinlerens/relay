@@ -303,7 +303,7 @@ struct ComposerView: View {
         Haptics.tap(.soft)
         Task {
             do {
-                let uploaded = try await store.upload(data: data, filename: item.filename, mimeType: item.mimeType)
+                let uploaded = try await store.upload(sessionId: sessionId, data: data, filename: item.filename, mimeType: item.mimeType)
                 if let preview = item.preview {
                     AttachmentImageCache.shared.store(preview, for: uploaded.id)
                 }

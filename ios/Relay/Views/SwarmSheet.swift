@@ -471,7 +471,7 @@ struct SwarmSheet: View {
                         Eyebrow(text: "执行 Agent")
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
-                                ForEach(store.agents) { agent in
+                                ForEach(store.primaryAgents) { agent in
                                     let agStyle = store.style(for: agent.id)
                                     let selected = workerAgentId == agent.id
                                     Button {

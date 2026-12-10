@@ -121,8 +121,10 @@ struct RelayAPI: Sendable {
         return try await send(request, as: HealthResponse.self)
     }
 
-    func bootstrap() async throws -> BootstrapResponse {
-        try await json("/api/bootstrap", as: BootstrapResponse.self)
+    func bootstrap(timeout: TimeInterval? = nil) async throws -> BootstrapResponse {
+        var request = authorizedRequest("/api/bootstrap")
+        if let timeout { request.timeoutInterval = timeout }
+        return try await send(request, as: BootstrapResponse.self)
     }
 
     func workspaces() async throws -> [String] {

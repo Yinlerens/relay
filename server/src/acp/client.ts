@@ -42,6 +42,7 @@ export class AcpClient {
   private stdoutBuffer = "";
   private closed = false;
   private stderrTail = "";
+  private agentCapabilities: Record<string, unknown> = {};
 
   constructor(
     private readonly command: string,
@@ -52,6 +53,27 @@ export class AcpClient {
 
   get isAlive(): boolean {
     return this.proc !== null && !this.closed && this.proc.exitCode === null;
+  }
+
+  get supportsLoadSession(): boolean {
+    return Boolean(this.agentCapabilities.loadSession);
+  }
+
+  get supportsResumeSession(): boolean {
+    const caps = this.agentCapabilities.sessionCapabilities as
+      | Record<string, unknown>
+      | undefined;
+    return Boolean(caps && typeof caps === "object" && caps.resume !== undefined);
+  }
+
+  get supportsImagePrompt(): boolean {
+    const caps = this.agentCapabilities.promptCapabilities as
+      | Record<string, unknown>
+      | undefined;
+    if (caps && typeof caps === "object" && caps.image === false) {
+      return false;
+    }
+    return true;
   }
 
   start(cwd?: string): void {
@@ -65,6 +87,7 @@ export class AcpClient {
     this.proc = spawn(this.command, this.args, {
       cwd: cwd || os.homedir(),
       stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
       env: {
         ...process.env,
         PATH: mergedPath,
@@ -248,7 +271,7 @@ export class AcpClient {
   }
 
   async initialize(): Promise<unknown> {
-    return this.request(
+    const res = await this.request<Record<string, unknown>>(
       "initialize",
       {
         protocolVersion: 1,
@@ -257,6 +280,10 @@ export class AcpClient {
       },
       20_000
     );
+    if (res && typeof res === "object" && res.agentCapabilities && typeof res.agentCapabilities === "object") {
+      this.agentCapabilities = res.agentCapabilities as Record<string, unknown>;
+    }
+    return res;
   }
 
   async newSession(
@@ -287,6 +314,26 @@ export class AcpClient {
       params._meta = options.meta;
     }
     return this.request<Record<string, unknown>>("session/load", params, 30_000);
+  }
+
+  async resumeSession(
+    sessionId: string,
+    cwd: string,
+    options?: AcpSessionLaunchOptions
+  ): Promise<Record<string, unknown>> {
+    const params: Record<string, unknown> = {
+      sessionId,
+      cwd,
+      mcpServers: options?.mcpServers ?? [],
+    };
+    if (options?.meta && Object.keys(options.meta).length > 0) {
+      params._meta = options.meta;
+    }
+    return this.request<Record<string, unknown>>("session/resume", params, 30_000);
+  }
+
+  async listSessions(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>("session/list", {}, 15_000);
   }
 
   async prompt(

@@ -12,6 +12,10 @@ struct SettingsView: View {
     @State private var notificationAuthStatus: UNAuthorizationStatus = .notDetermined
     @State private var barkDraft = ""
     @State private var savingBark = false
+    @State private var localUrlDraft = ""
+    @State private var localTokenDraft = ""
+    @State private var revealLocalToken = false
+    @State private var confirmRemoveLocal = false
     @State private var confirmSignOut = false
     @State private var showQuota = false
     @State private var cacheStats: RelayCacheStats? = nil
@@ -72,6 +76,109 @@ struct SettingsView: View {
                     .buttonStyle(.plain)
                 } header: {
                     Text("连接")
+                }
+
+                Section {
+                    if store.isLocalNodeConfigured {
+                        HStack(spacing: 12) {
+                            Image(systemName: "desktopcomputer")
+                                .font(.system(size: 20, weight: .medium))
+                                .foregroundStyle(store.localSocketState == .connected ? Palette.success : Palette.textSecondary)
+                                .frame(width: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(store.localServerHost)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(Palette.textPrimary)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(localNodeStatusColor)
+                                        .frame(width: 6, height: 6)
+                                    Text(localNodeStatusText)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(Palette.textSecondary)
+                                }
+                            }
+                            Spacer()
+                            if !store.localAgents.isEmpty {
+                                Text("\(store.localAgents.count) Agent")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Palette.textTertiary)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+
+                    TextField("http://192.168.x.x:18661", text: $localUrlDraft)
+                        .font(RelayFont.mono(14))
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    HStack {
+                        Group {
+                            if revealLocalToken {
+                                TextField("访问令牌（局域网可留空）", text: $localTokenDraft)
+                            } else {
+                                SecureField("访问令牌（局域网可留空）", text: $localTokenDraft)
+                            }
+                        }
+                        .font(RelayFont.mono(14))
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                        Button {
+                            revealLocalToken.toggle()
+                            Haptics.selection()
+                        } label: {
+                            Image(systemName: revealLocalToken ? "eye.slash" : "eye")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(Palette.textTertiary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if let localErr = store.localNodeError, !localErr.isEmpty {
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: "exclamationmark.circle.fill")
+                            Text(localErr)
+                        }
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(Palette.danger)
+                    }
+
+                    Button {
+                        connectLocal()
+                    } label: {
+                        HStack(spacing: 8) {
+                            if store.isConnectingLocalNode {
+                                ProgressView().controlSize(.small)
+                                Text("正在连接电脑节点…")
+                            } else {
+                                Label("保存并连接", systemImage: "laptopcomputer.and.iphone")
+                            }
+                        }
+                    }
+                    .disabled(store.isConnectingLocalNode || localUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if store.isLocalNodeConfigured {
+                        Button {
+                            Haptics.tap()
+                            Task { await store.refreshLocalNode(silent: false) }
+                        } label: {
+                            Label("重新探测电脑节点", systemImage: "arrow.clockwise")
+                        }
+
+                        Button(role: .destructive) {
+                            confirmRemoveLocal = true
+                        } label: {
+                            Label("移除电脑节点", systemImage: "trash")
+                        }
+                    }
+                } header: {
+                    Text("局域网电脑节点 (DSH)")
+                } footer: {
+                    Text("在同一 Wi-Fi / 局域网下直连你当前电脑的 DeepSeek Harness（DSH）；离开局域网时自动静默离线，不影响公网服务端与酒馆功能。")
                 }
 
                 Section {
@@ -256,8 +363,20 @@ struct SettingsView: View {
             } message: {
                 Text("仅清除本机缓存的对话历史、图片与脚本资源，不会影响服务端数据，也不会退出登录。")
             }
+            .confirmationDialog("移除局域网电脑节点？", isPresented: $confirmRemoveLocal, titleVisibility: .visible) {
+                Button("移除节点", role: .destructive) {
+                    store.disconnectLocalNode()
+                    localUrlDraft = ""
+                    localTokenDraft = ""
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将从本机移除电脑节点配置与缓存，电脑端的 DSH 会话记录不受影响。")
+            }
             .onAppear {
                 barkDraft = store.barkUrl
+                localUrlDraft = store.localServerURLString
+                localTokenDraft = store.localToken
             }
             .task {
                 cacheStats = await RelayDiskCache.shared.computeStats()
@@ -276,6 +395,34 @@ struct SettingsView: View {
             await store.saveSettings(barkUrl: barkDraft, test: test)
             barkDraft = store.barkUrl
             savingBark = false
+        }
+    }
+
+    private var localNodeStatusColor: Color {
+        switch store.localSocketState {
+        case .connected: return Palette.success
+        case .connecting: return Palette.warning
+        case .disconnected, .idle: return Palette.textTertiary
+        }
+    }
+
+    private var localNodeStatusText: String {
+        switch store.localSocketState {
+        case .connected: return "电脑在线"
+        case .connecting: return "连接电脑中…"
+        case .disconnected, .idle: return "局域网未连接"
+        }
+    }
+
+    private func connectLocal() {
+        let targetUrl = localUrlDraft
+        let targetToken = localTokenDraft
+        Task {
+            let ok = await store.connectLocalNode(serverURL: targetUrl, token: targetToken)
+            if ok {
+                localUrlDraft = store.localServerURLString
+                store.showBanner("已连接电脑节点 \(store.localServerHost)", isError: false)
+            }
         }
     }
 

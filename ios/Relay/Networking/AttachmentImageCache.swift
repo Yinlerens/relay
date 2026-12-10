@@ -66,6 +66,7 @@ final class AttachmentImageCache {
 struct AuthImageView: View {
     @Environment(AppStore.self) private var store
     var attachmentId: String
+    var sessionId: String? = nil
     var contentMode: ContentMode = .fill
 
     @State private var image: UIImage?
@@ -98,7 +99,7 @@ struct AuthImageView: View {
                 image = hit
                 return
             }
-            guard let api = store.api else { return }
+            guard let api = sessionId.flatMap({ store.api(forSession: $0) }) ?? store.api else { return }
             let loaded = await AttachmentImageCache.shared.image(for: attachmentId, api: api)
             withAnimation(.easeOut(duration: 0.25)) {
                 image = loaded

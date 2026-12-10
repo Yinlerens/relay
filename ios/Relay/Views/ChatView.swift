@@ -257,7 +257,7 @@ struct ChatView: View {
             ConfigSheet(sessionId: sessionId)
         }
         .fullScreenCover(item: $lightbox) { attachment in
-            LightboxView(attachment: attachment)
+            LightboxView(attachment: attachment, sessionId: sessionId)
                 .navigationTransition(.zoom(sourceID: attachment.id, in: imageZoomNamespace))
         }
         .quickLookPreview($previewFileURL)
@@ -322,7 +322,7 @@ struct ChatView: View {
     }
 
     private func openFilePreview(_ attachment: Attachment) {
-        guard let api = store.api, loadingFileId != attachment.id else { return }
+        guard let api = store.api(forSession: sessionId), loadingFileId != attachment.id else { return }
         loadingFileId = attachment.id
         Task {
             do {

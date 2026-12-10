@@ -4,13 +4,14 @@ extension AppStore {
     // MARK: - Sessions
 
     func createSession(agentId: String, cwd: String? = nil) async -> SessionSummary? {
-        guard let api else { return nil }
+        guard let targetApi = api(forAgent: agentId) else { return nil }
+        let local = isLocalAgent(agentId)
         creatingAgentIds.insert(agentId)
         defer { creatingAgentIds.remove(agentId) }
         do {
-            let created = try await api.createSession(agentId: agentId, cwd: cwd)
+            let created = try await targetApi.createSession(agentId: agentId, cwd: cwd)
             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
-                upsertSession(created)
+                upsertSession(created, isLocal: local)
             }
             if messages[created.id] == nil { messages[created.id] = [] }
             Haptics.success()
@@ -23,7 +24,7 @@ extension AppStore {
     }
 
     func loadSession(_ id: String) async {
-        guard api != nil else { return }
+        guard api(forSession: id) != nil else { return }
         if messages[id] == nil {
             if let cached = await RelayDiskCache.shared.loadAgentSession(id: id) {
                 messages[id] = cached.messages.sorted { $0.createdAt < $1.createdAt }
@@ -36,12 +37,13 @@ extension AppStore {
     }
 
     func reloadMessages(_ id: String) async {
-        guard let api else { return }
+        guard let targetApi = api(forSession: id) else { return }
+        let local = isLocalSession(id)
         do {
-            let detail = try await api.session(id: id)
+            let detail = try await targetApi.session(id: id)
             flushDeltas()
             if session(detail.session.id) != detail.session {
-                upsertSession(detail.session)
+                upsertSession(detail.session, isLocal: local)
             }
             let sorted = detail.messages.sorted { $0.createdAt < $1.createdAt }
             if messages[id] != sorted {
@@ -64,40 +66,42 @@ extension AppStore {
 
     func rename(_ id: String, to title: String) async {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let api, !trimmed.isEmpty else { return }
+        guard let targetApi = api(forSession: id), !trimmed.isEmpty else { return }
+        let local = isLocalSession(id)
         let previous = session(id)
         if var s = previous {
             s.title = trimmed
-            replaceSessionInPlace(s)
+            replaceSessionInPlace(s, isLocal: local)
         }
         do {
-            let updated = try await api.renameSession(id: id, title: trimmed)
-            replaceSessionInPlace(updated)
+            let updated = try await targetApi.renameSession(id: id, title: trimmed)
+            replaceSessionInPlace(updated, isLocal: local)
             Haptics.success()
         } catch {
-            if let previous { replaceSessionInPlace(previous) }
+            if let previous { replaceSessionInPlace(previous, isLocal: local) }
             showBanner("重命名失败：\(error.localizedDescription)")
         }
     }
 
     func setPinned(_ id: String, pinned: Bool) async {
-        guard let api else { return }
+        guard let targetApi = api(forSession: id) else { return }
+        let local = isLocalSession(id)
         let previous = session(id)
         if var s = previous {
             s.pinned = pinned
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                upsertSession(s)
+                upsertSession(s, isLocal: local)
             }
         }
         Haptics.selection()
         do {
-            let updated = try await api.setSessionPinned(id: id, pinned: pinned)
+            let updated = try await targetApi.setSessionPinned(id: id, pinned: pinned)
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                upsertSession(updated)
+                upsertSession(updated, isLocal: local)
             }
         } catch {
             if let previous {
-                withAnimation { upsertSession(previous) }
+                withAnimation { upsertSession(previous, isLocal: local) }
             }
             Haptics.error()
             showBanner("\(pinned ? "置顶" : "取消置顶")失败：\(error.localizedDescription)")
@@ -105,28 +109,35 @@ extension AppStore {
     }
 
     func delete(_ id: String) async {
-        guard let api else { return }
+        guard let targetApi = api(forSession: id) else { return }
+        let local = isLocalSession(id)
         let snapshot = session(id)
         withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
-            sessions.removeAll { $0.id == id }
+            if local {
+                localSessions.removeAll { $0.id == id }
+            } else {
+                primarySessions.removeAll { $0.id == id }
+            }
+            rebuildMergedAgentsAndSessions()
         }
         Haptics.tap(.medium)
         do {
-            try await api.deleteSession(id: id)
+            try await targetApi.deleteSession(id: id)
             messages[id] = nil
             removeAgentDraft(for: id)
             Task { await RelayDiskCache.shared.deleteAgentSession(id: id) }
         } catch {
             if let snapshot {
-                withAnimation { upsertSession(snapshot) }
+                withAnimation { upsertSession(snapshot, isLocal: local) }
             }
             showBanner("删除失败：\(error.localizedDescription)")
         }
     }
 
-    func fetchWorkspaces() async -> [String] {
-        guard let api else { return [] }
-        return (try? await api.workspaces()) ?? []
+    func fetchWorkspaces(forAgent agentId: String? = nil) async -> [String] {
+        let targetApi = agentId.flatMap { api(forAgent: $0) } ?? api
+        guard let targetApi else { return [] }
+        return (try? await targetApi.workspaces()) ?? []
     }
 
     // MARK: - Quotas
@@ -150,7 +161,8 @@ extension AppStore {
     // MARK: - Config switching
 
     func setConfig(sessionId: String, kind: ConfigKind, configId: String? = nil, value: ConfigValue) async {
-        guard let api, let previous = session(sessionId) else { return }
+        guard let targetApi = api(forSession: sessionId), let previous = session(sessionId) else { return }
+        let local = isLocalSession(sessionId)
         let key = configKey(sessionId, kind, configId)
         guard !pendingConfigKeys.contains(key) else { return }
 
@@ -158,27 +170,33 @@ extension AppStore {
         switch kind {
         case .model:
             optimistic.currentModelId = value.stringValue
+            if let idx = optimistic.configOptions.firstIndex(where: { $0.id == "model" }) {
+                optimistic.configOptions[idx].currentValue = value
+            }
         case .mode:
             optimistic.currentModeId = value.stringValue
         case .config:
             if let idx = optimistic.configOptions.firstIndex(where: { $0.id == configId }) {
                 optimistic.configOptions[idx].currentValue = value
             }
+            if configId == "model" {
+                optimistic.currentModelId = value.stringValue
+            }
         }
         withAnimation(.snappy(duration: 0.25)) {
-            replaceSessionInPlace(optimistic)
+            replaceSessionInPlace(optimistic, isLocal: local)
         }
         Haptics.selection()
 
         pendingConfigKeys.insert(key)
         defer { pendingConfigKeys.remove(key) }
         do {
-            let updated = try await api.setConfig(sessionId: sessionId, kind: kind, configId: configId, value: value)
+            let updated = try await targetApi.setConfig(sessionId: sessionId, kind: kind, configId: configId, value: value)
             withAnimation(.snappy(duration: 0.25)) {
-                replaceSessionInPlace(updated)
+                replaceSessionInPlace(updated, isLocal: local)
             }
         } catch {
-            withAnimation { replaceSessionInPlace(previous) }
+            withAnimation { replaceSessionInPlace(previous, isLocal: local) }
             Haptics.error()
             showBanner("切换失败：\(error.localizedDescription)")
         }
@@ -188,7 +206,7 @@ extension AppStore {
 
     @discardableResult
     func send(sessionId: String, text: String, attachments: [Attachment]) async -> Bool {
-        guard let api else { return false }
+        guard let targetApi = api(forSession: sessionId) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
 
@@ -208,7 +226,7 @@ extension AppStore {
         Haptics.tap(.soft)
 
         do {
-            let result = try await api.prompt(sessionId: sessionId, text: trimmed, attachmentIds: attachments.map(\.id))
+            let result = try await targetApi.prompt(sessionId: sessionId, text: trimmed, attachmentIds: attachments.map(\.id))
             if var list = messages[sessionId] {
                 list.removeAll { $0.id == localId }
                 messages[sessionId] = list
@@ -231,18 +249,19 @@ extension AppStore {
     }
 
     func cancel(sessionId: String) async {
-        guard let api else { return }
+        guard let targetApi = api(forSession: sessionId) else { return }
         Haptics.tap(.rigid)
         do {
-            _ = try await api.cancel(sessionId: sessionId)
+            _ = try await targetApi.cancel(sessionId: sessionId)
         } catch {
             showBanner("停止失败：\(error.localizedDescription)")
         }
     }
 
-    func upload(data: Data, filename: String, mimeType: String) async throws -> Attachment {
-        guard let api else { throw RelayAPIError.invalidURL }
-        return try await api.upload(data: data, filename: filename, mimeType: mimeType)
+    func upload(sessionId: String? = nil, data: Data, filename: String, mimeType: String) async throws -> Attachment {
+        let targetApi = sessionId.flatMap { api(forSession: $0) } ?? api
+        guard let targetApi else { throw RelayAPIError.invalidURL }
+        return try await targetApi.upload(data: data, filename: filename, mimeType: mimeType)
     }
 
     @discardableResult
@@ -263,36 +282,90 @@ extension AppStore {
 
     // MARK: - Local session & message helpers
 
-    func upsertSession(_ s: SessionSummary) {
-        if let idx = sessions.firstIndex(where: { $0.id == s.id }) {
-            sessions[idx] = s
+    func upsertSession(_ s: SessionSummary, isLocal: Bool? = nil) {
+        let targetLocal = isLocal ?? (isLocalSession(s.id) || (primarySessions.first(where: { $0.id == s.id }) == nil && isLocalAgent(s.agentId)))
+        if targetLocal {
+            if let idx = localSessions.firstIndex(where: { $0.id == s.id }) {
+                localSessions[idx] = s
+            } else {
+                localSessions.append(s)
+            }
         } else {
-            sessions.append(s)
+            if let idx = primarySessions.firstIndex(where: { $0.id == s.id }) {
+                primarySessions[idx] = s
+            } else {
+                primarySessions.append(s)
+            }
         }
-        sessions.sort { ($0.pinned ? 1 : 0, $0.updatedAt) > ($1.pinned ? 1 : 0, $1.updatedAt) }
+        rebuildMergedAgentsAndSessions()
     }
 
     /// Replace without reordering (used for config / rename so rows don't jump).
-    func replaceSessionInPlace(_ s: SessionSummary) {
+    func replaceSessionInPlace(_ s: SessionSummary, isLocal: Bool? = nil) {
+        let targetLocal = isLocal ?? isLocalSession(s.id)
+        if targetLocal {
+            if let idx = localSessions.firstIndex(where: { $0.id == s.id }) {
+                localSessions[idx] = s
+            }
+        } else {
+            if let idx = primarySessions.firstIndex(where: { $0.id == s.id }) {
+                primarySessions[idx] = s
+            }
+        }
         if let idx = sessions.firstIndex(where: { $0.id == s.id }) {
             sessions[idx] = s
         } else {
-            upsertSession(s)
+            upsertSession(s, isLocal: targetLocal)
         }
     }
 
     func removeSessionLocally(_ id: String) {
         withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
-            sessions.removeAll { $0.id == id }
+            localSessions.removeAll { $0.id == id }
+            primarySessions.removeAll { $0.id == id }
+            rebuildMergedAgentsAndSessions()
         }
         messages[id] = nil
         removeAgentDraft(for: id)
     }
 
     func setRunning(_ sessionId: String, _ running: Bool) {
+        if let idx = localSessions.firstIndex(where: { $0.id == sessionId }), localSessions[idx].isRunning != running {
+            localSessions[idx].isRunning = running
+        }
+        if let idx = primarySessions.firstIndex(where: { $0.id == sessionId }), primarySessions[idx].isRunning != running {
+            primarySessions[idx].isRunning = running
+        }
         guard let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
         if sessions[idx].isRunning != running {
             sessions[idx].isRunning = running
+        }
+    }
+
+    func updateSessionCommands(_ sessionId: String, _ commands: [SlashCommand]) {
+        if let idx = localSessions.firstIndex(where: { $0.id == sessionId }) {
+            localSessions[idx].availableCommands = commands
+        }
+        if let idx = primarySessions.firstIndex(where: { $0.id == sessionId }) {
+            primarySessions[idx].availableCommands = commands
+        }
+        if let idx = sessions.firstIndex(where: { $0.id == sessionId }) {
+            sessions[idx].availableCommands = commands
+        }
+    }
+
+    func updateSessionUsage(_ sessionId: String, contextUsed: Int, contextSize: Int) {
+        if let idx = localSessions.firstIndex(where: { $0.id == sessionId }) {
+            if contextSize > 0 { localSessions[idx].contextSize = contextSize }
+            localSessions[idx].contextUsed = contextUsed
+        }
+        if let idx = primarySessions.firstIndex(where: { $0.id == sessionId }) {
+            if contextSize > 0 { primarySessions[idx].contextSize = contextSize }
+            primarySessions[idx].contextUsed = contextUsed
+        }
+        if let idx = sessions.firstIndex(where: { $0.id == sessionId }) {
+            if contextSize > 0 { sessions[idx].contextSize = contextSize }
+            sessions[idx].contextUsed = contextUsed
         }
     }
 

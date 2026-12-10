@@ -25,7 +25,7 @@ extension AppStore {
         return str
     }
 
-    func handleSocketData(_ data: Data) {
+    func handleSocketData(_ data: Data, isLocal: Bool = false) {
         guard let header = try? Self.socketDecoder.decode(WSHeader.self, from: data) else { return }
         let sid = header.sessionId ?? ""
 
@@ -36,11 +36,11 @@ extension AppStore {
         case "session_created", "session_updated", "config_updated":
             if let s = decodePayload(WSSessionPayload.self, from: data)?.session {
                 if header.type == "session_created" {
-                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { upsertSession(s) }
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) { upsertSession(s, isLocal: isLocal) }
                 } else if header.type == "session_updated" {
-                    upsertSession(s)
+                    upsertSession(s, isLocal: isLocal)
                 } else {
-                    replaceSessionInPlace(s)
+                    replaceSessionInPlace(s, isLocal: isLocal)
                 }
             }
 
@@ -49,21 +49,18 @@ extension AppStore {
             removeSessionLocally(target)
 
         case "commands_updated":
-            if let commands = decodePayload(WSCommandsPayload.self, from: data)?.commands,
-               let idx = sessions.firstIndex(where: { $0.id == sid }) {
-                sessions[idx].availableCommands = commands
+            if let commands = decodePayload(WSCommandsPayload.self, from: data)?.commands {
+                updateSessionCommands(sid, commands)
             }
 
         case "usage_updated":
-            if let usage = decodePayload(WSUsagePayload.self, from: data),
-               let idx = sessions.firstIndex(where: { $0.id == sid }) {
-                if usage.contextSize > 0 { sessions[idx].contextSize = usage.contextSize }
-                sessions[idx].contextUsed = usage.contextUsed
+            if let usage = decodePayload(WSUsagePayload.self, from: data) {
+                updateSessionUsage(sid, contextUsed: usage.contextUsed, contextSize: usage.contextSize)
             }
 
         case "turn_started":
             guard let p = decodePayload(WSTurnStartedPayload.self, from: data) else { return }
-            if let s = p.session { upsertSession(s) }
+            if let s = p.session { upsertSession(s, isLocal: isLocal) }
             setRunning(sid, true)
             if let user = p.userMessage {
                 // Swap out our optimistic local echo if present
@@ -97,7 +94,7 @@ extension AppStore {
                 m.status = p.status ?? "completed"
                 if let usage = p.usage { m.usage = usage }
             }
-            if let s = p.session { upsertSession(s) }
+            if let s = p.session { upsertSession(s, isLocal: isLocal) }
             setRunning(sid, false)
             if activeSessionId == sid { Haptics.success() }
             if let list = messages[sid], let sess = session(sid) {
@@ -109,7 +106,7 @@ extension AppStore {
                 Task { await RelayDiskCache.shared.saveAgentSession(snapshot) }
                 Task { await self.reloadMessages(sid) }
             }
-            if quotas != nil {
+            if !isLocal && quotas != nil {
                 Task { await self.loadQuotas(refresh: true) }
             }
             if !isTavernGenerating && !sessions.contains(where: \.isRunning) {
@@ -125,7 +122,7 @@ extension AppStore {
                     m.content += m.content.isEmpty ? "请求出错: \(err)" : "\n\n> 请求出错: \(err)"
                 }
             }
-            if let s = p.session { upsertSession(s) }
+            if let s = p.session { upsertSession(s, isLocal: isLocal) }
             setRunning(sid, false)
             if activeSessionId == sid { Haptics.error() }
             if let err = p.error?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {

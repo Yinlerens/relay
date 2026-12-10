@@ -282,9 +282,18 @@ enum RelayFormat {
         return date.formatted(.dateTime.month().day())
     }
 
+    static func lastPathComponent(_ path: String) -> String {
+        let parts = path.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+        if let last = parts.last {
+            return String(last)
+        }
+        return path
+    }
+
     static func shortPath(_ path: String) -> String {
-        let parts = path.split(separator: "/")
+        let sep = path.contains("\\") && !path.contains("/") ? "\\" : "/"
+        let parts = path.split(whereSeparator: { $0 == "/" || $0 == "\\" })
         guard parts.count > 2 else { return path }
-        return "…/" + parts.suffix(2).joined(separator: "/")
+        return "…" + sep + parts.suffix(2).joined(separator: sep)
     }
 }

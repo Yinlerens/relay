@@ -173,7 +173,7 @@ struct UserMessageView: View {
                     Haptics.tap(.soft)
                     onOpenImage(image)
                 } label: {
-                    AuthImageView(attachmentId: image.id)
+                    AuthImageView(attachmentId: image.id, sessionId: message.sessionId)
                         .frame(width: side, height: side)
                         .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
                         .overlay(

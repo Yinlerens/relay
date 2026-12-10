@@ -71,7 +71,7 @@ struct NewSwarmSheet: View {
                         Eyebrow(text: "总控 Agent · 负责规划与调度")
                             .padding(.leading, 4)
                         VStack(spacing: 10) {
-                            ForEach(store.agents) { agent in
+                            ForEach(store.primaryAgents) { agent in
                                 agentCard(agent, selected: coordinatorAgentId == agent.id) {
                                     withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) {
                                         coordinatorAgentId = agent.id
@@ -86,7 +86,7 @@ struct NewSwarmSheet: View {
                         Eyebrow(text: "协作工人 Agent · 默认执行者")
                             .padding(.leading, 4)
                         VStack(spacing: 10) {
-                            ForEach(store.agents) { agent in
+                            ForEach(store.primaryAgents) { agent in
                                 agentCard(agent, selected: workerAgentId == agent.id) {
                                     withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) {
                                         workerAgentId = agent.id
@@ -123,16 +123,17 @@ struct NewSwarmSheet: View {
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .task {
+            let pool = store.primaryAgents
             if coordinatorAgentId == nil {
-                coordinatorAgentId = store.agents.first(where: { $0.id == "agy" })?.id ?? store.agents.first?.id
+                coordinatorAgentId = pool.first(where: { $0.id == "agy" })?.id ?? pool.first?.id
             }
             if workerAgentId == nil {
-                workerAgentId = store.agents.first(where: { $0.id == "codebuddy" })?.id
-                    ?? store.agents.first(where: { $0.id != coordinatorAgentId })?.id
-                    ?? store.agents.first?.id
+                workerAgentId = pool.first(where: { $0.id == "codebuddy" })?.id
+                    ?? pool.first(where: { $0.id != coordinatorAgentId })?.id
+                    ?? pool.first?.id
             }
             if selectedCwd.isEmpty { selectedCwd = store.defaultCwd }
-            let list = await store.fetchWorkspaces()
+            let list = await store.fetchWorkspaces(forAgent: coordinatorAgentId)
             withAnimation(.easeOut(duration: 0.25)) {
                 workspaces = list.isEmpty ? [store.defaultCwd].filter { !$0.isEmpty } : list
             }

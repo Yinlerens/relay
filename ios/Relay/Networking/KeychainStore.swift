@@ -8,6 +8,8 @@ enum KeychainStore {
     enum Key: String {
         case serverURL
         case bearerToken
+        case localServerURL
+        case localBearerToken
         case kuroSession
         case kuroDeviceId
         case zzzSession

@@ -211,7 +211,10 @@ struct SessionListView: View {
                                     Button {
                                         quickCreate(agent.id)
                                     } label: {
-                                        Label(agent.name, systemImage: store.style(for: agent.id).symbol)
+                                        Label(
+                                            store.isLocalAgent(agent.id) ? "\(agent.name)（电脑）" : agent.name,
+                                            systemImage: store.style(for: agent.id).symbol
+                                        )
                                     }
                                 }
                             }
@@ -492,6 +495,34 @@ struct SessionListView: View {
                 .contentTransition(.opacity)
             Spacer()
             if store.homeSection == .agent {
+                if store.isLocalNodeConfigured {
+                    let online = store.localSocketState == .connected
+                    Button {
+                        Haptics.tap(.soft)
+                        if online {
+                            showSettings = true
+                        } else {
+                            Task { await store.refreshLocalNode(silent: false) }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "desktopcomputer")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Circle()
+                                .fill(online ? Palette.success : Palette.textTertiary)
+                                .frame(width: 5.5, height: 5.5)
+                            Text(online ? "电脑在线" : "电脑离线")
+                        }
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(online ? Palette.textPrimary : Palette.textTertiary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Palette.fieldFill))
+                        .overlay(Capsule().stroke(Palette.hairline, lineWidth: 0.5))
+                    }
+                    .buttonStyle(.pressable)
+                    .accessibilityLabel("局域网电脑节点状态")
+                }
                 let running = store.sessions.filter(\.isRunning).count
                 if running > 0 {
                     Text("\(running) 个任务运行中")
@@ -743,6 +774,14 @@ struct SessionRow: View {
                         Text(agentName)
                             .foregroundStyle(style.tint)
                             .fontWeight(.semibold)
+                        if store.isLocalSession(session.id) {
+                            Text("电脑")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(style.tint)
+                                .padding(.horizontal, 5.5)
+                                .padding(.vertical, 1.5)
+                                .background(Capsule().fill(style.wash))
+                        }
                         if let model = session.currentModelName {
                             Text("·").foregroundStyle(Palette.textTertiary)
                             Text(model)

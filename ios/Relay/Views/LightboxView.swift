@@ -4,6 +4,7 @@ import UIKit
 /// Full-screen zoomable lightbox for authenticated image attachments.
 struct LightboxView: View {
     let attachment: Attachment
+    var sessionId: String? = nil
 
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
@@ -100,7 +101,7 @@ struct LightboxView: View {
                 image = cached
                 return
             }
-            guard let api = store.api else { return }
+            guard let api = sessionId.flatMap({ store.api(forSession: $0) }) ?? store.api else { return }
             let loaded = await AttachmentImageCache.shared.image(for: attachment.id, api: api)
             withAnimation(.easeOut(duration: 0.25)) { image = loaded }
         }

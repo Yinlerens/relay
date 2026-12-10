@@ -4,7 +4,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { createRelayServer, type RelayServerInstance } from "../src/app.js";
-import { SessionManager, type WsEventEnvelope } from "../src/acp/manager.js";
+import {
+  SessionManager,
+  extractConfigOptions,
+  extractEffectiveModels,
+  type WsEventEnvelope,
+} from "../src/acp/manager.js";
 import type { AgentProfile, AppConfig } from "../src/config.js";
 import { RelayDatabase } from "../src/db.js";
 import { cleanupOrphanUploads } from "../src/utils/uploads-cleanup.js";
@@ -825,6 +830,213 @@ describe("Session pinning & upload cleanup", () => {
       // 3) probeAgentModels returns hy4flash-free as defaultModelId even when a DB session switched to hy4std
       const probed = await manager.probeAgentModels("codebuddy");
       assert.equal(probed.defaultModelId, "hy4flash-free");
+    } finally {
+      await manager.disposeAll();
+    }
+  });
+
+  it("flattens grouped ACP configOptions cleanly and derives availableModels for resume-only agents like dsh", async () => {
+    const groupedRaw = [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: '["deepseek-official","deepseek-v4-flash"]',
+        options: [
+          {
+            group: "deepseek-official",
+            name: "DeepSeek",
+            options: [
+              { value: '["deepseek-official","deepseek-v4-flash"]', name: "deepseek-v4-flash" },
+              { value: '["deepseek-official","deepseek-flash"]', name: "DeepSeek-V4.1-Flash" },
+            ],
+          },
+          {
+            group: "deepseek-account",
+            name: "DeepSeek Account",
+            options: [
+              { value: '["deepseek-account","deepseek-flash"]', name: "DeepSeek-V4.1-Flash" },
+            ],
+          },
+        ],
+      },
+    ];
+    const flatCfg = extractConfigOptions(groupedRaw);
+    const modelCfg = flatCfg.find((c) => c.id === "model");
+    assert.ok(modelCfg?.options);
+    assert.deepEqual(
+      modelCfg.options.map((o) => o.name),
+      [
+        "deepseek-v4-flash",
+        "DeepSeek-V4.1-Flash (DeepSeek)",
+        "DeepSeek-V4.1-Flash (DeepSeek Account)",
+      ]
+    );
+    const eff = extractEffectiveModels(undefined, flatCfg);
+    assert.equal(eff.usesConfigModel, true);
+    assert.equal(eff.currentModelId, '["deepseek-official","deepseek-v4-flash"]');
+    assert.equal(eff.availableModels.length, 3);
+
+    // End-to-end mock dsh ACP agent test:
+    // - sessionCapabilities.resume = true, loadSession absent
+    // - promptCapabilities.image = false
+    // - session/load & session/set_model return -32601
+    // - models only in grouped configOptions
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-dsh-compat-"));
+    const config = makeTestConfig(tmpDir);
+    const traceFile = path.join(tmpDir, "dsh-trace.jsonl");
+    const mockDshScript = `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const traceFile = ${JSON.stringify(traceFile)};
+let curModel = '["deepseek-official","deepseek-v4-flash"]';
+let curEffort = "high";
+function send(o) { process.stdout.write(JSON.stringify(o) + "\\n"); }
+function cfg() {
+  return [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: curModel,
+      options: [
+        { group: "deepseek-official", name: "DeepSeek", options: [
+          { value: '["deepseek-official","deepseek-v4-flash"]', name: "deepseek-v4-flash" },
+          { value: '["deepseek-official","deepseek-flash"]', name: "DeepSeek-V4.1-Flash" }
+        ]},
+        { group: "deepseek-account", name: "DeepSeek Account", options: [
+          { value: '["deepseek-account","deepseek-flash"]', name: "DeepSeek-V4.1-Flash" }
+        ]}
+      ]
+    },
+    {
+      id: "reasoning_effort",
+      name: "Reasoning effort",
+      category: "thought_level",
+      type: "select",
+      currentValue: curEffort,
+      options: [{ value: "off", name: "Off" }, { value: "high", name: "High" }]
+    }
+  ];
+}
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  fs.appendFileSync(traceFile, JSON.stringify({ method: msg.method, params: msg.params || {} }) + "\\n");
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        protocolVersion: 1,
+        agentCapabilities: {
+          promptCapabilities: { image: false },
+          sessionCapabilities: { close: {}, list: {}, resume: {} }
+        }
+      }
+    });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "dsh-sess-1", configOptions: cfg() } });
+    return;
+  }
+  if (msg.method === "session/resume") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: cfg() } });
+    return;
+  }
+  if (msg.method === "session/load" || msg.method === "session/set_model") {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    if (msg.params?.configId === "model") curModel = String(msg.params.value);
+    if (msg.params?.configId === "reasoning_effort") curEffort = String(msg.params.value);
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: cfg() } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: msg.params?.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "DSH reply OK" } }
+      }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+});
+`;
+    const scriptPath = path.join(tmpDir, "mock-dsh.cjs");
+    fs.writeFileSync(scriptPath, mockDshScript, "utf8");
+
+    db = new RelayDatabase(config.dbPath);
+    const uploadPath = path.join(config.uploadsDir, "img-1.png");
+    fs.writeFileSync(uploadPath, Buffer.from("fake-png"));
+    const uploadId = "dsh-upload-img-1";
+    db.createUpload({
+      id: uploadId,
+      filename: "screen.png",
+      mimeType: "image/png",
+      sizeBytes: 8,
+      diskPath: uploadPath,
+      createdAt: Date.now(),
+    });
+
+    const dshAgent: AgentProfile = {
+      id: "dsh",
+      name: "DeepSeek Harness",
+      subtitle: "PC LAN",
+      icon: "brain",
+      accent: "amber",
+      command: process.execPath,
+      args: [scriptPath],
+    };
+    const manager = new SessionManager(config, db, [dshAgent]);
+
+    try {
+      const created = await manager.createSession({ agentId: "dsh", title: "DSH Test" });
+      assert.equal(created.availableModels.length, 3);
+      assert.equal(created.currentModelId, '["deepseek-official","deepseek-v4-flash"]');
+
+      // Switch model via config option
+      const switched = await manager.updateSessionConfig(created.id, {
+        kind: "model",
+        value: '["deepseek-account","deepseek-flash"]',
+      });
+      assert.equal(switched.currentModelId, '["deepseek-account","deepseek-flash"]');
+
+      // Dispose worker, then send prompt with an image attachment -> must use session/resume and downgrade image block to text path note
+      await manager.disposeSessionWorker(created.id);
+      fs.writeFileSync(traceFile, "", "utf8");
+
+      const donePromise = waitForEvent(manager, created.id, (ev) => ev.type === "turn_completed");
+      await manager.startPrompt(created.id, {
+        text: "Look at this screenshot",
+        attachmentIds: [uploadId],
+      });
+      await donePromise;
+
+      const traceEntries = fs
+        .readFileSync(traceFile, "utf8")
+        .trim()
+        .split("\n")
+        .map((l) => JSON.parse(l) as { method: string; params: Record<string, unknown> });
+      assert.ok(traceEntries.some((e) => e.method === "session/resume"), "expected session/resume");
+      assert.equal(traceEntries.some((e) => e.method === "session/load"), false, "should skip session/load");
+      const promptEntry = traceEntries.find((e) => e.method === "session/prompt");
+      assert.ok(promptEntry);
+      const blocks = (promptEntry.params.prompt as Array<Record<string, unknown>>) || [];
+      assert.equal(blocks.some((b) => b.type === "image"), false, "must not send image block when image=false");
+      assert.ok(
+        blocks.some((b) => typeof b.text === "string" && b.text.includes("screen.png")),
+        "expected image fallback path note in prompt text"
+      );
     } finally {
       await manager.disposeAll();
     }
