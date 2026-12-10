@@ -1782,23 +1782,39 @@ export class TavernBridge implements TavernBridgeLike {
                 }
 
                 for (let attempt = 0; attempt < 5; attempt++) {
-                  await ctx.selectCharacterById(String(characterId));
-                  if (Number(ctx.characterId) === characterId) {
+                  const curCtx = st.getContext();
+                  if (!curCtx.characters[characterId] && typeof curCtx.getCharacters === "function") {
+                    await curCtx.getCharacters();
+                  }
+                  await curCtx.selectCharacterById(String(characterId));
+                  const afterCtx = st.getContext();
+                  const rawAfter = afterCtx?.characterId;
+                  const afterId =
+                    rawAfter !== undefined && rawAfter !== null && rawAfter !== ""
+                      ? Number(rawAfter)
+                      : NaN;
+                  if (afterId === characterId) {
                     break;
                   }
                   if (attempt < 4) {
                     await new Promise((r) => setTimeout(r, 250));
                   }
                 }
-                if (Number(ctx.characterId) !== characterId) {
+                const verifyCtx = st.getContext();
+                const rawVerified = verifyCtx?.characterId;
+                const verifiedId =
+                  rawVerified !== undefined && rawVerified !== null && rawVerified !== ""
+                    ? Number(rawVerified)
+                    : NaN;
+                if (verifiedId !== characterId) {
                   throw new Error("ST_SELECT_MISMATCH");
                 }
 
                 if (createNew) {
-                  await ctx.executeSlashCommandsWithOptions("/newchat");
+                  await verifyCtx.executeSlashCommandsWithOptions("/newchat");
                 } else if (chatFile && chatFile.trim()) {
                   const cleanName = chatFile.trim().replace(/\.jsonl$/i, "");
-                  await ctx.openCharacterChat(cleanName);
+                  await verifyCtx.openCharacterChat(cleanName);
                 }
               },
               {

@@ -182,7 +182,7 @@ extension AppStore {
     }
 
     func clearTavernGenerationError(characterId: Int) async {
-        withAnimation(.easeOut(duration: 0.2)) {
+        _ = withAnimation(.easeOut(duration: 0.2)) {
             tavernGenerationErrors.removeValue(forKey: characterId)
         }
         if tavernStatus?.lastGenerationError?.characterId == characterId {
@@ -496,8 +496,10 @@ extension AppStore {
             let res = try await api.tavernCurrent(characterId: characterId)
             let resolvedId = res.state.character?.id ?? characterId
             guard resolvedId == characterId else { return }
-            let existing = existingConversationForMerge(characterId: characterId, chatFile: res.state.chatFile)
-                ?? (await cachedTavernConversation(characterId: characterId, chatFile: res.state.chatFile))
+            var existing = existingConversationForMerge(characterId: characterId, chatFile: res.state.chatFile)
+            if existing == nil {
+                existing = await cachedTavernConversation(characterId: characterId, chatFile: res.state.chatFile)
+            }
             let merged = mergeTavernState(incoming: res.state, existing: existing, isReset: false)
             applyTavernState(merged, expectedCharacterId: characterId, persist: true)
         } catch {
