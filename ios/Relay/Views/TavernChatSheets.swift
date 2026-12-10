@@ -146,6 +146,7 @@ struct TavernChatHistorySheet: View {
 // MARK: - Edit message sheet
 
 struct TavernEditMessageSheet: View {
+    let characterId: Int
     let message: TavernMessage
 
     @Environment(AppStore.self) private var store
@@ -179,7 +180,7 @@ struct TavernEditMessageSheet: View {
                         saving = true
                         let updated = draft
                         Task {
-                            let ok = await store.editTavernMessage(mesId: message.mesId, text: updated)
+                            let ok = await store.editTavernMessage(mesId: message.mesId, text: updated, characterId: characterId)
                             saving = false
                             if ok { dismiss() }
                         }

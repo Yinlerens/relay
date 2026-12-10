@@ -17,6 +17,7 @@ export interface PwPage {
   evaluate<R = unknown, A = unknown>(fn: string | ((arg: A) => R | Promise<R>), arg?: A): Promise<R>;
   exposeFunction(name: string, fn: (...args: unknown[]) => unknown): Promise<void>;
   isClosed(): boolean;
+  close(): Promise<void>;
   on(event: string, listener: (...args: unknown[]) => void): void;
 }
 

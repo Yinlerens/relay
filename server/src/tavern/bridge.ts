@@ -53,73 +53,191 @@ import type {
 
 export { classifyTavernError, extractTavernResponseError, formatTavernHttpError };
 
+export interface TavernBridgeOptions {
+  playwrightLoader?: () => Promise<PwModule>;
+  maxPages?: number;
+  idleTabTtlMs?: number;
+}
+
+interface TavernPageSession {
+  id: number;
+  page: PwPage;
+  queue: Promise<unknown>;
+  ready: boolean;
+  characterId: number | null;
+  characterName: string | null;
+  characterAvatar: string | null;
+  chatFile: string | null;
+  claimedForCharId: number | null;
+  isGenerating: boolean;
+  sawLiveGenerating: boolean;
+  generationStartedAt: number;
+  lastUsedAt: number;
+
+  streamPollTimer: NodeJS.Timeout | null;
+  deltaThrottleTimer: NodeJS.Timeout | null;
+  finalizeTimer: NodeJS.Timeout | null;
+  delayedCheckTimer: NodeJS.Timeout | null;
+  renderRefreshTimer: NodeJS.Timeout | null;
+  lastDeltaEmitAt: number;
+  lastDeltaKey: string;
+
+  lastSyncedDiskSig: string;
+  lastSyncedCharAvatar: string;
+  localWriteGraceUntil: number;
+  postLocalSnapshotTimer: NodeJS.Timeout | null;
+  externalSyncDebounceTimer: NodeJS.Timeout | null;
+  externalSyncPendingSig: string;
+  externalSyncInFlight: boolean;
+
+  lastErrorEmitAt: number;
+  lastErrorEmitKey: string;
+  lastGenerationError: TavernGenerationError | null;
+  listenersAttached: boolean;
+}
+
 export class TavernBridge implements TavernBridgeLike {
   private readonly authStore: TavernAuthStore;
+  private readonly maxPages: number;
+  private readonly idleTabTtlMs: number;
+  private readonly playwrightLoader: () => Promise<PwModule>;
+
   private context: PwBrowserContext | null = null;
-  private page: PwPage | null = null;
+  private sessions: TavernPageSession[] = [];
+  private nextSessionId = 1;
   private initPromise: Promise<void> | null = null;
-  private queue: Promise<unknown> = Promise.resolve();
+  private poolQueue: Promise<unknown> = Promise.resolve();
   private disposed = false;
 
   private ready = false;
   private needsLogin = false;
   private handle: string | null = null;
-  private currentCharacterId: number | null = null;
-  private currentCharacterName: string | null = null;
-  private currentCharacterAvatar: string | null = null;
-  private currentChatFile: string | null = null;
-  private isGenerating = false;
+  private focusedCharacterId: number | null = null;
   private lastError: string | null = null;
   private loginUsers: TavernLoginUser[] = [];
 
-  private streamPollTimer: NodeJS.Timeout | null = null;
-  private deltaThrottleTimer: NodeJS.Timeout | null = null;
-  private finalizeTimer: NodeJS.Timeout | null = null;
-  private delayedCheckTimer: NodeJS.Timeout | null = null;
-  private renderRefreshTimer: NodeJS.Timeout | null = null;
-  private lastDeltaEmitAt = 0;
-  private lastDeltaKey = "";
-  private generationStartedAt = 0;
-  private sawLiveGenerating = false;
-
-  private lastSyncedDiskSig = "";
-  private lastSyncedCharAvatar = "";
-  private localWriteGraceUntil = 0;
   private externalSyncPollTimer: NodeJS.Timeout | null = null;
-  private externalSyncDebounceTimer: NodeJS.Timeout | null = null;
-  private postLocalSnapshotTimer: NodeJS.Timeout | null = null;
-  private externalSyncPendingSig = "";
-  private externalSyncInFlight = false;
-  private responseListenerPage: PwPage | null = null;
-  private lastErrorEmitAt = 0;
-  private lastErrorEmitKey = "";
-  private lastGenerationError: TavernGenerationError | null = null;
+  private idleReapTimer: NodeJS.Timeout | null = null;
 
   constructor(
     private readonly config: AppConfig,
     private readonly db: RelayDatabase,
-    private readonly sessionManager: SessionManager
+    private readonly sessionManager: SessionManager,
+    options?: TavernBridgeOptions
   ) {
     this.authStore = new TavernAuthStore(
       config.tavernAuthPath,
       config.relayToken,
       config.dataDir
     );
+    const rawMax = options?.maxPages ?? config.tavernMaxPages ?? 4;
+    this.maxPages = Math.min(6, Math.max(1, rawMax));
+    this.idleTabTtlMs = options?.idleTabTtlMs ?? 30 * 60_000;
+    this.playwrightLoader =
+      options?.playwrightLoader ??
+      (async () => {
+        const playwrightModuleName = "playwright";
+        return (await import(playwrightModuleName)) as PwModule;
+      });
   }
 
-  private buildStatus(): TavernStatus {
+  private createEmptySession(page: PwPage): TavernPageSession {
+    return {
+      id: this.nextSessionId++,
+      page,
+      queue: Promise.resolve(),
+      ready: false,
+      characterId: null,
+      characterName: null,
+      characterAvatar: null,
+      chatFile: null,
+      claimedForCharId: null,
+      isGenerating: false,
+      sawLiveGenerating: false,
+      generationStartedAt: 0,
+      lastUsedAt: Date.now(),
+
+      streamPollTimer: null,
+      deltaThrottleTimer: null,
+      finalizeTimer: null,
+      delayedCheckTimer: null,
+      renderRefreshTimer: null,
+      lastDeltaEmitAt: 0,
+      lastDeltaKey: "",
+
+      lastSyncedDiskSig: "",
+      lastSyncedCharAvatar: "",
+      localWriteGraceUntil: 0,
+      postLocalSnapshotTimer: null,
+      externalSyncDebounceTimer: null,
+      externalSyncPendingSig: "",
+      externalSyncInFlight: false,
+
+      lastErrorEmitAt: 0,
+      lastErrorEmitKey: "",
+      lastGenerationError: null,
+      listenersAttached: false,
+    };
+  }
+
+  private liveSessions(): TavernPageSession[] {
+    return this.sessions.filter((s) => !s.page.isClosed());
+  }
+
+  private getControlSession(): TavernPageSession | null {
+    const alive = this.liveSessions();
+    if (alive.length === 0) return null;
+    if (this.focusedCharacterId !== null) {
+      const focused = alive.find((s) => s.ready && s.characterId === this.focusedCharacterId);
+      if (focused) return focused;
+    }
+    return alive.find((s) => s.ready) ?? alive[0];
+  }
+
+  private buildStatus(forSession?: TavernPageSession | null): TavernStatus {
+    const alive = this.liveSessions().filter((s) => s.ready);
+    const generatingCharacterIds = Array.from(
+      new Set(
+        alive
+          .filter((s) => s.isGenerating && s.characterId !== null)
+          .map((s) => s.characterId as number)
+      )
+    ).sort((a, b) => a - b);
+
+    const generationErrorsByCharacter: Record<string, TavernGenerationError> = {};
+    for (const s of alive) {
+      if (s.lastGenerationError && s.characterId !== null) {
+        generationErrorsByCharacter[String(s.characterId)] = s.lastGenerationError;
+      }
+    }
+
+    const focused =
+      (this.focusedCharacterId !== null
+        ? alive.find((s) => s.characterId === this.focusedCharacterId)
+        : undefined) ??
+      alive[0] ??
+      null;
+    const statusSession = forSession ?? focused;
+
     return {
       enabled: this.config.tavernEnabled,
       ready: this.ready,
       needsLogin: this.needsLogin,
       handle: this.handle,
       publicUrl: this.config.stPublicUrl,
-      currentCharacterId: this.currentCharacterId,
-      currentCharacterName: this.currentCharacterName,
-      currentChatFile: this.currentChatFile,
-      isGenerating: this.isGenerating,
+      currentCharacterId: statusSession?.characterId ?? null,
+      currentCharacterName: statusSession?.characterName ?? null,
+      currentChatFile: statusSession?.chatFile ?? null,
+      isGenerating: generatingCharacterIds.length > 0 || alive.some((s) => s.isGenerating),
+      generatingCharacterIds,
       lastError: this.lastError,
-      lastGenerationError: this.lastGenerationError,
+      lastGenerationError:
+        statusSession?.lastGenerationError ??
+        Object.values(generationErrorsByCharacter)[0] ??
+        null,
+      ...(Object.keys(generationErrorsByCharacter).length > 0
+        ? { generationErrorsByCharacter }
+        : {}),
     };
   }
 
@@ -129,13 +247,18 @@ export class TavernBridge implements TavernBridgeLike {
     });
   }
 
-  clearGenerationError(): { ok: true; status: TavernStatus } {
-    this.lastGenerationError = null;
+  clearGenerationError(characterId?: number): { ok: true; status: TavernStatus } {
+    for (const s of this.sessions) {
+      if (characterId === undefined || s.characterId === characterId) {
+        s.lastGenerationError = null;
+      }
+    }
     this.emitStatus();
     return { ok: true, status: this.buildStatus() };
   }
 
   private emitTavernError(
+    session: TavernPageSession,
     message: string,
     statusCode?: number,
     explicitKind?: TavernErrorKind
@@ -145,31 +268,32 @@ export class TavernBridge implements TavernBridgeLike {
 
     const now = Date.now();
     if (
-      now - this.lastErrorEmitAt < 2500 &&
-      (clean === this.lastErrorEmitKey || (!statusCode && this.lastErrorEmitKey.includes("(")))
+      now - session.lastErrorEmitAt < 2500 &&
+      (clean === session.lastErrorEmitKey ||
+        (!statusCode && session.lastErrorEmitKey.includes("(")))
     ) {
       return;
     }
-    this.lastErrorEmitAt = now;
-    this.lastErrorEmitKey = clean;
+    session.lastErrorEmitAt = now;
+    session.lastErrorEmitKey = clean;
 
     const errObj: TavernGenerationError = {
       id: crypto.randomUUID(),
-      characterId: this.currentCharacterId,
-      characterName: this.currentCharacterName,
-      chatFile: this.currentChatFile,
+      characterId: session.characterId,
+      characterName: session.characterName,
+      chatFile: session.chatFile,
       code: statusCode ?? null,
       kind: explicitKind ?? classifyTavernError(clean, statusCode),
       message: clean,
       occurredAt: now,
     };
-    this.lastGenerationError = errObj;
+    session.lastGenerationError = errObj;
 
-    if (this.isGenerating) {
-      this.stopStreamPolling();
-      this.isGenerating = false;
-      this.sawLiveGenerating = false;
-      this.generationStartedAt = 0;
+    if (session.isGenerating) {
+      this.stopStreamPolling(session);
+      session.isGenerating = false;
+      session.sawLiveGenerating = false;
+      session.generationStartedAt = 0;
     }
     this.emitStatus();
 
@@ -177,14 +301,23 @@ export class TavernBridge implements TavernBridgeLike {
 
     const barkUrl = this.db.getSetting("bark_url");
     if (barkUrl) {
-      const charLabel = this.currentCharacterName || "角色";
+      const charLabel = session.characterName || "角色";
       void sendBarkNotification(barkUrl, `酒馆 · ${charLabel}生成失败`, clean);
     }
   }
 
-  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(fn, fn);
-    this.queue = run.then(
+  private enqueuePool<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.poolQueue.then(fn, fn);
+    this.poolQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  private enqueueOnSession<T>(session: TavernPageSession, fn: () => Promise<T>): Promise<T> {
+    const run = session.queue.then(fn, fn);
+    session.queue = run.then(
       () => undefined,
       () => undefined
     );
@@ -205,7 +338,11 @@ export class TavernBridge implements TavernBridgeLike {
     if (this.disposed) {
       throw httpError(503, "Tavern bridge has been disposed");
     }
-    if (this.page && !this.page.isClosed() && (this.ready || this.needsLogin)) {
+    if (
+      this.context &&
+      this.liveSessions().length > 0 &&
+      (this.ready || this.needsLogin)
+    ) {
       return;
     }
     if (this.initPromise) {
@@ -226,28 +363,123 @@ export class TavernBridge implements TavernBridgeLike {
     return this.initPromise;
   }
 
+  private async attachSessionListeners(session: TavernPageSession): Promise<void> {
+    if (session.listenersAttached) return;
+    session.listenersAttached = true;
+
+    session.page.on("response", (rawRes: unknown) => {
+      const res = rawRes as PwResponse | undefined;
+      if (!res || typeof res.status !== "function" || typeof res.url !== "function") return;
+      const url = res.url();
+      if (
+        !/\/api\/backends\/[^/]+\/generate\b|\/api\/(?:google|openai|anthropic|claude|openrouter)\/|\/generate\b/i.test(
+          url
+        )
+      ) {
+        return;
+      }
+      const status = res.status();
+      const hdrs = typeof res.headers === "function" ? res.headers() : {};
+      const contentType = String(
+        hdrs["content-type"] || hdrs["Content-Type"] || ""
+      ).toLowerCase();
+      if (status < 400 && !contentType.includes("json") && !contentType.includes("event-stream")) {
+        return;
+      }
+      void res
+        .text()
+        .catch(() => "")
+        .then((body) => {
+          const extracted = extractTavernResponseError(status, contentType, body);
+          if (extracted) {
+            this.emitTavernError(
+              session,
+              extracted.message,
+              extracted.code ?? undefined,
+              extracted.kind
+            );
+          }
+        });
+    });
+
+    session.page.on("close", () => {
+      this.cleanupSessionTimers(session);
+      session.ready = false;
+      const idx = this.sessions.indexOf(session);
+      if (idx !== -1) {
+        this.sessions.splice(idx, 1);
+      }
+      if (session.characterId !== null && this.focusedCharacterId === session.characterId) {
+        const nextAlive = this.liveSessions().find((s) => s.ready && s.characterId !== null);
+        this.focusedCharacterId = nextAlive?.characterId ?? null;
+      }
+      if (!this.disposed) {
+        this.emitStatus();
+      }
+    });
+
+    try {
+      await session.page.exposeFunction("__relayTavernEvent", (name: unknown, payload: unknown) => {
+        this.handlePageEvent(session, String(name || ""), payload);
+      });
+    } catch {
+      // Function already exposed on reused page
+    }
+  }
+
+  private async createAndInitSession(
+    existingPage?: PwPage,
+    skipAutoLogin = false
+  ): Promise<TavernPageSession> {
+    if (!this.context) {
+      throw httpError(503, "Tavern browser context unavailable");
+    }
+    const page = existingPage ?? (await this.context.newPage());
+    const session = this.createEmptySession(page);
+    await this.attachSessionListeners(session);
+    this.sessions.push(session);
+
+    try {
+      await page.goto(this.config.stUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      await this.waitForAppOrLogin(session, skipAutoLogin);
+      return session;
+    } catch (err) {
+      this.cleanupSessionTimers(session);
+      const idx = this.sessions.indexOf(session);
+      if (idx !== -1) {
+        this.sessions.splice(idx, 1);
+      }
+      if (!existingPage && !page.isClosed()) {
+        await page.close().catch(() => {});
+      }
+      throw err;
+    }
+  }
+
   private async launchAndConnect(): Promise<void> {
     if (!this.context) {
       fs.mkdirSync(this.config.tavernProfileDir, { recursive: true });
-      const playwrightModuleName = "playwright";
-      const pw = (await import(playwrightModuleName)) as PwModule;
-      const createdContext = await pw.chromium.launchPersistentContext(this.config.tavernProfileDir, {
-        headless: true,
-        viewport: { width: 390, height: 844 },
-        deviceScaleFactor: 2,
-        args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
-      });
+      const pw = await this.playwrightLoader();
+      const createdContext = await pw.chromium.launchPersistentContext(
+        this.config.tavernProfileDir,
+        {
+          headless: true,
+          viewport: { width: 390, height: 844 },
+          deviceScaleFactor: 2,
+          args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+        }
+      );
       createdContext.on("close", () => {
         if (this.context === createdContext) {
           this.context = null;
-          this.page = null;
+          for (const s of this.sessions) {
+            this.cleanupSessionTimers(s);
+            s.ready = false;
+          }
+          this.sessions = [];
           this.ready = false;
-          this.isGenerating = false;
-          this.sawLiveGenerating = false;
-          this.generationStartedAt = 0;
-          this.stopStreamPolling();
-          this.clearFinalizationTimers();
-          this.stopExternalChatWatcher();
+          this.focusedCharacterId = null;
+          this.stopGlobalTimers();
           if (!this.disposed) {
             this.emitStatus();
           }
@@ -257,58 +489,39 @@ export class TavernBridge implements TavernBridgeLike {
     }
 
     const existingPages = this.context.pages().filter((p) => !p.isClosed());
-    this.page = existingPages[0] ?? (await this.context.newPage());
-
-    if (this.responseListenerPage !== this.page) {
-      this.responseListenerPage = this.page;
-      this.page.on("response", (rawRes: unknown) => {
-        const res = rawRes as PwResponse | undefined;
-        if (!res || typeof res.status !== "function" || typeof res.url !== "function") return;
-        const url = res.url();
-        if (
-          !/\/api\/backends\/[^/]+\/generate\b|\/api\/(?:google|openai|anthropic|claude|openrouter)\/|\/generate\b/i.test(
-            url
-          )
-        ) {
-          return;
-        }
-        const status = res.status();
-        const hdrs = typeof res.headers === "function" ? res.headers() : {};
-        const contentType = String(hdrs["content-type"] || hdrs["Content-Type"] || "").toLowerCase();
-        if (status < 400 && !contentType.includes("json") && !contentType.includes("event-stream")) {
-          return;
-        }
-        void res
-          .text()
-          .catch(() => "")
-          .then((body) => {
-            const extracted = extractTavernResponseError(status, contentType, body);
-            if (extracted) {
-              this.emitTavernError(extracted.message, extracted.code ?? undefined, extracted.kind);
-            }
-          });
-      });
+    for (const extra of existingPages.slice(1)) {
+      await extra.close().catch(() => {});
     }
 
-    try {
-      await this.page.exposeFunction("__relayTavernEvent", (name: unknown, payload: unknown) => {
-        this.handlePageEvent(String(name || ""), payload);
-      });
-    } catch {
-      // Function already exposed on reused page
-    }
+    const existingPrimary = existingPages[0];
+    const reused = existingPrimary
+      ? this.sessions.find((s) => s.page === existingPrimary)
+      : undefined;
 
-    await this.page.goto(this.config.stUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
-    await this.waitForAppOrLogin(false);
+    if (reused) {
+      await this.attachSessionListeners(reused);
+      await reused.page.goto(this.config.stUrl, {
+        waitUntil: "domcontentloaded",
+        timeout: 30_000,
+      });
+      await this.waitForAppOrLogin(reused, false);
+    } else {
+      await this.createAndInitSession(existingPrimary, false);
+    }
   }
 
-  private async waitForAppOrLogin(skipAutoLogin: boolean): Promise<void> {
-    const page = this.page;
+  private async waitForAppOrLogin(
+    session: TavernPageSession,
+    skipAutoLogin: boolean
+  ): Promise<void> {
+    const page = session.page;
     if (!page || page.isClosed()) {
       throw httpError(503, "Tavern browser page unavailable");
     }
 
     const markReadyAndBind = async () => {
+      session.ready = true;
+      session.lastUsedAt = Date.now();
       this.ready = true;
       this.needsLogin = false;
       this.lastError = null;
@@ -317,10 +530,14 @@ export class TavernBridge implements TavernBridgeLike {
       if (!this.handle && saved?.handle) {
         this.handle = saved.handle;
       }
-      await this.bindPageEvents();
-      await this.syncCurrentSelectionMeta();
-      this.captureBaselineDiskSnapshot();
+      await this.bindPageEvents(session);
+      await this.syncSessionSelectionMeta(session);
+      if (this.focusedCharacterId === null && session.characterId !== null) {
+        this.focusedCharacterId = session.characterId;
+      }
+      this.captureBaselineDiskSnapshot(session);
       this.startExternalChatWatcher();
+      this.startIdleTabReaper();
       this.emitStatus();
     };
 
@@ -339,22 +556,26 @@ export class TavernBridge implements TavernBridgeLike {
         if (!skipAutoLogin) {
           const saved = this.authStore.loadCredentials();
           if (saved) {
-            const ok = await this.performLoginInPage(saved.handle, saved.password).catch(
+            const ok = await this.performLoginInPage(session, saved.handle, saved.password).catch(
               () => ({ ok: false, error: "" })
             );
             if (ok.ok) {
               this.handle = saved.handle;
-              await page.goto(this.config.stUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
-              await this.waitForAppOrLogin(true);
+              await page.goto(this.config.stUrl, {
+                waitUntil: "domcontentloaded",
+                timeout: 30_000,
+              });
+              await this.waitForAppOrLogin(session, true);
               return;
             }
           }
         }
 
+        session.ready = false;
         this.ready = false;
         this.needsLogin = true;
         this.lastError = null;
-        this.loginUsers = await this.fetchLoginUsersInPage();
+        this.loginUsers = await this.fetchLoginUsersInPage(session);
         this.emitStatus();
         return;
       }
@@ -389,8 +610,8 @@ export class TavernBridge implements TavernBridgeLike {
     throw new Error("Timed out waiting for SillyTavern UI to initialize");
   }
 
-  private async fetchLoginUsersInPage(): Promise<TavernLoginUser[]> {
-    const page = this.page;
+  private async fetchLoginUsersInPage(session: TavernPageSession): Promise<TavernLoginUser[]> {
+    const page = session.page;
     if (!page || page.isClosed()) return [];
     try {
       return await page.evaluate<TavernLoginUser[]>(TAVERN_FETCH_LOGIN_USERS_SCRIPT);
@@ -400,10 +621,11 @@ export class TavernBridge implements TavernBridgeLike {
   }
 
   private async performLoginInPage(
+    session: TavernPageSession,
     handle: string,
     password: string
   ): Promise<{ ok: boolean; error?: string }> {
-    const page = this.page;
+    const page = session.page;
     if (!page || page.isClosed()) {
       return { ok: false, error: "Tavern browser page unavailable" };
     }
@@ -434,15 +656,15 @@ export class TavernBridge implements TavernBridgeLike {
     );
   }
 
-  private async bindPageEvents(): Promise<void> {
-    const page = this.page;
+  private async bindPageEvents(session: TavernPageSession): Promise<void> {
+    const page = session.page;
     if (!page || page.isClosed()) return;
     await page.evaluate(TAVERN_BIND_PAGE_EVENTS_SCRIPT);
   }
 
-  private async syncCurrentSelectionMeta(): Promise<void> {
-    const page = this.page;
-    if (!page || page.isClosed() || !this.ready) return;
+  private async syncSessionSelectionMeta(session: TavernPageSession): Promise<void> {
+    const page = session.page;
+    if (!page || page.isClosed() || !session.ready) return;
     try {
       const meta = await page.evaluate<{
         characterId: number | null;
@@ -451,131 +673,195 @@ export class TavernBridge implements TavernBridgeLike {
         chatFile: string | null;
         isLiveGenerating: boolean;
       }>(TAVERN_CURRENT_META_SCRIPT);
-      this.currentCharacterId = meta.characterId;
-      this.currentCharacterName = meta.characterName;
-      this.currentCharacterAvatar = meta.characterAvatar;
-      this.currentChatFile = meta.chatFile;
-      this.reconcileLiveGenerating(meta.isLiveGenerating);
+      session.characterId = meta.characterId;
+      session.characterName = meta.characterName;
+      session.characterAvatar = meta.characterAvatar;
+      session.chatFile = meta.chatFile;
+      this.reconcileLiveGenerating(session, meta.isLiveGenerating);
     } catch {
       // ignore transient eval error
     }
   }
 
-  private captureBaselineDiskSnapshot(): void {
+  private captureBaselineDiskSnapshot(session: TavernPageSession): void {
     const snap = readCharacterChatsDiskSnapshot(
       this.config.stDataDir,
       this.handle,
-      this.currentCharacterAvatar
+      session.characterAvatar
     );
-    this.lastSyncedCharAvatar = this.currentCharacterAvatar ?? "";
-    this.lastSyncedDiskSig = snap?.signature ?? "";
+    session.lastSyncedCharAvatar = session.characterAvatar ?? "";
+    session.lastSyncedDiskSig = snap?.signature ?? "";
   }
 
-  private markLocalMutationAndSnapshot(): void {
-    this.localWriteGraceUntil = Date.now() + 2_500;
-    this.captureBaselineDiskSnapshot();
-    if (this.postLocalSnapshotTimer) {
-      clearTimeout(this.postLocalSnapshotTimer);
+  private markLocalMutationAndSnapshot(session: TavernPageSession): void {
+    session.localWriteGraceUntil = Date.now() + 2_500;
+    this.captureBaselineDiskSnapshot(session);
+    if (session.postLocalSnapshotTimer) {
+      clearTimeout(session.postLocalSnapshotTimer);
     }
-    this.postLocalSnapshotTimer = setTimeout(() => {
-      this.postLocalSnapshotTimer = null;
-      if (!this.disposed && this.ready) {
-        this.captureBaselineDiskSnapshot();
+    session.postLocalSnapshotTimer = setTimeout(() => {
+      session.postLocalSnapshotTimer = null;
+      if (!this.disposed && session.ready && !session.page.isClosed()) {
+        this.captureBaselineDiskSnapshot(session);
       }
     }, 1400);
-    this.postLocalSnapshotTimer.unref();
+    session.postLocalSnapshotTimer.unref();
   }
 
-  private stopExternalChatWatcher(): void {
+  private clearSessionExternalTimers(session: TavernPageSession): void {
+    if (session.externalSyncDebounceTimer) {
+      clearTimeout(session.externalSyncDebounceTimer);
+      session.externalSyncDebounceTimer = null;
+    }
+    if (session.postLocalSnapshotTimer) {
+      clearTimeout(session.postLocalSnapshotTimer);
+      session.postLocalSnapshotTimer = null;
+    }
+    session.externalSyncPendingSig = "";
+    session.externalSyncInFlight = false;
+  }
+
+  private cleanupSessionTimers(session: TavernPageSession): void {
+    this.stopStreamPolling(session);
+    this.clearFinalizationTimers(session);
+    this.clearSessionExternalTimers(session);
+  }
+
+  private stopGlobalTimers(): void {
     if (this.externalSyncPollTimer) {
       clearInterval(this.externalSyncPollTimer);
       this.externalSyncPollTimer = null;
     }
-    if (this.externalSyncDebounceTimer) {
-      clearTimeout(this.externalSyncDebounceTimer);
-      this.externalSyncDebounceTimer = null;
+    if (this.idleReapTimer) {
+      clearInterval(this.idleReapTimer);
+      this.idleReapTimer = null;
     }
-    if (this.postLocalSnapshotTimer) {
-      clearTimeout(this.postLocalSnapshotTimer);
-      this.postLocalSnapshotTimer = null;
+  }
+
+  private startIdleTabReaper(): void {
+    if (this.idleReapTimer || this.disposed) return;
+    this.idleReapTimer = setInterval(() => {
+      if (this.disposed) return;
+      const alive = this.liveSessions();
+      if (alive.length <= 1) return;
+      const now = Date.now();
+      for (const s of alive.slice(1)) {
+        if (
+          !s.isGenerating &&
+          s.claimedForCharId === null &&
+          s.characterId !== this.focusedCharacterId &&
+          now - s.lastUsedAt > this.idleTabTtlMs
+        ) {
+          void this.closeExtraSession(s);
+        }
+      }
+    }, 60_000);
+    this.idleReapTimer.unref();
+  }
+
+  private async closeExtraSession(session: TavernPageSession): Promise<void> {
+    this.cleanupSessionTimers(session);
+    session.ready = false;
+    const idx = this.sessions.indexOf(session);
+    if (idx !== -1) {
+      this.sessions.splice(idx, 1);
     }
-    this.externalSyncPendingSig = "";
-    this.externalSyncInFlight = false;
+    if (!session.page.isClosed()) {
+      await session.page.close().catch(() => {});
+    }
   }
 
   private startExternalChatWatcher(): void {
     if (this.externalSyncPollTimer || !this.config.stDataDir || this.disposed) return;
     this.externalSyncPollTimer = setInterval(() => {
-      if (
-        this.disposed ||
-        !this.ready ||
-        this.isGenerating ||
-        this.externalSyncInFlight ||
-        Date.now() < this.localWriteGraceUntil ||
-        this.currentCharacterId === null ||
-        !this.currentCharacterAvatar
-      ) {
-        return;
-      }
-      const snap = readCharacterChatsDiskSnapshot(
-        this.config.stDataDir,
-        this.handle,
-        this.currentCharacterAvatar
-      );
-      if (!snap) return;
-      if (this.lastSyncedCharAvatar !== this.currentCharacterAvatar) {
-        this.lastSyncedCharAvatar = this.currentCharacterAvatar;
-        this.lastSyncedDiskSig = snap.signature;
-        return;
-      }
-      if (snap.signature === this.lastSyncedDiskSig) return;
-      if (snap.signature === this.externalSyncPendingSig && this.externalSyncDebounceTimer) {
-        return;
-      }
+      if (this.disposed || !this.ready) return;
 
-      this.externalSyncPendingSig = snap.signature;
-      if (this.externalSyncDebounceTimer) {
-        clearTimeout(this.externalSyncDebounceTimer);
-      }
-      this.externalSyncDebounceTimer = setTimeout(() => {
-        this.externalSyncDebounceTimer = null;
-        this.externalSyncPendingSig = "";
-        if (this.disposed || !this.ready || this.isGenerating || this.externalSyncInFlight) return;
-        this.externalSyncInFlight = true;
-        void this.enqueue(async () => {
-          const reloaded = await this.syncExternalChatIfStale({ allowChatSwitch: true });
-          if (reloaded) {
-            const state = await this.extractChatState();
-            this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state });
+      for (const session of this.liveSessions()) {
+        if (
+          !session.ready ||
+          session.isGenerating ||
+          session.claimedForCharId !== null ||
+          session.externalSyncInFlight ||
+          Date.now() < session.localWriteGraceUntil ||
+          session.characterId === null ||
+          !session.characterAvatar
+        ) {
+          continue;
+        }
+        const snap = readCharacterChatsDiskSnapshot(
+          this.config.stDataDir,
+          this.handle,
+          session.characterAvatar
+        );
+        if (!snap) continue;
+        if (session.lastSyncedCharAvatar !== session.characterAvatar) {
+          session.lastSyncedCharAvatar = session.characterAvatar;
+          session.lastSyncedDiskSig = snap.signature;
+          continue;
+        }
+        if (snap.signature === session.lastSyncedDiskSig) continue;
+        if (snap.signature === session.externalSyncPendingSig && session.externalSyncDebounceTimer) {
+          continue;
+        }
+
+        session.externalSyncPendingSig = snap.signature;
+        if (session.externalSyncDebounceTimer) {
+          clearTimeout(session.externalSyncDebounceTimer);
+        }
+        session.externalSyncDebounceTimer = setTimeout(() => {
+          session.externalSyncDebounceTimer = null;
+          session.externalSyncPendingSig = "";
+          if (
+            this.disposed ||
+            !this.ready ||
+            !session.ready ||
+            session.page.isClosed() ||
+            session.isGenerating ||
+            session.externalSyncInFlight
+          ) {
+            return;
           }
-        })
-          .catch(() => {})
-          .finally(() => {
-            this.externalSyncInFlight = false;
-          });
-      }, 600);
-      this.externalSyncDebounceTimer.unref();
+          session.externalSyncInFlight = true;
+          void this.enqueueOnSession(session, async () => {
+            const reloaded = await this.syncExternalChatIfStale(session, {
+              allowChatSwitch: true,
+            });
+            if (reloaded) {
+              const state = await this.extractChatState(session);
+              this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state });
+            }
+          })
+            .catch(() => {})
+            .finally(() => {
+              session.externalSyncInFlight = false;
+            });
+        }, 600);
+        session.externalSyncDebounceTimer.unref();
+      }
     }, 2500);
     this.externalSyncPollTimer.unref();
   }
 
   /**
-   * Checks whether SillyTavern's backend/disk state for the active character changed externally
-   * (e.g., user sent a message or created a branch in the web UI) and reloads Playwright in-place.
-   * Must ONLY be called from inside `this.enqueue(...)` (never calls `enqueue` itself).
+   * Checks whether SillyTavern's backend/disk state for this session's active character changed
+   * externally (e.g., user sent a message or created a branch in the web UI) and reloads Playwright in-place.
+   * Must ONLY be called from inside `this.enqueueOnSession(session, ...)`.
    */
-  private async syncExternalChatIfStale(opts?: {
-    allowChatSwitch?: boolean;
-    targetChatFile?: string;
-    forceCheckApi?: boolean;
-  }): Promise<boolean> {
+  private async syncExternalChatIfStale(
+    session: TavernPageSession,
+    opts?: {
+      allowChatSwitch?: boolean;
+      targetChatFile?: string;
+      forceCheckApi?: boolean;
+    }
+  ): Promise<boolean> {
     if (
       this.disposed ||
       !this.ready ||
-      !this.page ||
-      this.page.isClosed() ||
-      this.isGenerating ||
-      this.currentCharacterId === null
+      !session.ready ||
+      session.page.isClosed() ||
+      session.isGenerating ||
+      session.characterId === null
     ) {
       return false;
     }
@@ -583,23 +869,23 @@ export class TavernBridge implements TavernBridgeLike {
     const snap = readCharacterChatsDiskSnapshot(
       this.config.stDataDir,
       this.handle,
-      this.currentCharacterAvatar
+      session.characterAvatar
     );
 
     if (
       snap &&
       !opts?.forceCheckApi &&
-      this.currentCharacterAvatar &&
-      this.lastSyncedCharAvatar === this.currentCharacterAvatar &&
-      snap.signature === this.lastSyncedDiskSig
+      session.characterAvatar &&
+      session.lastSyncedCharAvatar === session.characterAvatar &&
+      snap.signature === session.lastSyncedDiskSig
     ) {
       return false;
     }
 
-    const inGraceWindow = Date.now() < this.localWriteGraceUntil;
+    const inGraceWindow = Date.now() < session.localWriteGraceUntil;
 
     try {
-      const check = await this.page.evaluate<
+      const check = await session.page.evaluate<
         {
           ok: boolean;
           chatFileChanged: boolean;
@@ -704,7 +990,7 @@ export class TavernBridge implements TavernBridgeLike {
           };
         },
         {
-          characterId: this.currentCharacterId,
+          characterId: session.characterId,
           allowChatSwitch: opts?.allowChatSwitch !== false,
           targetChatFile: opts?.targetChatFile,
         }
@@ -714,7 +1000,7 @@ export class TavernBridge implements TavernBridgeLike {
 
       const hasApiDiff = check.chatFileChanged || check.countChanged || check.lastTextChanged;
       if (inGraceWindow && !hasApiDiff) {
-        this.captureBaselineDiskSnapshot();
+        this.captureBaselineDiskSnapshot(session);
         return false;
       }
       if (!snap && !hasApiDiff) {
@@ -722,7 +1008,7 @@ export class TavernBridge implements TavernBridgeLike {
       }
 
       if (hasApiDiff || snap) {
-        await this.page.evaluate<
+        await session.page.evaluate<
           void,
           { characterId: number; targetChat: string; chatFileChanged: boolean }
         >(
@@ -739,15 +1025,15 @@ export class TavernBridge implements TavernBridgeLike {
             }
           },
           {
-            characterId: this.currentCharacterId,
+            characterId: session.characterId,
             targetChat: check.targetChat,
             chatFileChanged: check.chatFileChanged,
           }
         );
 
         await new Promise((r) => setTimeout(r, 350));
-        await this.syncCurrentSelectionMeta();
-        this.captureBaselineDiskSnapshot();
+        await this.syncSessionSelectionMeta(session);
+        this.captureBaselineDiskSnapshot(session);
         return true;
       }
 
@@ -757,43 +1043,43 @@ export class TavernBridge implements TavernBridgeLike {
     }
   }
 
-  private reconcileLiveGenerating(isLiveGenerating: boolean): void {
+  private reconcileLiveGenerating(session: TavernPageSession, isLiveGenerating: boolean): void {
     if (isLiveGenerating) {
-      this.sawLiveGenerating = true;
+      session.sawLiveGenerating = true;
       return;
     }
-    if (!this.isGenerating) return;
+    if (!session.isGenerating) return;
     const stale =
-      this.sawLiveGenerating ||
-      this.generationStartedAt === 0 ||
-      Date.now() - this.generationStartedAt > 3_000;
+      session.sawLiveGenerating ||
+      session.generationStartedAt === 0 ||
+      Date.now() - session.generationStartedAt > 3_000;
     if (stale) {
-      this.isGenerating = false;
-      this.sawLiveGenerating = false;
-      this.generationStartedAt = 0;
-      this.stopStreamPolling();
+      session.isGenerating = false;
+      session.sawLiveGenerating = false;
+      session.generationStartedAt = 0;
+      this.stopStreamPolling(session);
     }
   }
 
-  private scheduleRenderRefresh(): void {
-    if (this.renderRefreshTimer) {
-      clearTimeout(this.renderRefreshTimer);
+  private scheduleRenderRefresh(session: TavernPageSession): void {
+    if (session.renderRefreshTimer) {
+      clearTimeout(session.renderRefreshTimer);
     }
-    this.renderRefreshTimer = setTimeout(() => {
-      this.renderRefreshTimer = null;
-      if (!this.disposed && !this.isGenerating && this.ready) {
-        void this.extractChatState()
+    session.renderRefreshTimer = setTimeout(() => {
+      session.renderRefreshTimer = null;
+      if (!this.disposed && !session.isGenerating && session.ready && !session.page.isClosed()) {
+        void this.extractChatState(session)
           .then((state) => {
             this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state });
           })
           .catch(() => {});
       }
     }, 350);
-    this.renderRefreshTimer.unref();
+    session.renderRefreshTimer.unref();
   }
 
-  private handlePageEvent(eventName: string, payload: unknown): void {
-    if (this.disposed) return;
+  private handlePageEvent(session: TavernPageSession, eventName: string, payload: unknown): void {
+    if (this.disposed || session.page.isClosed()) return;
     const payloadObj =
       payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
     const payloadLiveGen =
@@ -805,54 +1091,54 @@ export class TavernBridge implements TavernBridgeLike {
         if (payloadObj?.dryRun === true || payloadObj?.isQuiet === true || genType === "quiet") {
           return;
         }
-        this.clearFinalizationTimers();
-        this.lastGenerationError = null;
-        this.isGenerating = true;
-        this.generationStartedAt = Date.now();
-        this.sawLiveGenerating = Boolean(payloadLiveGen);
-        this.lastDeltaKey = "";
+        this.clearFinalizationTimers(session);
+        session.lastGenerationError = null;
+        session.isGenerating = true;
+        session.generationStartedAt = Date.now();
+        session.sawLiveGenerating = Boolean(payloadLiveGen);
+        session.lastDeltaKey = "";
         this.emitStatus();
-        this.startStreamPolling();
+        this.startStreamPolling(session);
         break;
       }
 
       case "STREAM_TOKEN_RECEIVED": {
-        this.lastGenerationError = null;
-        if (!this.isGenerating) {
-          this.isGenerating = true;
-          this.generationStartedAt = Date.now();
-          this.sawLiveGenerating = true;
+        session.lastGenerationError = null;
+        if (!session.isGenerating) {
+          session.isGenerating = true;
+          session.generationStartedAt = Date.now();
+          session.sawLiveGenerating = true;
           this.emitStatus();
-          this.startStreamPolling();
+          this.startStreamPolling(session);
         } else {
-          this.sawLiveGenerating = true;
+          session.sawLiveGenerating = true;
         }
-        this.scheduleDeltaEmit();
+        this.scheduleDeltaEmit(session);
         break;
       }
 
       case "GENERATION_ENDED":
       case "GENERATION_STOPPED": {
-        this.stopStreamPolling();
-        this.scheduleFinalization(eventName === "GENERATION_ENDED");
+        this.stopStreamPolling(session);
+        this.scheduleFinalization(session, eventName === "GENERATION_ENDED");
         break;
       }
 
       case "MESSAGE_RECEIVED":
       case "CHARACTER_MESSAGE_RENDERED": {
-        if (payloadLiveGen === false && this.isGenerating) {
-          this.stopStreamPolling();
-          this.scheduleFinalization(true);
-        } else if (!this.isGenerating && payloadLiveGen !== true) {
-          this.scheduleRenderRefresh();
+        if (payloadLiveGen === false && session.isGenerating) {
+          this.stopStreamPolling(session);
+          this.scheduleFinalization(session, true);
+        } else if (!session.isGenerating && payloadLiveGen !== true) {
+          this.scheduleRenderRefresh(session);
         }
         break;
       }
 
       case "MESSAGE_SWIPED":
       case "CHAT_CHANGED": {
-        if (!this.isGenerating) {
-          this.scheduleRenderRefresh();
+        if (!session.isGenerating) {
+          this.scheduleRenderRefresh(session);
         }
         break;
       }
@@ -863,79 +1149,79 @@ export class TavernBridge implements TavernBridgeLike {
         if (msg) {
           if (
             level === "warning" &&
-            !this.isGenerating &&
+            !session.isGenerating &&
             !/prohibited|safety|block|quota|429|empty|candidate|error|fail|timeout|limit|refuse|拒绝|失败|异常|限流|审核|拦截/i.test(
               msg
             )
           ) {
             return;
           }
-          this.emitTavernError(msg);
+          this.emitTavernError(session, msg);
         }
         break;
       }
     }
   }
 
-  private startStreamPolling(): void {
-    if (this.streamPollTimer) return;
-    this.streamPollTimer = setInterval(() => {
-      if (!this.isGenerating || this.disposed) {
-        this.stopStreamPolling();
+  private startStreamPolling(session: TavernPageSession): void {
+    if (session.streamPollTimer) return;
+    session.streamPollTimer = setInterval(() => {
+      if (!session.isGenerating || this.disposed || session.page.isClosed()) {
+        this.stopStreamPolling(session);
         return;
       }
-      this.scheduleDeltaEmit();
+      this.scheduleDeltaEmit(session);
     }, 100);
-    this.streamPollTimer.unref();
+    session.streamPollTimer.unref();
   }
 
-  private stopStreamPolling(): void {
-    if (this.streamPollTimer) {
-      clearInterval(this.streamPollTimer);
-      this.streamPollTimer = null;
+  private stopStreamPolling(session: TavernPageSession): void {
+    if (session.streamPollTimer) {
+      clearInterval(session.streamPollTimer);
+      session.streamPollTimer = null;
     }
-    if (this.deltaThrottleTimer) {
-      clearTimeout(this.deltaThrottleTimer);
-      this.deltaThrottleTimer = null;
-    }
-  }
-
-  private clearFinalizationTimers(): void {
-    if (this.finalizeTimer) {
-      clearTimeout(this.finalizeTimer);
-      this.finalizeTimer = null;
-    }
-    if (this.delayedCheckTimer) {
-      clearTimeout(this.delayedCheckTimer);
-      this.delayedCheckTimer = null;
-    }
-    if (this.renderRefreshTimer) {
-      clearTimeout(this.renderRefreshTimer);
-      this.renderRefreshTimer = null;
+    if (session.deltaThrottleTimer) {
+      clearTimeout(session.deltaThrottleTimer);
+      session.deltaThrottleTimer = null;
     }
   }
 
-  private scheduleDeltaEmit(): void {
+  private clearFinalizationTimers(session: TavernPageSession): void {
+    if (session.finalizeTimer) {
+      clearTimeout(session.finalizeTimer);
+      session.finalizeTimer = null;
+    }
+    if (session.delayedCheckTimer) {
+      clearTimeout(session.delayedCheckTimer);
+      session.delayedCheckTimer = null;
+    }
+    if (session.renderRefreshTimer) {
+      clearTimeout(session.renderRefreshTimer);
+      session.renderRefreshTimer = null;
+    }
+  }
+
+  private scheduleDeltaEmit(session: TavernPageSession): void {
     const now = Date.now();
-    const elapsed = now - this.lastDeltaEmitAt;
+    const elapsed = now - session.lastDeltaEmitAt;
     if (elapsed >= 65) {
-      this.lastDeltaEmitAt = now;
-      void this.emitCurrentStreamDelta();
+      session.lastDeltaEmitAt = now;
+      void this.emitCurrentStreamDelta(session);
       return;
     }
-    if (!this.deltaThrottleTimer) {
-      this.deltaThrottleTimer = setTimeout(() => {
-        this.deltaThrottleTimer = null;
-        this.lastDeltaEmitAt = Date.now();
-        void this.emitCurrentStreamDelta();
+    if (!session.deltaThrottleTimer) {
+      session.deltaThrottleTimer = setTimeout(() => {
+        session.deltaThrottleTimer = null;
+        session.lastDeltaEmitAt = Date.now();
+        void this.emitCurrentStreamDelta(session);
       }, 65 - elapsed);
-      this.deltaThrottleTimer.unref();
+      session.deltaThrottleTimer.unref();
     }
   }
 
-  private async emitCurrentStreamDelta(): Promise<void> {
-    const page = this.page;
-    if (!page || page.isClosed() || !this.ready || !this.isGenerating) return;
+  private async emitCurrentStreamDelta(session: TavernPageSession): Promise<void> {
+    const page = session.page;
+    if (!page || page.isClosed() || !session.ready || !session.isGenerating) return;
     try {
       const snap = await page.evaluate<{
         isLiveGenerating: boolean;
@@ -948,25 +1234,25 @@ export class TavernBridge implements TavernBridgeLike {
 
       if (!snap.isLiveGenerating) {
         const timedOut =
-          this.generationStartedAt > 0 && Date.now() - this.generationStartedAt > 3_000;
-        if (this.sawLiveGenerating || timedOut) {
-          const shouldNotify = this.sawLiveGenerating;
-          this.stopStreamPolling();
-          this.scheduleFinalization(shouldNotify);
+          session.generationStartedAt > 0 && Date.now() - session.generationStartedAt > 3_000;
+        if (session.sawLiveGenerating || timedOut) {
+          const shouldNotify = session.sawLiveGenerating;
+          this.stopStreamPolling(session);
+          this.scheduleFinalization(session, shouldNotify);
         }
         return;
       }
 
-      this.sawLiveGenerating = true;
+      session.sawLiveGenerating = true;
       if (snap.mesId === null) return;
 
       const key = `${snap.mesId}:${snap.text.length}:${snap.reasoning.length}:${snap.text.slice(-32)}`;
-      if (key === this.lastDeltaKey) return;
-      this.lastDeltaKey = key;
+      if (key === session.lastDeltaKey) return;
+      session.lastDeltaKey = key;
 
       this.sessionManager.emitExternal("tavern_stream_delta", "tavern", {
-        characterId: this.currentCharacterId,
-        chatFile: this.currentChatFile,
+        characterId: session.characterId,
+        chatFile: session.chatFile,
         mesId: snap.mesId,
         text: snap.text,
         reasoning: snap.reasoning,
@@ -976,31 +1262,32 @@ export class TavernBridge implements TavernBridgeLike {
     }
   }
 
-  private scheduleFinalization(notifyBark: boolean): void {
-    this.clearFinalizationTimers();
+  private scheduleFinalization(session: TavernPageSession, notifyBark: boolean): void {
+    this.clearFinalizationTimers(session);
     // Wait 450ms for MVU & JS-Slash-Runner scripts to finish mutating DOM/variables
-    this.finalizeTimer = setTimeout(() => {
-      this.finalizeTimer = null;
-      void this.runFinalization(notifyBark);
+    session.finalizeTimer = setTimeout(() => {
+      session.finalizeTimer = null;
+      void this.runFinalization(session, notifyBark);
     }, 450);
-    this.finalizeTimer.unref();
+    session.finalizeTimer.unref();
   }
 
-  private async runFinalization(notifyBark: boolean): Promise<void> {
-    if (this.disposed || !this.ready) return;
-    this.isGenerating = false;
-    this.sawLiveGenerating = false;
-    this.generationStartedAt = 0;
+  private async runFinalization(session: TavernPageSession, notifyBark: boolean): Promise<void> {
+    if (this.disposed || !session.ready || session.page.isClosed()) return;
+    session.isGenerating = false;
+    session.sawLiveGenerating = false;
+    session.generationStartedAt = 0;
     try {
-      const state = await this.extractChatState();
+      const state = await this.extractChatState(session);
+      const emittedCharId = state.character?.id ?? session.characterId;
       const lastMsg = state.messages[state.messages.length - 1] ?? null;
       if (lastMsg) {
         if (!lastMsg.isUser) {
-          this.lastGenerationError = null;
+          session.lastGenerationError = null;
         }
         lastMsg.isStreaming = false;
         this.sessionManager.emitExternal("tavern_message_finalized", "tavern", {
-          characterId: state.status.currentCharacterId,
+          characterId: emittedCharId,
           chatFile: state.chatFile,
           message: lastMsg,
           variables: state.variables,
@@ -1008,12 +1295,13 @@ export class TavernBridge implements TavernBridgeLike {
         });
       }
       this.emitStatus();
-      this.markLocalMutationAndSnapshot();
+      this.markLocalMutationAndSnapshot(session);
 
       if (notifyBark && lastMsg && !lastMsg.isUser) {
         const barkUrl = this.db.getSetting("bark_url");
         if (barkUrl) {
-          const preview = lastMsg.rawText.replace(/\s+/g, " ").trim().slice(0, 90) || "新回复已生成";
+          const preview =
+            lastMsg.rawText.replace(/\s+/g, " ").trim().slice(0, 90) || "新回复已生成";
           void sendBarkNotification(
             barkUrl,
             `酒馆 · ${state.character?.name || lastMsg.name || "角色"}`,
@@ -1026,16 +1314,18 @@ export class TavernBridge implements TavernBridgeLike {
       if (lastMsg) {
         const prevMesId = lastMsg.mesId;
         const prevHash = lastMsg.renderedHash;
-        this.delayedCheckTimer = setTimeout(() => {
-          this.delayedCheckTimer = null;
-          if (this.disposed || this.isGenerating || !this.ready) return;
-          void this.extractChatState()
+        session.delayedCheckTimer = setTimeout(() => {
+          session.delayedCheckTimer = null;
+          if (this.disposed || session.isGenerating || !session.ready || session.page.isClosed()) {
+            return;
+          }
+          void this.extractChatState(session)
             .then((nextState) => {
               const updated = nextState.messages.find((m) => m.mesId === prevMesId);
               if (updated && updated.renderedHash !== prevHash) {
                 updated.isStreaming = false;
                 this.sessionManager.emitExternal("tavern_message_finalized", "tavern", {
-                  characterId: nextState.status.currentCharacterId,
+                  characterId: nextState.character?.id ?? session.characterId,
                   chatFile: nextState.chatFile,
                   message: updated,
                   variables: nextState.variables,
@@ -1045,16 +1335,16 @@ export class TavernBridge implements TavernBridgeLike {
             })
             .catch(() => {});
         }, 1200);
-        this.delayedCheckTimer.unref();
+        session.delayedCheckTimer.unref();
       }
     } catch {
       this.emitStatus();
     }
   }
 
-  private async extractCharactersInternal(): Promise<TavernCharacter[]> {
-    const page = this.page;
-    if (!page || page.isClosed() || !this.ready) return [];
+  private async extractCharactersInternal(session: TavernPageSession): Promise<TavernCharacter[]> {
+    const page = session.page;
+    if (!page || page.isClosed() || !session.ready) return [];
     const raw = await page.evaluate<
       Array<{
         id: number;
@@ -1081,11 +1371,14 @@ export class TavernBridge implements TavernBridgeLike {
       .sort((a, b) => b.lastChatAt - a.lastChatAt || a.name.localeCompare(b.name));
   }
 
-  private async extractChatState(options?: TavernCurrentOptions): Promise<TavernChatState> {
-    await this.syncCurrentSelectionMeta();
-    if (!this.ready || !this.page || this.page.isClosed()) {
+  private async extractChatState(
+    session: TavernPageSession,
+    options?: TavernCurrentOptions
+  ): Promise<TavernChatState> {
+    await this.syncSessionSelectionMeta(session);
+    if (!session.ready || session.page.isClosed()) {
       return {
-        status: this.buildStatus(),
+        status: this.buildStatus(session),
         character: null,
         chatFile: null,
         userName: "User",
@@ -1096,13 +1389,13 @@ export class TavernBridge implements TavernBridgeLike {
       };
     }
 
-    const characters = await this.extractCharactersInternal();
+    const characters = await this.extractCharactersInternal(session);
     const character =
-      this.currentCharacterId !== null
-        ? characters.find((c) => c.id === this.currentCharacterId) ?? null
+      session.characterId !== null
+        ? characters.find((c) => c.id === session.characterId) ?? null
         : null;
 
-    const extracted = await this.page.evaluate<{
+    const extracted = await session.page.evaluate<{
       userName: string;
       messages: RawExtractedMessage[];
       variables: Record<string, unknown>;
@@ -1116,12 +1409,12 @@ export class TavernBridge implements TavernBridgeLike {
       })
     );
 
-    this.reconcileLiveGenerating(Boolean(extracted.isLiveGenerating));
+    this.reconcileLiveGenerating(session, Boolean(extracted.isLiveGenerating));
     const messages = finalizeExtractedMessages(extracted.messages || []);
     return {
-      status: this.buildStatus(),
+      status: this.buildStatus(session),
       character,
-      chatFile: this.currentChatFile,
+      chatFile: session.chatFile,
       userName: extracted.userName || "User",
       messages,
       variables: extracted.variables || {},
@@ -1130,14 +1423,108 @@ export class TavernBridge implements TavernBridgeLike {
     };
   }
 
+  private async acquireSessionForCharacter(
+    characterId: number
+  ): Promise<{ session: TavernPageSession; reusedExistingChar: boolean }> {
+    return this.enqueuePool(async () => {
+      await this.ensureInitialized();
+      if (!this.ready) {
+        throw httpError(409, "Tavern is not logged in");
+      }
+
+      const alive = this.liveSessions();
+
+      // 1. Existing tab already holding or claimed for this character
+      const existing = alive.find(
+        (s) => s.ready && (s.characterId === characterId || s.claimedForCharId === characterId)
+      );
+      if (existing) {
+        existing.claimedForCharId = characterId;
+        existing.lastUsedAt = Date.now();
+        return { session: existing, reusedExistingChar: existing.characterId === characterId };
+      }
+
+      // 2. Idle tab with no character loaded yet
+      const blankIdle = alive.find(
+        (s) => s.ready && !s.isGenerating && s.claimedForCharId === null && s.characterId === null
+      );
+      if (blankIdle) {
+        blankIdle.claimedForCharId = characterId;
+        blankIdle.lastUsedAt = Date.now();
+        return { session: blankIdle, reusedExistingChar: false };
+      }
+
+      // 3. Allocate a new Playwright tab in the shared context if under pool cap
+      if (alive.length < this.maxPages) {
+        const spawned = await this.createAndInitSession(undefined, true);
+        if (!spawned.ready || this.needsLogin) {
+          throw httpError(409, "Tavern is not logged in");
+        }
+        spawned.claimedForCharId = characterId;
+        spawned.lastUsedAt = Date.now();
+        return { session: spawned, reusedExistingChar: false };
+      }
+
+      // 4. Pool is at capacity: evict LRU idle, non-generating, unclaimed tab
+      const candidates = alive
+        .filter((s) => s.ready && !s.isGenerating && s.claimedForCharId === null)
+        .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+      const victim = candidates[0];
+      if (!victim) {
+        throw httpError(
+          429,
+          `同时生成的角色会话已达上限（${this.maxPages} 个），请等待其中一个完成或先停止`
+        );
+      }
+
+      this.clearFinalizationTimers(victim);
+      this.clearSessionExternalTimers(victim);
+      victim.lastGenerationError = null;
+      victim.claimedForCharId = characterId;
+      victim.lastUsedAt = Date.now();
+      return { session: victim, reusedExistingChar: false };
+    });
+  }
+
+  private async resolveSessionForAction(characterId?: number): Promise<TavernPageSession> {
+    await this.ensureInitialized();
+    if (!this.ready) {
+      throw httpError(409, "Tavern is not logged in");
+    }
+
+    const targetId = characterId ?? this.focusedCharacterId;
+    if (targetId !== null) {
+      const hit = this.liveSessions().find((s) => s.ready && s.characterId === targetId);
+      if (hit) {
+        hit.lastUsedAt = Date.now();
+        return hit;
+      }
+      await this.selectCharacter({ characterId: targetId });
+      const loaded = this.liveSessions().find((s) => s.ready && s.characterId === targetId);
+      if (!loaded) {
+        throw httpError(409, "角色会话不可用，请重试");
+      }
+      loaded.lastUsedAt = Date.now();
+      return loaded;
+    }
+
+    const fallback = this.getControlSession();
+    if (!fallback || !fallback.ready) {
+      throw httpError(409, "Tavern is not logged in");
+    }
+    fallback.lastUsedAt = Date.now();
+    return fallback;
+  }
+
   async getStatus(): Promise<{ status: TavernStatus; loginUsers?: TavernLoginUser[] }> {
     if (!this.config.tavernEnabled) {
       return { status: this.buildStatus() };
     }
     try {
       await this.ensureInitialized();
-      if (this.ready) {
-        await this.syncCurrentSelectionMeta();
+      const ctrl = this.getControlSession();
+      if (this.ready && ctrl && !ctrl.isGenerating) {
+        await this.syncSessionSelectionMeta(ctrl);
       }
     } catch {
       // lastError already recorded
@@ -1149,20 +1536,27 @@ export class TavernBridge implements TavernBridgeLike {
   }
 
   async login(handle: string, password: string): Promise<{ status: TavernStatus }> {
-    return this.enqueue(async () => {
+    return this.enqueuePool(async () => {
       const cleanHandle = String(handle || "").trim();
       if (!cleanHandle) {
         throw httpError(400, "handle is required");
       }
       await this.ensureInitialized();
-      const page = this.page!;
+      for (const extra of this.liveSessions().slice(1)) {
+        await this.closeExtraSession(extra);
+      }
+      const primary = this.getControlSession();
+      if (!primary) {
+        throw httpError(503, "Tavern browser page unavailable");
+      }
+      const page = primary.page;
       if (!page.url().includes("/login")) {
         await page.goto(`${this.config.stUrl}/login`, {
           waitUntil: "domcontentloaded",
           timeout: 30_000,
         });
       }
-      const res = await this.performLoginInPage(cleanHandle, String(password ?? ""));
+      const res = await this.performLoginInPage(primary, cleanHandle, String(password ?? ""));
       if (!res.ok) {
         this.lastError = res.error || "Invalid credentials";
         this.emitStatus();
@@ -1172,43 +1566,95 @@ export class TavernBridge implements TavernBridgeLike {
       this.authStore.saveCredentials({ handle: cleanHandle, password: String(password ?? "") });
       this.handle = cleanHandle;
       await page.goto(this.config.stUrl, { waitUntil: "domcontentloaded", timeout: 30_000 });
-      await this.waitForAppOrLogin(true);
+      await this.waitForAppOrLogin(primary, true);
+      this.focusedCharacterId = primary.characterId;
       return { status: this.buildStatus() };
     });
   }
 
   async reload(): Promise<{ status: TavernStatus; characters: TavernCharacter[] }> {
-    return this.enqueue(async () => {
+    return this.enqueuePool(async () => {
       await this.ensureInitialized();
-      const page = this.page!;
-      await page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
-      await this.waitForAppOrLogin(false);
-      const characters = this.ready ? await this.extractCharactersInternal() : [];
-      this.markLocalMutationAndSnapshot();
+      for (const extra of this.liveSessions().slice(1)) {
+        await this.closeExtraSession(extra);
+      }
+      const primary = this.getControlSession();
+      if (!primary) {
+        throw httpError(503, "Tavern browser page unavailable");
+      }
+      this.cleanupSessionTimers(primary);
+      primary.isGenerating = false;
+      primary.sawLiveGenerating = false;
+      primary.generationStartedAt = 0;
+      primary.lastGenerationError = null;
+      await primary.page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+      await this.waitForAppOrLogin(primary, false);
+      this.focusedCharacterId = primary.characterId;
+      const characters = this.ready ? await this.extractCharactersInternal(primary) : [];
+      this.markLocalMutationAndSnapshot(primary);
       return { status: this.buildStatus(), characters };
     });
   }
 
   async listCharacters(): Promise<{ status: TavernStatus; characters: TavernCharacter[] }> {
-    return this.enqueue(async () => {
+    return this.enqueuePool(async () => {
       await this.ensureInitialized();
-      if (this.ready && this.page && !this.page.isClosed()) {
-        await this.syncCurrentSelectionMeta();
-      }
-      if (this.ready && this.page && !this.page.isClosed() && !this.isGenerating) {
-        const res = await this.page
-          .evaluate<{ changedSet?: boolean; activeDeleted?: boolean }>(TAVERN_REFRESH_CHARACTERS_SCRIPT)
+      const alive = this.liveSessions();
+      const idlePrimary = alive.find((s) => s.ready && !s.isGenerating) ?? null;
+
+      if (this.ready && idlePrimary) {
+        await this.syncSessionSelectionMeta(idlePrimary);
+        const res = await idlePrimary.page
+          .evaluate<{ changedSet?: boolean; activeDeleted?: boolean }>(
+            TAVERN_REFRESH_CHARACTERS_SCRIPT
+          )
           .catch(() => undefined);
-        if (res?.activeDeleted && this.page && !this.page.isClosed()) {
-          await this.page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
-          await this.waitForAppOrLogin(false);
+
+        if (res?.activeDeleted) {
+          await idlePrimary.page.reload({ waitUntil: "domcontentloaded", timeout: 30_000 });
+          await this.waitForAppOrLogin(idlePrimary, false);
+          for (const other of alive) {
+            if (other !== idlePrimary && !other.isGenerating && !other.page.isClosed()) {
+              await this.closeExtraSession(other);
+            }
+          }
+          this.emitStatus();
         } else if (res?.changedSet) {
-          await this.syncCurrentSelectionMeta();
-          this.captureBaselineDiskSnapshot();
+          await this.syncSessionSelectionMeta(idlePrimary);
+          this.captureBaselineDiskSnapshot(idlePrimary);
+          for (const other of alive) {
+            if (other === idlePrimary || other.page.isClosed() || other.isGenerating) continue;
+            const otherRes = await other.page
+              .evaluate<{ changedSet?: boolean; activeDeleted?: boolean }>(
+                TAVERN_REFRESH_CHARACTERS_SCRIPT
+              )
+              .catch(() => undefined);
+            if (otherRes?.activeDeleted) {
+              await this.closeExtraSession(other);
+            } else {
+              await this.syncSessionSelectionMeta(other);
+              this.captureBaselineDiskSnapshot(other);
+            }
+          }
+          // Reconcile any generating tabs whose numeric index may have shifted
+          const freshList = await this.extractCharactersInternal(idlePrimary);
+          for (const genSess of this.liveSessions()) {
+            if (!genSess.isGenerating || !genSess.characterAvatar) continue;
+            const moved = freshList.find((c) => c.avatar === genSess.characterAvatar);
+            if (moved && moved.id !== genSess.characterId) {
+              if (this.focusedCharacterId === genSess.characterId) {
+                this.focusedCharacterId = moved.id;
+              }
+              genSess.characterId = moved.id;
+            }
+          }
           this.emitStatus();
         }
       }
-      const characters = this.ready ? await this.extractCharactersInternal() : [];
+
+      const reader = idlePrimary ?? this.getControlSession();
+      const characters =
+        this.ready && reader ? await this.extractCharactersInternal(reader) : [];
       return { status: this.buildStatus(), characters };
     });
   }
@@ -1217,11 +1663,14 @@ export class TavernBridge implements TavernBridgeLike {
     characterId: number
   ): Promise<{ characterId: number; chats: TavernChatFile[] }> {
     await this.ensureInitialized();
-    if (!this.ready || !this.page) {
+    const targetSession =
+      this.liveSessions().find((s) => s.ready && s.characterId === characterId) ??
+      this.getControlSession();
+    if (!this.ready || !targetSession) {
       throw httpError(409, "Tavern is not logged in");
     }
 
-    const rawChats = await this.page.evaluate<
+    const rawChats = await targetSession.page.evaluate<
       Array<{
         fileName: string;
         lastMessage: string;
@@ -1279,77 +1728,129 @@ export class TavernBridge implements TavernBridgeLike {
   }
 
   async selectCharacter(input: TavernSelectInput): Promise<{ state: TavernChatState }> {
-    return this.enqueue(async () => {
-      await this.ensureInitialized();
-      if (!this.ready || !this.page) {
-        throw httpError(409, "Tavern is not logged in");
-      }
+    const { session } = await this.acquireSessionForCharacter(input.characterId);
+    return this.enqueueOnSession(session, async () => {
+      try {
+        if (!this.ready || !session.ready || session.page.isClosed()) {
+          throw httpError(409, "Tavern is not logged in");
+        }
 
-      await this.syncCurrentSelectionMeta();
+        const prevFocused = this.focusedCharacterId;
+        this.focusedCharacterId = input.characterId;
+        session.lastUsedAt = Date.now();
 
-      const requestedChat = normalizeChatFileName(input.chatFile);
-      const currentChat = normalizeChatFileName(this.currentChatFile);
-      const hitFastPath =
-        !input.createNew &&
-        this.currentCharacterId === input.characterId &&
-        (!requestedChat || requestedChat === currentChat);
+        await this.syncSessionSelectionMeta(session);
 
-      let externallyReloaded = false;
-      if (hitFastPath) {
-        externallyReloaded = await this.syncExternalChatIfStale({
-          allowChatSwitch: !requestedChat,
-          targetChatFile: requestedChat || undefined,
-        });
-      } else {
-        await this.page.evaluate<
-          void,
-          { characterId: number; chatFile?: string; createNew?: boolean }
-        >(
-          async ({ characterId, chatFile, createNew }) => {
-            const g = globalThis as Record<string, any>;
-            const st = g.SillyTavern;
-            const ctx = st && typeof st.getContext === "function" ? st.getContext() : null;
-            if (!ctx || !Array.isArray(ctx.characters) || !ctx.characters[characterId]) {
-              throw new Error(`Character not found: ${characterId}`);
-            }
-            await ctx.selectCharacterById(String(characterId));
-            if (createNew) {
-              await ctx.executeSlashCommandsWithOptions("/newchat");
-            } else if (chatFile && chatFile.trim()) {
-              const cleanName = chatFile.trim().replace(/\.jsonl$/i, "");
-              await ctx.openCharacterChat(cleanName);
-            }
-          },
-          {
-            characterId: input.characterId,
-            chatFile: input.chatFile,
-            createNew: input.createNew,
+        const requestedChat = normalizeChatFileName(input.chatFile);
+        const currentChat = normalizeChatFileName(session.chatFile);
+        const hitFastPath =
+          !input.createNew &&
+          session.characterId === input.characterId &&
+          (!requestedChat || requestedChat === currentChat);
+
+        let externallyReloaded = false;
+        if (hitFastPath) {
+          if (!session.isGenerating) {
+            externallyReloaded = await this.syncExternalChatIfStale(session, {
+              allowChatSwitch: !requestedChat,
+              targetChatFile: requestedChat || undefined,
+            });
           }
-        );
+        } else {
+          if (session.isGenerating) {
+            throw httpError(409, "当前角色正在生成回复，请先停止后再切换聊天记录");
+          }
+          session.lastGenerationError = null;
 
-        // Give ST DOM + extensions (MVU / JS-Slash-Runner) time to render the newly loaded chat
-        await new Promise((r) => setTimeout(r, 350));
-      }
+          try {
+            await session.page.evaluate<
+              void,
+              { characterId: number; chatFile?: string; createNew?: boolean }
+            >(
+              async ({ characterId, chatFile, createNew }) => {
+                const g = globalThis as Record<string, any>;
+                const st = g.SillyTavern;
+                const ctx = st && typeof st.getContext === "function" ? st.getContext() : null;
+                if (!ctx || !Array.isArray(ctx.characters)) {
+                  throw new Error(`Character not found: ${characterId}`);
+                }
+                if (!ctx.characters[characterId] && typeof ctx.getCharacters === "function") {
+                  await ctx.getCharacters();
+                }
+                if (!ctx.characters[characterId]) {
+                  throw new Error(`Character not found: ${characterId}`);
+                }
 
-      const fullState = await this.extractChatState();
-      if (!hitFastPath) {
-        if (this.isGenerating && !this.sawLiveGenerating && fullState.status.isGenerating) {
-          this.isGenerating = false;
-          this.generationStartedAt = 0;
-          this.stopStreamPolling();
-          fullState.status.isGenerating = false;
+                for (let attempt = 0; attempt < 5; attempt++) {
+                  await ctx.selectCharacterById(String(characterId));
+                  if (Number(ctx.characterId) === characterId) {
+                    break;
+                  }
+                  if (attempt < 4) {
+                    await new Promise((r) => setTimeout(r, 250));
+                  }
+                }
+                if (Number(ctx.characterId) !== characterId) {
+                  throw new Error("ST_SELECT_MISMATCH");
+                }
+
+                if (createNew) {
+                  await ctx.executeSlashCommandsWithOptions("/newchat");
+                } else if (chatFile && chatFile.trim()) {
+                  const cleanName = chatFile.trim().replace(/\.jsonl$/i, "");
+                  await ctx.openCharacterChat(cleanName);
+                }
+              },
+              {
+                characterId: input.characterId,
+                chatFile: input.chatFile,
+                createNew: input.createNew,
+              }
+            );
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.includes("ST_SELECT_MISMATCH")) {
+              throw httpError(409, "切换角色失败，请稍后重试");
+            }
+            throw err;
+          }
+
+          // Give ST DOM + extensions (MVU / JS-Slash-Runner) time to render the newly loaded chat
+          await new Promise((r) => setTimeout(r, 350));
+        }
+
+        const fullState = await this.extractChatState(session);
+        if (fullState.character && fullState.character.id !== input.characterId) {
+          throw httpError(409, "角色状态不一致，请重试");
+        }
+
+        let clearedStaleGen = false;
+        if (!hitFastPath && session.isGenerating && !session.sawLiveGenerating) {
+          session.isGenerating = false;
+          session.generationStartedAt = 0;
+          this.stopStreamPolling(session);
+          fullState.status = this.buildStatus(session);
+          clearedStaleGen = true;
+        }
+        if (!hitFastPath) {
+          this.markLocalMutationAndSnapshot(session);
+        }
+        if (!hitFastPath || externallyReloaded) {
+          this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state: fullState });
+        }
+        if (clearedStaleGen || prevFocused !== this.focusedCharacterId) {
           this.emitStatus();
         }
-        this.markLocalMutationAndSnapshot();
-      }
-      if (!hitFastPath || externallyReloaded) {
-        this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state: fullState });
-      }
 
-      const diffedState = input.createNew
-        ? fullState
-        : applyIncrementalChatDiff(fullState, input.knownChatFile, input.knownHashes);
-      return { state: diffedState };
+        const diffedState = input.createNew
+          ? fullState
+          : applyIncrementalChatDiff(fullState, input.knownChatFile, input.knownHashes);
+        return { state: diffedState };
+      } finally {
+        if (session.claimedForCharId === input.characterId) {
+          session.claimedForCharId = null;
+        }
+      }
     });
   }
 
@@ -1368,33 +1869,42 @@ export class TavernBridge implements TavernBridgeLike {
         },
       };
     }
+
+    const session = await this.resolveSessionForAction(options?.characterId);
     if (options?.beforeMesId === undefined) {
-      return this.enqueue(async () => {
-        await this.ensureInitialized();
-        await this.syncExternalChatIfStale({ allowChatSwitch: true });
-        const state = await this.extractChatState(options);
+      return this.enqueueOnSession(session, async () => {
+        if (!session.isGenerating) {
+          await this.syncExternalChatIfStale(session, { allowChatSwitch: true });
+        }
+        const state = await this.extractChatState(session, options);
         return { state };
       });
     }
-    await this.ensureInitialized();
-    const state = await this.extractChatState(options);
+    const state = await this.extractChatState(session, options);
     return { state };
   }
 
-  async sendMessage(text: string): Promise<{ ok: true; state: TavernChatState }> {
-    return this.enqueue(async () => {
-      const clean = String(text || "").trim();
-      if (!clean) {
-        throw httpError(400, "text is required");
-      }
-      await this.ensureInitialized();
-      if (!this.ready || !this.page) {
+  async sendMessage(
+    text: string,
+    characterId?: number
+  ): Promise<{ ok: true; state: TavernChatState }> {
+    const clean = String(text || "").trim();
+    if (!clean) {
+      throw httpError(400, "text is required");
+    }
+    const session = await this.resolveSessionForAction(characterId);
+    return this.enqueueOnSession(session, async () => {
+      if (!this.ready || !session.ready || session.page.isClosed()) {
         throw httpError(409, "Tavern is not logged in");
       }
+      if (characterId !== undefined) {
+        this.focusedCharacterId = characterId;
+      }
+      session.lastUsedAt = Date.now();
 
-      await this.syncExternalChatIfStale({ allowChatSwitch: true });
+      await this.syncExternalChatIfStale(session, { allowChatSwitch: true });
 
-      await this.page.evaluate<void, string>((msgText) => {
+      await session.page.evaluate<void, string>((msgText) => {
         const g = globalThis as Record<string, any>;
         const doc = g.document;
         const ta = doc?.querySelector("#send_textarea");
@@ -1407,29 +1917,43 @@ export class TavernBridge implements TavernBridgeLike {
         btn.click();
       }, clean);
 
-      this.clearFinalizationTimers();
-      this.lastGenerationError = null;
-      this.isGenerating = true;
-      this.generationStartedAt = Date.now();
-      this.sawLiveGenerating = false;
-      this.lastDeltaKey = "";
+      this.clearFinalizationTimers(session);
+      session.lastGenerationError = null;
+      session.isGenerating = true;
+      session.generationStartedAt = Date.now();
+      session.sawLiveGenerating = false;
+      session.lastDeltaKey = "";
       this.emitStatus();
-      this.startStreamPolling();
+      this.startStreamPolling(session);
 
       await new Promise((r) => setTimeout(r, 180));
-      const state = await this.extractChatState();
-      this.markLocalMutationAndSnapshot();
+      const state = await this.extractChatState(session);
+      this.markLocalMutationAndSnapshot(session);
       this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state });
       return { ok: true, state };
     });
   }
 
-  async stopGeneration(): Promise<{ stopped: boolean }> {
-    if (!this.ready || !this.page || this.page.isClosed()) {
+  async stopGeneration(characterId?: number): Promise<{ stopped: boolean }> {
+    if (!this.ready) {
       return { stopped: false };
     }
-    const wasGenerating = this.isGenerating;
-    const stopped = await this.page
+    const alive = this.liveSessions().filter((s) => s.ready);
+    const session =
+      characterId !== undefined
+        ? alive.find((s) => s.characterId === characterId) ?? null
+        : (this.focusedCharacterId !== null
+            ? alive.find((s) => s.characterId === this.focusedCharacterId && s.isGenerating)
+            : undefined) ??
+          alive.find((s) => s.isGenerating) ??
+          this.getControlSession();
+
+    if (!session || session.page.isClosed()) {
+      return { stopped: false };
+    }
+
+    const wasGenerating = session.isGenerating;
+    const stopped = await session.page
       .evaluate<boolean>(`(() => {
         const st = window.SillyTavern;
         const ctx = st && typeof st.getContext === "function" ? st.getContext() : null;
@@ -1447,23 +1971,27 @@ export class TavernBridge implements TavernBridgeLike {
       .catch(() => false);
 
     if (stopped || wasGenerating) {
-      this.stopStreamPolling();
-      this.isGenerating = false;
-      this.sawLiveGenerating = false;
-      this.generationStartedAt = 0;
+      this.stopStreamPolling(session);
+      session.isGenerating = false;
+      session.sawLiveGenerating = false;
+      session.generationStartedAt = 0;
       this.emitStatus();
     }
     return { stopped: Boolean(stopped || wasGenerating) };
   }
 
-  async regenerate(): Promise<{ ok: true }> {
-    return this.enqueue(async () => {
-      await this.ensureInitialized();
-      if (!this.ready || !this.page) {
+  async regenerate(characterId?: number): Promise<{ ok: true }> {
+    const session = await this.resolveSessionForAction(characterId);
+    return this.enqueueOnSession(session, async () => {
+      if (!this.ready || !session.ready || session.page.isClosed()) {
         throw httpError(409, "Tavern is not logged in");
       }
-      await this.syncExternalChatIfStale({ allowChatSwitch: true });
-      await this.page.evaluate(`(() => {
+      if (characterId !== undefined) {
+        this.focusedCharacterId = characterId;
+      }
+      session.lastUsedAt = Date.now();
+      await this.syncExternalChatIfStale(session, { allowChatSwitch: true });
+      await session.page.evaluate(`(() => {
         const st = window.SillyTavern;
         const ctx = st && typeof st.getContext === "function" ? st.getContext() : null;
         if (ctx && typeof ctx.generate === "function") {
@@ -1473,26 +2001,30 @@ export class TavernBridge implements TavernBridgeLike {
         const btn = document.querySelector("#option_regenerate");
         if (btn) btn.click();
       })()`);
-      this.clearFinalizationTimers();
-      this.lastGenerationError = null;
-      this.isGenerating = true;
-      this.generationStartedAt = Date.now();
-      this.sawLiveGenerating = false;
-      this.lastDeltaKey = "";
+      this.clearFinalizationTimers(session);
+      session.lastGenerationError = null;
+      session.isGenerating = true;
+      session.generationStartedAt = Date.now();
+      session.sawLiveGenerating = false;
+      session.lastDeltaKey = "";
       this.emitStatus();
-      this.startStreamPolling();
+      this.startStreamPolling(session);
       return { ok: true };
     });
   }
 
-  async continueGeneration(): Promise<{ ok: true }> {
-    return this.enqueue(async () => {
-      await this.ensureInitialized();
-      if (!this.ready || !this.page) {
+  async continueGeneration(characterId?: number): Promise<{ ok: true }> {
+    const session = await this.resolveSessionForAction(characterId);
+    return this.enqueueOnSession(session, async () => {
+      if (!this.ready || !session.ready || session.page.isClosed()) {
         throw httpError(409, "Tavern is not logged in");
       }
-      await this.syncExternalChatIfStale({ allowChatSwitch: true });
-      await this.page.evaluate(`(() => {
+      if (characterId !== undefined) {
+        this.focusedCharacterId = characterId;
+      }
+      session.lastUsedAt = Date.now();
+      await this.syncExternalChatIfStale(session, { allowChatSwitch: true });
+      await session.page.evaluate(`(() => {
         const st = window.SillyTavern;
         const ctx = st && typeof st.getContext === "function" ? st.getContext() : null;
         if (ctx && typeof ctx.generate === "function") {
@@ -1502,29 +2034,31 @@ export class TavernBridge implements TavernBridgeLike {
         const btn = document.querySelector("#option_continue");
         if (btn) btn.click();
       })()`);
-      this.clearFinalizationTimers();
-      this.lastGenerationError = null;
-      this.isGenerating = true;
-      this.generationStartedAt = Date.now();
-      this.sawLiveGenerating = false;
-      this.lastDeltaKey = "";
+      this.clearFinalizationTimers(session);
+      session.lastGenerationError = null;
+      session.isGenerating = true;
+      session.generationStartedAt = Date.now();
+      session.sawLiveGenerating = false;
+      session.lastDeltaKey = "";
       this.emitStatus();
-      this.startStreamPolling();
+      this.startStreamPolling(session);
       return { ok: true };
     });
   }
 
   async swipe(
     mesId: number,
-    direction: TavernSwipeDirection
+    direction: TavernSwipeDirection,
+    characterId?: number
   ): Promise<{ message: TavernMessage | null; state: TavernChatState }> {
-    return this.enqueue(async () => {
-      await this.ensureInitialized();
-      if (!this.ready || !this.page) {
+    const session = await this.resolveSessionForAction(characterId);
+    return this.enqueueOnSession(session, async () => {
+      if (!this.ready || !session.ready || session.page.isClosed()) {
         throw httpError(409, "Tavern is not logged in");
       }
+      session.lastUsedAt = Date.now();
 
-      await this.page.evaluate<void, { mesId: number; direction: TavernSwipeDirection }>(
+      await session.page.evaluate<void, { mesId: number; direction: TavernSwipeDirection }>(
         async ({ mesId: targetId, direction: dir }) => {
           const g = globalThis as Record<string, any>;
           const doc = g.document;
@@ -1577,9 +2111,9 @@ export class TavernBridge implements TavernBridgeLike {
       );
 
       await new Promise((r) => setTimeout(r, 280));
-      const state = await this.extractChatState();
+      const state = await this.extractChatState(session);
       const message = state.messages.find((m) => m.mesId === mesId) ?? null;
-      this.markLocalMutationAndSnapshot();
+      this.markLocalMutationAndSnapshot(session);
       this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state });
       return { message, state };
     });
@@ -1587,15 +2121,17 @@ export class TavernBridge implements TavernBridgeLike {
 
   async editMessage(
     mesId: number,
-    text: string
+    text: string,
+    characterId?: number
   ): Promise<{ message: TavernMessage | null; state: TavernChatState }> {
-    return this.enqueue(async () => {
-      await this.ensureInitialized();
-      if (!this.ready || !this.page) {
+    const session = await this.resolveSessionForAction(characterId);
+    return this.enqueueOnSession(session, async () => {
+      if (!this.ready || !session.ready || session.page.isClosed()) {
         throw httpError(409, "Tavern is not logged in");
       }
+      session.lastUsedAt = Date.now();
 
-      await this.page.evaluate<void, { mesId: number; text: string }>(
+      await session.page.evaluate<void, { mesId: number; text: string }>(
         async ({ mesId: targetId, text: nextText }) => {
           const g = globalThis as Record<string, any>;
           const st = g.SillyTavern;
@@ -1626,22 +2162,26 @@ export class TavernBridge implements TavernBridgeLike {
       );
 
       await new Promise((r) => setTimeout(r, 250));
-      const state = await this.extractChatState();
+      const state = await this.extractChatState(session);
       const message = state.messages.find((m) => m.mesId === mesId) ?? null;
-      this.markLocalMutationAndSnapshot();
+      this.markLocalMutationAndSnapshot(session);
       this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state });
       return { message, state };
     });
   }
 
-  async deleteMessage(mesId: number): Promise<{ ok: true; state: TavernChatState }> {
-    return this.enqueue(async () => {
-      await this.ensureInitialized();
-      if (!this.ready || !this.page) {
+  async deleteMessage(
+    mesId: number,
+    characterId?: number
+  ): Promise<{ ok: true; state: TavernChatState }> {
+    const session = await this.resolveSessionForAction(characterId);
+    return this.enqueueOnSession(session, async () => {
+      if (!this.ready || !session.ready || session.page.isClosed()) {
         throw httpError(409, "Tavern is not logged in");
       }
+      session.lastUsedAt = Date.now();
 
-      await this.page.evaluate<void, number>(async (targetId) => {
+      await session.page.evaluate<void, number>(async (targetId) => {
         const g = globalThis as Record<string, any>;
         const st = g.SillyTavern;
         const ctx = st && typeof st.getContext === "function" ? st.getContext() : null;
@@ -1662,25 +2202,29 @@ export class TavernBridge implements TavernBridgeLike {
       }, mesId);
 
       await new Promise((r) => setTimeout(r, 250));
-      const state = await this.extractChatState();
-      this.markLocalMutationAndSnapshot();
+      const state = await this.extractChatState(session);
+      this.markLocalMutationAndSnapshot(session);
       this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state });
       return { ok: true, state };
     });
   }
 
-  async runSlash(command: string): Promise<{ ok: true; result?: string; state: TavernChatState }> {
-    return this.enqueue(async () => {
-      const clean = String(command || "").trim();
-      if (!clean) {
-        throw httpError(400, "command is required");
-      }
-      await this.ensureInitialized();
-      if (!this.ready || !this.page) {
+  async runSlash(
+    command: string,
+    characterId?: number
+  ): Promise<{ ok: true; result?: string; state: TavernChatState }> {
+    const clean = String(command || "").trim();
+    if (!clean) {
+      throw httpError(400, "command is required");
+    }
+    const session = await this.resolveSessionForAction(characterId);
+    return this.enqueueOnSession(session, async () => {
+      if (!this.ready || !session.ready || session.page.isClosed()) {
         throw httpError(409, "Tavern is not logged in");
       }
+      session.lastUsedAt = Date.now();
 
-      const result = await this.page.evaluate<string | undefined, string>(async (cmd) => {
+      const result = await session.page.evaluate<string | undefined, string>(async (cmd) => {
         const g = globalThis as Record<string, any>;
         const st = g.SillyTavern;
         const ctx = st && typeof st.getContext === "function" ? st.getContext() : null;
@@ -1695,8 +2239,8 @@ export class TavernBridge implements TavernBridgeLike {
       }, clean);
 
       await new Promise((r) => setTimeout(r, 250));
-      const state = await this.extractChatState();
-      this.markLocalMutationAndSnapshot();
+      const state = await this.extractChatState(session);
+      this.markLocalMutationAndSnapshot(session);
       this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state });
       return { ok: true, ...(result !== undefined ? { result } : {}), state };
     });
@@ -1714,12 +2258,15 @@ export class TavernBridge implements TavernBridgeLike {
 
   async dispose(): Promise<void> {
     this.disposed = true;
-    this.stopStreamPolling();
-    this.clearFinalizationTimers();
-    this.stopExternalChatWatcher();
+    this.stopGlobalTimers();
+    for (const s of this.sessions) {
+      this.cleanupSessionTimers(s);
+      s.ready = false;
+    }
+    this.sessions = [];
+    this.focusedCharacterId = null;
     const ctx = this.context;
     this.context = null;
-    this.page = null;
     this.ready = false;
     if (ctx) {
       try {

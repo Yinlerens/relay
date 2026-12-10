@@ -79,16 +79,17 @@ final class AppStore {
     var tavernLoginUsers: [TavernLoginUser] = []
     var tavernCharacters: [TavernCharacter] = []
     var tavernChats: [Int: [TavernChatFile]] = [:]
-    var tavernState: TavernChatState? = nil
-    var tavernVariablesJSON: String = "{}"
+    var tavernStates: [Int: TavernChatState] = [:]
+    var tavernVariablesByCharId: [Int: String] = [:]
+    var tavernGeneratingCharIds: Set<Int> = []
+    var tavernGenerationErrors: [Int: TavernGenerationError] = [:]
+    var tavernLoadingCharIds: Set<Int> = []
+    var tavernLoadingOlderCharIds: Set<Int> = []
+    var tavernMutatingCharIds: Set<Int> = []
     var isLoadingTavern = false
-    var isLoadingTavernChat = false
-    var isLoadingOlderTavernMessages = false
     var isLoggingInTavern = false
     var isReloadingTavern = false
-    var isMutatingTavern = false
     var tavernError: String? = nil
-    var tavernGenerationError: TavernGenerationError? = nil
     var activeTavernCharacterId: Int? = nil
     var pendingOpenTavernCharacterId: Int? = nil
 
@@ -101,7 +102,7 @@ final class AppStore {
     @ObservationIgnored var latestChatByChar: [Int: String] = [:]
     @ObservationIgnored var latestChatHydrated = false
     @ObservationIgnored var lastNotifiedTavernErrorId: String? = nil
-    @ObservationIgnored var tavernSelectSeq: Int = 0
+    @ObservationIgnored var tavernSelectSeqByChar: [Int: Int] = [:]
     @ObservationIgnored var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored var draftsSaveTask: Task<Void, Never>? = nil
 
@@ -194,12 +195,41 @@ final class AppStore {
         pendingOpenSessionId = sessionId
     }
 
+    func tavernState(for characterId: Int) -> TavernChatState? {
+        tavernStates[characterId]
+    }
+
+    func tavernVariablesJSON(for characterId: Int) -> String {
+        tavernVariablesByCharId[characterId] ?? "{}"
+    }
+
+    func isTavernGenerating(characterId: Int) -> Bool {
+        tavernGeneratingCharIds.contains(characterId)
+    }
+
+    func tavernGenerationError(for characterId: Int) -> TavernGenerationError? {
+        tavernGenerationErrors[characterId]
+    }
+
+    func isLoadingTavernChat(for characterId: Int) -> Bool {
+        tavernLoadingCharIds.contains(characterId)
+    }
+
+    func isLoadingOlderTavernMessages(for characterId: Int) -> Bool {
+        tavernLoadingOlderCharIds.contains(characterId)
+    }
+
+    func isMutatingTavern(for characterId: Int) -> Bool {
+        tavernMutatingCharIds.contains(characterId)
+    }
+
     var tavernMessages: [TavernMessage] {
-        tavernState?.messages ?? []
+        guard let activeId = activeTavernCharacterId else { return [] }
+        return tavernStates[activeId]?.messages ?? []
     }
 
     var isTavernGenerating: Bool {
-        (tavernState?.status.isGenerating ?? false) || (tavernStatus?.isGenerating ?? false)
+        !tavernGeneratingCharIds.isEmpty || (tavernStatus?.isGenerating ?? false)
     }
 
     func tavernChats(for characterId: Int) -> [TavernChatFile] {
@@ -285,8 +315,8 @@ final class AppStore {
                 await loadSwarm(sw.id)
             }
         }
-        if activeTavernCharacterId != nil {
-            await loadTavernCurrent()
+        if let activeCid = activeTavernCharacterId {
+            await loadTavernCurrent(characterId: activeCid)
         } else if homeSection == .tavern {
             await loadTavernOverview()
         }

@@ -27,8 +27,10 @@ export interface TavernStatus {
   currentCharacterName: string | null;
   currentChatFile: string | null;
   isGenerating: boolean;
+  generatingCharacterIds?: number[];
   lastError: string | null;
   lastGenerationError?: TavernGenerationError | null;
+  generationErrorsByCharacter?: Record<string, TavernGenerationError>;
 }
 
 export interface TavernLoginUser {
@@ -107,6 +109,7 @@ export interface TavernSelectInput {
 }
 
 export interface TavernCurrentOptions {
+  characterId?: number;
   limit?: number;
   beforeMesId?: number;
 }
@@ -121,21 +124,26 @@ export interface TavernBridgeLike {
   listCharacterChats(characterId: number): Promise<{ characterId: number; chats: TavernChatFile[] }>;
   selectCharacter(input: TavernSelectInput): Promise<{ state: TavernChatState }>;
   getCurrentState(options?: TavernCurrentOptions): Promise<{ state: TavernChatState }>;
-  sendMessage(text: string): Promise<{ ok: true; state: TavernChatState }>;
-  stopGeneration(): Promise<{ stopped: boolean }>;
-  regenerate(): Promise<{ ok: true }>;
-  continueGeneration(): Promise<{ ok: true }>;
+  sendMessage(text: string, characterId?: number): Promise<{ ok: true; state: TavernChatState }>;
+  stopGeneration(characterId?: number): Promise<{ stopped: boolean }>;
+  regenerate(characterId?: number): Promise<{ ok: true }>;
+  continueGeneration(characterId?: number): Promise<{ ok: true }>;
   swipe(
     mesId: number,
-    direction: TavernSwipeDirection
+    direction: TavernSwipeDirection,
+    characterId?: number
   ): Promise<{ message: TavernMessage | null; state: TavernChatState }>;
   editMessage(
     mesId: number,
-    text: string
+    text: string,
+    characterId?: number
   ): Promise<{ message: TavernMessage | null; state: TavernChatState }>;
-  deleteMessage(mesId: number): Promise<{ ok: true; state: TavernChatState }>;
-  runSlash(command: string): Promise<{ ok: true; result?: string; state: TavernChatState }>;
-  clearGenerationError(): { ok: true; status: TavernStatus };
+  deleteMessage(mesId: number, characterId?: number): Promise<{ ok: true; state: TavernChatState }>;
+  runSlash(
+    command: string,
+    characterId?: number
+  ): Promise<{ ok: true; result?: string; state: TavernChatState }>;
+  clearGenerationError(characterId?: number): { ok: true; status: TavernStatus };
   getAssetCookieHeader(): Promise<string>;
   dispose(): Promise<void>;
 }

@@ -65,16 +65,18 @@ extension AppStore {
         tavernLoginUsers = []
         tavernCharacters = []
         tavernChats = [:]
-        tavernState = nil
-        tavernVariablesJSON = "{}"
+        tavernStates.removeAll()
+        tavernVariablesByCharId.removeAll()
+        tavernGeneratingCharIds.removeAll()
+        tavernGenerationErrors.removeAll()
+        tavernLoadingCharIds.removeAll()
+        tavernLoadingOlderCharIds.removeAll()
+        tavernMutatingCharIds.removeAll()
+        tavernSelectSeqByChar.removeAll()
         isLoadingTavern = false
-        isLoadingTavernChat = false
-        isLoadingOlderTavernMessages = false
         isLoggingInTavern = false
         isReloadingTavern = false
-        isMutatingTavern = false
         tavernError = nil
-        tavernGenerationError = nil
         activeTavernCharacterId = nil
         tavernConversationMemory.removeAll()
         latestChatByChar.removeAll()
@@ -82,12 +84,94 @@ extension AppStore {
         TavernAssetCache.shared.clear()
     }
 
-    func applyTavernState(_ state: TavernChatState, rawVariablesJSON: String? = nil, persist: Bool = true) {
+    func notifyTavernGenerationError(_ err: TavernGenerationError) {
+        guard err.id != lastNotifiedTavernErrorId else { return }
+        lastNotifiedTavernErrorId = err.id
+        Haptics.error()
+        showBanner(err.message, isError: true, tavernCharacterId: err.characterId)
+        let charLabel = err.characterName ?? "角色"
+        NotificationManager.shared.notifyError(
+            title: "酒馆 · \(charLabel) \(err.badgeTitle)",
+            body: err.message,
+            identifier: "tavern-err-\(err.id)",
+            tavernCharacterId: err.characterId
+        )
+    }
+
+    func syncTavernStatus(_ status: TavernStatus, notifyErrors: Bool) {
+        tavernStatus = status
+        let activeGenIds = status.effectiveGeneratingCharacterIds
+        tavernGeneratingCharIds = activeGenIds
+
+        for cid in Array(tavernStates.keys) {
+            guard var st = tavernStates[cid] else { continue }
+            var changed = false
+            if st.status != status {
+                st.status = status
+                changed = true
+            }
+            var clearedStreaming = false
+            if !activeGenIds.contains(cid) {
+                for idx in st.messages.indices where st.messages[idx].isStreaming {
+                    st.messages[idx].isStreaming = false
+                    clearedStreaming = true
+                    changed = true
+                }
+            }
+            if changed {
+                tavernStates[cid] = st
+                if clearedStreaming {
+                    persistTavernConversation(
+                        from: st,
+                        variablesJSON: tavernVariablesByCharId[cid] ?? "{}"
+                    )
+                }
+            }
+        }
+
+        if let errMap = status.generationErrorsByCharacter {
+            var nextErrors: [Int: TavernGenerationError] = [:]
+            for (key, err) in errMap {
+                if let cid = Int(key) ?? err.characterId {
+                    nextErrors[cid] = err
+                }
+            }
+            tavernGenerationErrors = nextErrors
+            if notifyErrors {
+                for err in nextErrors.values where err.id != lastNotifiedTavernErrorId {
+                    notifyTavernGenerationError(err)
+                }
+            }
+        } else if let err = status.lastGenerationError {
+            if let cid = err.characterId ?? status.currentCharacterId {
+                tavernGenerationErrors[cid] = err
+            }
+            if notifyErrors && err.id != lastNotifiedTavernErrorId {
+                notifyTavernGenerationError(err)
+            }
+        } else {
+            tavernGenerationErrors.removeAll()
+        }
+    }
+
+    func applyTavernState(
+        _ state: TavernChatState,
+        expectedCharacterId: Int? = nil,
+        rawVariablesJSON: String? = nil,
+        persist: Bool = true
+    ) {
+        syncTavernStatus(state.status, notifyErrors: false)
+        if let expected = expectedCharacterId,
+           let actual = state.character?.id,
+           actual != expected {
+            return
+        }
+        guard let cid = state.character?.id ?? expectedCharacterId else { return }
+
         let varsJSON = rawVariablesJSON ?? state.variablesJSON
-        tavernState = state
-        tavernStatus = state.status
-        tavernVariablesJSON = varsJSON
-        syncGenerationError(from: state.status, notifyIfNew: false)
+        tavernStates[cid] = state
+        tavernVariablesByCharId[cid] = varsJSON
+
         if let char = state.character,
            let idx = tavernCharacters.firstIndex(where: { $0.id == char.id }) {
             tavernCharacters[idx] = char
@@ -97,40 +181,41 @@ extension AppStore {
         }
     }
 
-    func syncGenerationError(from status: TavernStatus?, notifyIfNew: Bool) {
-        guard let status else { return }
-        if let err = status.lastGenerationError {
-            tavernGenerationError = err
-            if notifyIfNew && err.id != lastNotifiedTavernErrorId {
-                lastNotifiedTavernErrorId = err.id
-                Haptics.error()
-                showBanner(err.message, isError: true, tavernCharacterId: err.characterId)
-                let charLabel = err.characterName ?? "角色"
-                NotificationManager.shared.notifyError(
-                    title: "酒馆 · \(charLabel) \(err.badgeTitle)",
-                    body: err.message,
-                    identifier: "tavern-err-\(err.id)",
-                    tavernCharacterId: err.characterId
-                )
-            }
-        } else {
-            tavernGenerationError = nil
+    func clearTavernGenerationError(characterId: Int) async {
+        withAnimation(.easeOut(duration: 0.2)) {
+            tavernGenerationErrors.removeValue(forKey: characterId)
+        }
+        if tavernStatus?.lastGenerationError?.characterId == characterId {
+            tavernStatus?.lastGenerationError = nil
+        }
+        tavernStatus?.generationErrorsByCharacter?.removeValue(forKey: String(characterId))
+        tavernStates[characterId]?.status.lastGenerationError = nil
+        guard let api else { return }
+        if let res = try? await api.tavernClearError(characterId: characterId) {
+            syncTavernStatus(res.status, notifyErrors: false)
         }
     }
 
-    func clearTavernGenerationError() async {
-        withAnimation(.easeOut(duration: 0.2)) {
-            tavernGenerationError = nil
-        }
-        tavernStatus?.lastGenerationError = nil
-        tavernState?.status.lastGenerationError = nil
-        guard let api else { return }
-        if let res = try? await api.tavernClearError() {
-            tavernStatus = res.status
-            if tavernState != nil {
-                tavernState?.status = res.status
+    func existingConversationForMerge(characterId: Int, chatFile: String?) -> CachedTavernConversation? {
+        if let live = tavernStates[characterId] {
+            let liveNorm = RelayDiskCache.normalizeChatFile(live.chatFile)
+            let targetNorm = RelayDiskCache.normalizeChatFile(chatFile)
+            if !liveNorm.isEmpty, targetNorm.isEmpty || liveNorm == targetNorm {
+                return CachedTavernConversation(
+                    characterId: characterId,
+                    chatFile: live.chatFile ?? chatFile ?? "",
+                    character: live.character,
+                    userName: live.userName,
+                    messages: live.messages,
+                    variablesJSON: tavernVariablesByCharId[characterId] ?? "{}",
+                    totalMessageCount: live.totalMessageCount,
+                    hasMore: live.hasMore,
+                    updatedAt: Date().timeIntervalSince1970 * 1000
+                )
             }
         }
+        let key = RelayDiskCache.conversationMemoryKey(characterId: characterId, chatFile: chatFile)
+        return tavernConversationMemory[key]
     }
 
     func cachedTavernConversation(characterId: Int, chatFile: String?) async -> CachedTavernConversation? {
@@ -190,25 +275,12 @@ extension AppStore {
         TavernStateMerger.merge(incoming: incoming, existing: existing, isReset: isReset)
     }
 
-    private func syncTavernStatusIntoState(_ status: TavernStatus) {
-        tavernStatus = status
-        syncGenerationError(from: status, notifyIfNew: false)
-        if var cur = tavernState {
-            cur.status = status
-            if !status.isGenerating {
-                for idx in cur.messages.indices where cur.messages[idx].isStreaming {
-                    cur.messages[idx].isStreaming = false
-                }
-            }
-            tavernState = cur
-        }
-    }
-
     func loadTavernOverview() async {
         guard let api else { return }
         if tavernCharacters.isEmpty, let cached = await RelayDiskCache.shared.loadTavernOverview() {
             var st = cached.status
             st.isGenerating = false
+            st.generatingCharacterIds = []
             if tavernStatus == nil { tavernStatus = st }
             tavernCharacters = cached.characters
         }
@@ -216,14 +288,14 @@ extension AppStore {
         defer { isLoadingTavern = false }
         do {
             let statusRes = try await api.tavernStatus()
-            syncTavernStatusIntoState(statusRes.status)
+            syncTavernStatus(statusRes.status, notifyErrors: false)
             if let users = statusRes.loginUsers {
                 tavernLoginUsers = users
             }
             tavernError = nil
             if statusRes.status.enabled && statusRes.status.ready && !statusRes.status.needsLogin {
                 let charsRes = try await api.tavernCharacters()
-                syncTavernStatusIntoState(charsRes.status)
+                syncTavernStatus(charsRes.status, notifyErrors: false)
                 withAnimation(.easeOut(duration: 0.22)) {
                     tavernCharacters = charsRes.characters
                 }
@@ -251,7 +323,7 @@ extension AppStore {
         defer { isLoggingInTavern = false }
         do {
             let res = try await api.tavernLogin(handle: cleanHandle, password: password)
-            tavernStatus = res.status
+            syncTavernStatus(res.status, notifyErrors: false)
             if let users = res.loginUsers { tavernLoginUsers = users }
             if res.status.needsLogin {
                 Haptics.error()
@@ -275,7 +347,7 @@ extension AppStore {
         defer { isReloadingTavern = false }
         do {
             let res = try await api.tavernReload()
-            tavernStatus = res.status
+            syncTavernStatus(res.status, notifyErrors: false)
             tavernCharacters = res.characters
             TavernAssetCache.shared.clear()
             tavernConversationMemory.removeAll()
@@ -321,59 +393,62 @@ extension AppStore {
         forceFull: Bool = false
     ) async {
         guard let api else { return }
-        tavernSelectSeq += 1
-        let seq = tavernSelectSeq
-        if createNew || forceFull || (tavernGenerationError?.characterId != nil && tavernGenerationError?.characterId != id) {
-            tavernGenerationError = nil
+        let seq = (tavernSelectSeqByChar[id] ?? 0) + 1
+        tavernSelectSeqByChar[id] = seq
+        if createNew || forceFull {
+            tavernGenerationErrors.removeValue(forKey: id)
         }
+
+        let targetChatNorm = RelayDiskCache.normalizeChatFile(chatFile)
+        let liveInMem = (!createNew && !forceFull) ? tavernStates[id] : nil
+        let liveMatchesChat = liveInMem.map { st in
+            targetChatNorm.isEmpty || RelayDiskCache.normalizeChatFile(st.chatFile) == targetChatNorm
+        } ?? false
 
         var cached: CachedTavernConversation? = nil
-        if !createNew && !forceFull {
+        if !createNew && !forceFull && !liveMatchesChat {
             cached = await cachedTavernConversation(characterId: id, chatFile: chatFile)
         }
-        guard seq == tavernSelectSeq else { return }
+        guard tavernSelectSeqByChar[id] == seq else { return }
 
-        if let cached {
-            let alreadyShowingSame =
-                tavernState?.character?.id == id &&
-                RelayDiskCache.normalizeChatFile(tavernState?.chatFile) == RelayDiskCache.normalizeChatFile(cached.chatFile) &&
-                tavernState?.messages == cached.messages
-            if !alreadyShowingSame {
-                var baseStatus = tavernStatus ?? TavernStatus(enabled: true, ready: true)
-                baseStatus.currentCharacterId = id
-                baseStatus.currentCharacterName = cached.character?.name ?? tavernCharacter(id: id)?.name
-                baseStatus.currentChatFile = cached.chatFile
-                if baseStatus.isGenerating && tavernStatus?.currentCharacterId != id {
-                    baseStatus.isGenerating = false
-                }
-                let hydrated = TavernChatState(
-                    status: baseStatus,
-                    character: cached.character ?? tavernCharacter(id: id),
-                    chatFile: cached.chatFile,
-                    userName: cached.userName,
-                    messages: cached.messages,
-                    variables: [:],
-                    totalMessageCount: cached.totalMessageCount,
-                    hasMore: cached.hasMore ?? ((cached.messages.first?.mesId ?? 0) > 0)
-                )
-                // Instant 0ms render from local cache with no spinner.
-                tavernState = hydrated
-                tavernVariablesJSON = cached.variablesJSON
-            }
-            isLoadingTavernChat = false
+        let baselineForMerge: CachedTavernConversation?
+        if liveMatchesChat {
+            baselineForMerge = existingConversationForMerge(characterId: id, chatFile: chatFile ?? liveInMem?.chatFile)
+            tavernLoadingCharIds.remove(id)
+        } else if let cached {
+            var baseStatus = tavernStatus ?? TavernStatus(enabled: true, ready: true)
+            baseStatus.currentCharacterId = id
+            baseStatus.currentCharacterName = cached.character?.name ?? tavernCharacter(id: id)?.name
+            baseStatus.currentChatFile = cached.chatFile
+            let hydrated = TavernChatState(
+                status: baseStatus,
+                character: cached.character ?? tavernCharacter(id: id),
+                chatFile: cached.chatFile,
+                userName: cached.userName,
+                messages: cached.messages,
+                variables: [:],
+                totalMessageCount: cached.totalMessageCount,
+                hasMore: cached.hasMore ?? ((cached.messages.first?.mesId ?? 0) > 0)
+            )
+            // Instant 0ms render from local cache with no spinner.
+            tavernStates[id] = hydrated
+            tavernVariablesByCharId[id] = cached.variablesJSON
+            baselineForMerge = cached
+            tavernLoadingCharIds.remove(id)
         } else {
-            isLoadingTavernChat = true
+            baselineForMerge = nil
+            tavernLoadingCharIds.insert(id)
         }
         defer {
-            if seq == tavernSelectSeq {
-                isLoadingTavernChat = false
+            if tavernSelectSeqByChar[id] == seq {
+                tavernLoadingCharIds.remove(id)
             }
         }
 
         var knownChatFile: String? = nil
         var knownHashes: [String: String]? = nil
-        if !createNew && !forceFull, let cached, !cached.messages.isEmpty {
-            let recent = cached.messages
+        if !createNew && !forceFull, let baselineForMerge, !baselineForMerge.messages.isEmpty {
+            let recent = baselineForMerge.messages
                 .filter { !$0.isStreaming && !$0.renderedHash.isEmpty }
                 .suffix(45)
             if !recent.isEmpty {
@@ -382,7 +457,7 @@ extension AppStore {
                 for m in recent {
                     hashes[String(m.mesId)] = m.renderedHash
                 }
-                knownChatFile = cached.chatFile
+                knownChatFile = baselineForMerge.chatFile
                 knownHashes = hashes
             }
         }
@@ -395,62 +470,59 @@ extension AppStore {
                 knownChatFile: knownChatFile,
                 knownHashes: knownHashes
             )
-            guard seq == tavernSelectSeq else { return }
+            guard tavernSelectSeqByChar[id] == seq else { return }
             let merged = mergeTavernState(
                 incoming: res.state,
-                existing: cached,
+                existing: baselineForMerge,
                 isReset: createNew || forceFull
             )
-            applyTavernState(merged, persist: true)
+            applyTavernState(merged, expectedCharacterId: id, persist: true)
             if createNew {
                 Haptics.success()
                 Task { await self.loadTavernChats(characterId: id) }
             }
         } catch {
-            guard seq == tavernSelectSeq else { return }
+            guard tavernSelectSeqByChar[id] == seq else { return }
             Haptics.error()
-            if cached == nil {
+            if baselineForMerge == nil {
                 showBanner("切换角色聊天失败：\(error.localizedDescription)")
             }
         }
     }
 
-    func loadTavernCurrent() async {
+    func loadTavernCurrent(characterId: Int) async {
         guard let api else { return }
         do {
-            let res = try await api.tavernCurrent()
-            let existing: CachedTavernConversation?
-            if let charId = res.state.character?.id {
-                existing = await cachedTavernConversation(characterId: charId, chatFile: res.state.chatFile)
-            } else {
-                existing = nil
-            }
+            let res = try await api.tavernCurrent(characterId: characterId)
+            let resolvedId = res.state.character?.id ?? characterId
+            guard resolvedId == characterId else { return }
+            let existing = existingConversationForMerge(characterId: characterId, chatFile: res.state.chatFile)
+                ?? (await cachedTavernConversation(characterId: characterId, chatFile: res.state.chatFile))
             let merged = mergeTavernState(incoming: res.state, existing: existing, isReset: false)
-            applyTavernState(merged, persist: true)
+            applyTavernState(merged, expectedCharacterId: characterId, persist: true)
         } catch {
-            if tavernState == nil {
+            if tavernStates[characterId] == nil {
                 showBanner("读取当前酒馆会话失败：\(error.localizedDescription)")
             }
         }
     }
 
-    func loadOlderTavernMessages() async {
+    func loadOlderTavernMessages(characterId: Int) async {
         guard let api,
-              !isLoadingOlderTavernMessages,
-              let current = tavernState,
+              !tavernLoadingOlderCharIds.contains(characterId),
+              let current = tavernStates[characterId],
               current.hasMore == true,
               let oldestMesId = current.messages.map(\.mesId).min(),
               oldestMesId > 0 else { return }
 
-        let anchorCharacterId = current.character?.id
         let anchorChatFile = current.chatFile
-        isLoadingOlderTavernMessages = true
-        defer { isLoadingOlderTavernMessages = false }
+        tavernLoadingOlderCharIds.insert(characterId)
+        defer { tavernLoadingOlderCharIds.remove(characterId) }
 
         do {
-            let res = try await api.tavernCurrent(limit: 25, before: oldestMesId)
-            guard var latest = tavernState,
-                  latest.character?.id == anchorCharacterId,
+            let res = try await api.tavernCurrent(characterId: characterId, limit: 25, before: oldestMesId)
+            guard var latest = tavernStates[characterId],
+                  latest.character?.id == characterId,
                   latest.chatFile == anchorChatFile else { return }
 
             var byId: [Int: TavernMessage] = [:]
@@ -465,103 +537,109 @@ extension AppStore {
             if let total = res.state.totalMessageCount {
                 latest.totalMessageCount = total
             }
-            tavernState = latest
-            persistTavernConversation(from: latest, variablesJSON: tavernVariablesJSON)
+            tavernStates[characterId] = latest
+            persistTavernConversation(
+                from: latest,
+                variablesJSON: tavernVariablesByCharId[characterId] ?? "{}"
+            )
             Haptics.selection()
         } catch {
             showBanner("加载更早消息失败：\(error.localizedDescription)")
         }
     }
 
-    func mergeAndApplyTavernState(_ incoming: TavernChatState, rawVariablesJSON: String? = nil) {
-        let existingMem: CachedTavernConversation?
-        if let cid = incoming.character?.id {
-            let key = RelayDiskCache.conversationMemoryKey(characterId: cid, chatFile: incoming.chatFile)
-            existingMem = tavernConversationMemory[key]
-        } else {
-            existingMem = nil
+    func mergeAndApplyTavernState(
+        _ incoming: TavernChatState,
+        expectedCharacterId: Int? = nil,
+        rawVariablesJSON: String? = nil
+    ) {
+        if let expected = expectedCharacterId,
+           let actual = incoming.character?.id,
+           actual != expected {
+            return
         }
-        let merged = mergeTavernState(incoming: incoming, existing: existingMem, isReset: false)
-        applyTavernState(merged, rawVariablesJSON: rawVariablesJSON, persist: true)
+        guard let cid = incoming.character?.id ?? expectedCharacterId else { return }
+        let existing = existingConversationForMerge(characterId: cid, chatFile: incoming.chatFile)
+        let merged = mergeTavernState(incoming: incoming, existing: existing, isReset: false)
+        applyTavernState(merged, expectedCharacterId: cid, rawVariablesJSON: rawVariablesJSON, persist: true)
     }
 
     @discardableResult
-    func sendTavernMessage(text: String) async -> Bool {
+    func sendTavernMessage(text: String, characterId: Int) async -> Bool {
         guard let api else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        tavernGenerationError = nil
-        tavernStatus?.isGenerating = true
-        tavernState?.status.isGenerating = true
+        tavernGenerationErrors.removeValue(forKey: characterId)
+        tavernGeneratingCharIds.insert(characterId)
         Haptics.tap(.soft)
         do {
-            let res = try await api.tavernSend(text: trimmed)
+            let res = try await api.tavernSend(text: trimmed, characterId: characterId)
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
-                mergeAndApplyTavernState(res.state)
+                mergeAndApplyTavernState(res.state, expectedCharacterId: characterId)
             }
             return true
         } catch {
-            tavernStatus?.isGenerating = false
-            tavernState?.status.isGenerating = false
+            tavernGeneratingCharIds.remove(characterId)
             Haptics.error()
             showBanner("发送失败：\(error.localizedDescription)")
             return false
         }
     }
 
-    func stopTavernGeneration() async {
+    func stopTavernGeneration(characterId: Int) async {
         guard let api else { return }
         Haptics.tap(.rigid)
         do {
-            _ = try await api.tavernStop()
-            tavernStatus?.isGenerating = false
-            tavernState?.status.isGenerating = false
+            _ = try await api.tavernStop(characterId: characterId)
+            tavernGeneratingCharIds.remove(characterId)
+            if var cur = tavernStates[characterId] {
+                for idx in cur.messages.indices where cur.messages[idx].isStreaming {
+                    cur.messages[idx].isStreaming = false
+                }
+                tavernStates[characterId] = cur
+            }
         } catch {
             showBanner("停止生成失败：\(error.localizedDescription)")
         }
     }
 
-    func regenerateTavern() async {
+    func regenerateTavern(characterId: Int) async {
         guard let api else { return }
-        tavernGenerationError = nil
-        tavernStatus?.isGenerating = true
-        tavernState?.status.isGenerating = true
+        tavernGenerationErrors.removeValue(forKey: characterId)
+        tavernGeneratingCharIds.insert(characterId)
         Haptics.tap(.soft)
         do {
-            _ = try await api.tavernRegenerate()
+            _ = try await api.tavernRegenerate(characterId: characterId)
         } catch {
-            tavernStatus?.isGenerating = false
-            tavernState?.status.isGenerating = false
+            tavernGeneratingCharIds.remove(characterId)
             Haptics.error()
             showBanner("重新生成失败：\(error.localizedDescription)")
         }
     }
 
-    func continueTavern() async {
+    func continueTavern(characterId: Int) async {
         guard let api else { return }
-        tavernGenerationError = nil
-        tavernStatus?.isGenerating = true
-        tavernState?.status.isGenerating = true
+        tavernGenerationErrors.removeValue(forKey: characterId)
+        tavernGeneratingCharIds.insert(characterId)
         Haptics.tap(.soft)
         do {
-            _ = try await api.tavernContinue()
+            _ = try await api.tavernContinue(characterId: characterId)
         } catch {
-            tavernStatus?.isGenerating = false
-            tavernState?.status.isGenerating = false
+            tavernGeneratingCharIds.remove(characterId)
             Haptics.error()
             showBanner("继续生成失败：\(error.localizedDescription)")
         }
     }
 
-    func swipeTavern(mesId: Int, direction: TavernSwipeDirection) async {
-        guard let api, !isMutatingTavern else { return }
-        isMutatingTavern = true
-        defer { isMutatingTavern = false }
+    func swipeTavern(mesId: Int, direction: TavernSwipeDirection, characterId: Int) async {
+        guard let api, !tavernMutatingCharIds.contains(characterId) else { return }
+        tavernMutatingCharIds.insert(characterId)
+        defer { tavernMutatingCharIds.remove(characterId) }
         Haptics.selection()
         do {
-            let res = try await api.tavernSwipe(mesId: mesId, direction: direction)
+            let res = try await api.tavernSwipe(mesId: mesId, direction: direction, characterId: characterId)
             withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                mergeAndApplyTavernState(res.state)
+                mergeAndApplyTavernState(res.state, expectedCharacterId: characterId)
             }
         } catch {
             Haptics.error()
@@ -570,13 +648,13 @@ extension AppStore {
     }
 
     @discardableResult
-    func editTavernMessage(mesId: Int, text: String) async -> Bool {
+    func editTavernMessage(mesId: Int, text: String, characterId: Int) async -> Bool {
         guard let api else { return false }
-        isMutatingTavern = true
-        defer { isMutatingTavern = false }
+        tavernMutatingCharIds.insert(characterId)
+        defer { tavernMutatingCharIds.remove(characterId) }
         do {
-            let res = try await api.tavernEditMessage(mesId: mesId, text: text)
-            mergeAndApplyTavernState(res.state)
+            let res = try await api.tavernEditMessage(mesId: mesId, text: text, characterId: characterId)
+            mergeAndApplyTavernState(res.state, expectedCharacterId: characterId)
             Haptics.success()
             return true
         } catch {
@@ -586,13 +664,13 @@ extension AppStore {
         }
     }
 
-    func deleteTavernMessage(mesId: Int) async {
+    func deleteTavernMessage(mesId: Int, characterId: Int) async {
         guard let api else { return }
-        isMutatingTavern = true
-        defer { isMutatingTavern = false }
-        let priorState = tavernState
+        tavernMutatingCharIds.insert(characterId)
+        defer { tavernMutatingCharIds.remove(characterId) }
+        let priorState = tavernStates[characterId]
         do {
-            let res = try await api.tavernDeleteMessage(mesId: mesId)
+            let res = try await api.tavernDeleteMessage(mesId: mesId, characterId: characterId)
             // Deleting mesId shifts all subsequent mesIds down; discard cached entries >= mesId
             // while preserving any earlier scrolled history strictly below both mesId and server window.
             var nextState = res.state
@@ -611,7 +689,7 @@ extension AppStore {
                 }
             }
             withAnimation(.spring(response: 0.36, dampingFraction: 0.88)) {
-                applyTavernState(nextState, persist: true)
+                applyTavernState(nextState, expectedCharacterId: characterId, persist: true)
             }
             Haptics.tap(.medium)
         } catch {
@@ -621,13 +699,13 @@ extension AppStore {
     }
 
     @discardableResult
-    func runTavernSlash(_ command: String) async -> String? {
+    func runTavernSlash(_ command: String, characterId: Int) async -> String? {
         guard let api else { return nil }
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         do {
-            let res = try await api.tavernSlash(command: trimmed)
-            mergeAndApplyTavernState(res.state)
+            let res = try await api.tavernSlash(command: trimmed, characterId: characterId)
+            mergeAndApplyTavernState(res.state, expectedCharacterId: characterId)
             if let result = res.result, !result.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 showBanner(result, isError: false)
             }

@@ -185,27 +185,17 @@ extension AppStore {
 
         case "tavern_status":
             if let st = decodePayload(WSTavernStatusPayload.self, from: data)?.status {
-                tavernStatus = st
-                syncGenerationError(from: st, notifyIfNew: true)
-                if var current = tavernState {
-                    current.status = st
-                    if !st.isGenerating {
-                        for idx in current.messages.indices where current.messages[idx].isStreaming {
-                            current.messages[idx].isStreaming = false
-                        }
-                    }
-                    tavernState = current
-                }
+                syncTavernStatus(st, notifyErrors: true)
             }
 
         case "tavern_stream_delta":
-            guard let p = decodePayload(WSTavernStreamDeltaPayload.self, from: data) else { return }
-            tavernGenerationError = nil
-            guard var state = tavernState else {
-                tavernStatus?.isGenerating = true
+            guard let p = decodePayload(WSTavernStreamDeltaPayload.self, from: data),
+                  let cid = p.characterId ?? activeTavernCharacterId else { return }
+            tavernGenerationErrors.removeValue(forKey: cid)
+            tavernGeneratingCharIds.insert(cid)
+            guard var state = tavernStates[cid] else {
                 return
             }
-            if let cid = p.characterId, let currentId = state.character?.id, cid != currentId { return }
             if let cf = p.chatFile, let currentCf = state.chatFile, !cf.isEmpty, !currentCf.isEmpty, cf != currentCf { return }
             if let idx = state.messages.lastIndex(where: { $0.mesId == p.mesId }) {
                 let existing = state.messages[idx]
@@ -213,7 +203,6 @@ extension AppStore {
                 if !existing.blocks.isEmpty && p.text == existing.rawText {
                     return
                 }
-                tavernStatus?.isGenerating = true
                 state.status.isGenerating = true
                 state.messages[idx].rawText = p.text
                 if !p.reasoning.isEmpty {
@@ -221,12 +210,11 @@ extension AppStore {
                 }
                 state.messages[idx].isStreaming = true
             } else {
-                tavernStatus?.isGenerating = true
                 state.status.isGenerating = true
                 let placeholder = TavernMessage(
                     mesId: p.mesId,
-                    name: state.character?.name ?? "角色",
-                    avatarUrl: state.character?.avatarUrl,
+                    name: state.character?.name ?? tavernCharacter(id: cid)?.name ?? "角色",
+                    avatarUrl: state.character?.avatarUrl ?? tavernCharacter(id: cid)?.avatarUrl,
                     isUser: false,
                     isSystem: false,
                     sendDate: "",
@@ -241,40 +229,48 @@ extension AppStore {
                 state.messages.append(placeholder)
                 state.messages.sort { $0.mesId < $1.mesId }
             }
-            tavernState = state
+            tavernStates[cid] = state
 
         case "tavern_message_finalized":
             guard let p = decodePayload(WSTavernMessageFinalizedPayload.self, from: data) else { return }
             let stillGenerating = p.isGenerating ?? false
-            tavernStatus?.isGenerating = stillGenerating
-            if !stillGenerating && p.message?.isUser != true {
-                tavernGenerationError = nil
-                tavernStatus?.lastGenerationError = nil
+            guard let cid = p.characterId ?? p.message.flatMap({ _ in activeTavernCharacterId }) else { return }
+            if stillGenerating {
+                tavernGeneratingCharIds.insert(cid)
+            } else {
+                tavernGeneratingCharIds.remove(cid)
             }
-            if var state = tavernState {
-                let matchesChar = p.characterId == nil || state.character?.id == p.characterId
-                if matchesChar {
-                    state.status.isGenerating = stillGenerating
-                    if let msg = p.message {
-                        if !msg.isUser {
-                            tavernGenerationError = nil
-                            state.status.lastGenerationError = nil
-                        }
-                        if let idx = state.messages.lastIndex(where: { $0.mesId == msg.mesId }) {
-                            state.messages[idx] = msg
-                        } else {
-                            state.messages.append(msg)
-                            state.messages.sort { $0.mesId < $1.mesId }
-                        }
+            if !stillGenerating && p.message?.isUser != true {
+                tavernGenerationErrors.removeValue(forKey: cid)
+                if tavernStatus?.lastGenerationError?.characterId == cid {
+                    tavernStatus?.lastGenerationError = nil
+                }
+                tavernStatus?.generationErrorsByCharacter?.removeValue(forKey: String(cid))
+            }
+            if var state = tavernStates[cid] {
+                state.status.isGenerating = stillGenerating || !tavernGeneratingCharIds.isEmpty
+                if let msg = p.message {
+                    if !msg.isUser {
+                        state.status.lastGenerationError = nil
                     }
-                    if let vars = p.variables {
-                        state.variables = vars
+                    if let idx = state.messages.lastIndex(where: { $0.mesId == msg.mesId }) {
+                        state.messages[idx] = msg
+                    } else {
+                        state.messages.append(msg)
+                        state.messages.sort { $0.mesId < $1.mesId }
                     }
-                    let rawJSON = Self.extractRawVariablesJSON(from: data, nestedInState: false)
-                    applyTavernState(state, rawVariablesJSON: rawJSON ?? (p.variables != nil ? state.variablesJSON : tavernVariablesJSON))
-                    if activeTavernCharacterId != nil && !stillGenerating && p.message?.isUser != true {
-                        Haptics.success()
-                    }
+                }
+                if let vars = p.variables {
+                    state.variables = vars
+                }
+                let rawJSON = Self.extractRawVariablesJSON(from: data, nestedInState: false)
+                applyTavernState(
+                    state,
+                    expectedCharacterId: cid,
+                    rawVariablesJSON: rawJSON ?? (p.variables != nil ? state.variablesJSON : tavernVariablesJSON(for: cid))
+                )
+                if activeTavernCharacterId == cid && !stillGenerating && p.message?.isUser != true {
+                    Haptics.success()
                 }
             }
             if !isTavernGenerating && !sessions.contains(where: \.isRunning) {
@@ -285,45 +281,30 @@ extension AppStore {
             guard let p = decodePayload(WSTavernErrorPayload.self, from: data),
                   !p.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             let err = p.toGenerationError()
-            tavernStatus?.isGenerating = false
-            tavernStatus?.lastGenerationError = err
-            if var state = tavernState {
-                state.status.isGenerating = false
-                state.status.lastGenerationError = err
-                for idx in state.messages.indices where state.messages[idx].isStreaming {
-                    state.messages[idx].isStreaming = false
+            if let cid = err.characterId ?? activeTavernCharacterId {
+                tavernGeneratingCharIds.remove(cid)
+                tavernGenerationErrors[cid] = err
+                tavernStatus?.lastGenerationError = err
+                if var state = tavernStates[cid] {
+                    state.status.lastGenerationError = err
+                    for idx in state.messages.indices where state.messages[idx].isStreaming {
+                        state.messages[idx].isStreaming = false
+                    }
+                    tavernStates[cid] = state
                 }
-                tavernState = state
             }
-            tavernGenerationError = err
-            if err.id != lastNotifiedTavernErrorId {
-                lastNotifiedTavernErrorId = err.id
-                Haptics.error()
-                showBanner(err.message, isError: true, tavernCharacterId: err.characterId)
-                let charLabel = err.characterName ?? tavernState?.character?.name ?? "角色"
-                NotificationManager.shared.notifyError(
-                    title: "酒馆 · \(charLabel) \(err.badgeTitle)",
-                    body: err.message,
-                    identifier: "tavern-err-\(err.id)",
-                    tavernCharacterId: err.characterId
-                )
-            }
+            notifyTavernGenerationError(err)
             if !isTavernGenerating && !sessions.contains(where: \.isRunning) {
                 endBackgroundTaskIfNeeded()
             }
 
         case "tavern_chat_updated":
             if let st = decodePayload(WSTavernChatUpdatedPayload.self, from: data)?.state {
+                guard let cid = st.character?.id else { return }
                 let rawJSON = Self.extractRawVariablesJSON(from: data, nestedInState: true)
-                let existingMem: CachedTavernConversation?
-                if let cid = st.character?.id {
-                    let key = RelayDiskCache.conversationMemoryKey(characterId: cid, chatFile: st.chatFile)
-                    existingMem = tavernConversationMemory[key]
-                } else {
-                    existingMem = nil
-                }
-                let merged = mergeTavernState(incoming: st, existing: existingMem, isReset: false)
-                applyTavernState(merged, rawVariablesJSON: rawJSON, persist: true)
+                let existing = existingConversationForMerge(characterId: cid, chatFile: st.chatFile)
+                let merged = mergeTavernState(incoming: st, existing: existing, isReset: false)
+                applyTavernState(merged, expectedCharacterId: cid, rawVariablesJSON: rawJSON, persist: true)
             }
 
         default:

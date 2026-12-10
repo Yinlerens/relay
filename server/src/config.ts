@@ -29,6 +29,7 @@ export interface AppConfig {
   tavernProfileDir: string;
   tavernAuthPath: string;
   tavernEnabled: boolean;
+  tavernMaxPages?: number;
   stDataDir?: string | null;
 }
 
@@ -70,6 +71,10 @@ export function loadConfig(): AppConfig {
   const tavernAuthPath = path.join(dataDir, "tavern-auth.enc.json");
   const tavernEnabledEnv = (process.env.TAVERN_ENABLED || "true").trim().toLowerCase();
   const tavernEnabled = !["0", "false", "no", "off"].includes(tavernEnabledEnv);
+  const rawMaxPages = Number.parseInt(process.env.TAVERN_MAX_PAGES || "4", 10);
+  const tavernMaxPages = Number.isFinite(rawMaxPages)
+    ? Math.min(6, Math.max(1, rawMaxPages))
+    : 4;
   const rawStDataDir = (process.env.ST_DATA_DIR || "").trim();
   let stDataDir: string | null = null;
   if (rawStDataDir) {
@@ -93,6 +98,7 @@ export function loadConfig(): AppConfig {
     tavernProfileDir,
     tavernAuthPath,
     tavernEnabled,
+    tavernMaxPages,
     stDataDir,
   };
 }

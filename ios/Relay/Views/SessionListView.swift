@@ -527,7 +527,7 @@ struct SessionListView: View {
             } else if store.isTavernGenerating {
                 HStack(spacing: 4) {
                     PulseDot(color: TavernTheme.tint, size: 5)
-                    Text("酒馆生成中")
+                    Text(store.tavernGeneratingCharIds.count > 1 ? "酒馆 \(store.tavernGeneratingCharIds.count) 个生成中" : "酒馆生成中")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(TavernTheme.tint)
                 }

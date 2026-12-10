@@ -5,14 +5,18 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import vm from "node:vm";
+import type { SessionManager } from "../src/acp/manager.js";
 import { createRelayServer, type RelayServerInstance } from "../src/app.js";
 import type { AppConfig } from "../src/config.js";
+import type { RelayDatabase } from "../src/db.js";
 import { TavernAuthStore } from "../src/tavern/auth-store.js";
 import {
+  TavernBridge,
   classifyTavernError,
   extractTavernResponseError,
   formatTavernHttpError,
 } from "../src/tavern/bridge.js";
+import type { PwBrowserContext, PwModule, PwPage } from "../src/tavern/browser-types.js";
 import {
   TAVERN_BIND_PAGE_EVENTS_SCRIPT,
   TAVERN_REFRESH_CHARACTERS_SCRIPT,
@@ -153,7 +157,9 @@ function createMockTavernBridge(): TavernBridgeLike & {
       return { state: diffed };
     },
     async getCurrentState(options?: TavernCurrentOptions) {
-      calls.push(`getCurrentState:${options?.limit ?? ""}:${options?.beforeMesId ?? ""}`);
+      calls.push(
+        `getCurrentState:${options?.characterId ?? ""}:${options?.limit ?? ""}:${options?.beforeMesId ?? ""}`
+      );
       const all = state.messages;
       const limit = options?.limit ?? 25;
       const end =
@@ -170,27 +176,27 @@ function createMockTavernBridge(): TavernBridgeLike & {
         },
       };
     },
-    async sendMessage(text: string) {
-      calls.push(`send:${text}`);
+    async sendMessage(text: string, characterId?: number) {
+      calls.push(`send:${characterId ?? ""}:${text}`);
       const nextId = state.messages.length;
       state.messages.push(makeMessage(nextId, text, true));
       return { ok: true, state };
     },
-    async stopGeneration() {
-      calls.push("stop");
+    async stopGeneration(characterId?: number) {
+      calls.push(`stop:${characterId ?? ""}`);
       state.status.isGenerating = false;
       return { stopped: true };
     },
-    async regenerate() {
-      calls.push("regenerate");
+    async regenerate(characterId?: number) {
+      calls.push(`regenerate:${characterId ?? ""}`);
       return { ok: true };
     },
-    async continueGeneration() {
-      calls.push("continue");
+    async continueGeneration(characterId?: number) {
+      calls.push(`continue:${characterId ?? ""}`);
       return { ok: true };
     },
-    async swipe(mesId: number, direction: TavernSwipeDirection) {
-      calls.push(`swipe:${mesId}:${direction}`);
+    async swipe(mesId: number, direction: TavernSwipeDirection, characterId?: number) {
+      calls.push(`swipe:${characterId ?? ""}:${mesId}:${direction}`);
       const idx = state.messages.findIndex((m) => m.mesId === mesId);
       if (idx === -1) return { message: null, state };
       const cur = state.messages[idx];
@@ -205,8 +211,8 @@ function createMockTavernBridge(): TavernBridgeLike & {
       state.messages[idx] = updated;
       return { message: updated, state };
     },
-    async editMessage(mesId: number, text: string) {
-      calls.push(`edit:${mesId}`);
+    async editMessage(mesId: number, text: string, characterId?: number) {
+      calls.push(`edit:${characterId ?? ""}:${mesId}`);
       const idx = state.messages.findIndex((m) => m.mesId === mesId);
       if (idx === -1) return { message: null, state };
       const cur = state.messages[idx];
@@ -214,19 +220,19 @@ function createMockTavernBridge(): TavernBridgeLike & {
       state.messages[idx] = updated;
       return { message: updated, state };
     },
-    async deleteMessage(mesId: number) {
-      calls.push(`delete:${mesId}`);
+    async deleteMessage(mesId: number, characterId?: number) {
+      calls.push(`delete:${characterId ?? ""}:${mesId}`);
       state.messages = state.messages
         .filter((m) => m.mesId !== mesId)
         .map((m, i) => ({ ...m, mesId: i }));
       return { ok: true, state };
     },
-    async runSlash(command: string) {
-      calls.push(`slash:${command}`);
+    async runSlash(command: string, characterId?: number) {
+      calls.push(`slash:${characterId ?? ""}:${command}`);
       return { ok: true, result: `executed:${command}`, state };
     },
-    clearGenerationError() {
-      calls.push("clearGenerationError");
+    clearGenerationError(characterId?: number) {
+      calls.push(`clearGenerationError:${characterId ?? ""}`);
       state.status.lastGenerationError = null;
       return { ok: true as const, status: state.status };
     },
@@ -659,6 +665,62 @@ describe("Tavern Bridge Utilities & Routes", () => {
     const reloadRes = await api("/api/tavern/reload", { method: "POST" });
     assert.equal(reloadRes.status, 200);
     assert.equal(reloadRes.json.characters.length, 1);
+
+    // 4. Explicit characterId forwarding across REST routes
+    mockBridge.calls.length = 0;
+    await api("/api/tavern/current?characterId=2&limit=5");
+    await api("/api/tavern/send", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Hi #2", characterId: 2 }),
+    });
+    await api("/api/tavern/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ characterId: 2 }),
+    });
+    await api("/api/tavern/regenerate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ characterId: 2 }),
+    });
+    await api("/api/tavern/continue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ characterId: 2 }),
+    });
+    await api("/api/tavern/clear-error", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ characterId: 2 }),
+    });
+    await api("/api/tavern/swipe", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mesId: 1, direction: "left", characterId: 2 }),
+    });
+    await api("/api/tavern/messages/1", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "Patched #2", characterId: 2 }),
+    });
+    await api("/api/tavern/slash", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ command: "/echo two", characterId: 2 }),
+    });
+    await api("/api/tavern/messages/1?characterId=2", { method: "DELETE" });
+
+    assert.ok(mockBridge.calls.includes("getCurrentState:2:5:"));
+    assert.ok(mockBridge.calls.includes("send:2:Hi #2"));
+    assert.ok(mockBridge.calls.includes("stop:2"));
+    assert.ok(mockBridge.calls.includes("regenerate:2"));
+    assert.ok(mockBridge.calls.includes("continue:2"));
+    assert.ok(mockBridge.calls.includes("clearGenerationError:2"));
+    assert.ok(mockBridge.calls.includes("swipe:2:1:left"));
+    assert.ok(mockBridge.calls.includes("edit:2:1"));
+    assert.ok(mockBridge.calls.includes("slash:2:/echo two"));
+    assert.ok(mockBridge.calls.includes("delete:2:1"));
   });
 
   it("unwraps TH-render iframes cleanly, strips blob scripts, rewrites ST assets, extracts MVU data, and paginates windows", () => {
@@ -1285,5 +1347,296 @@ describe("Tavern Bridge Utilities & Routes", () => {
     assert.equal(emitted[0].name, "GENERATION_STARTED");
     assert.equal(emitted[0].payload.genType, "normal");
     assert.equal(emitted[0].payload.dryRun, false);
+  });
+
+  it("isolates concurrent generating character tabs, attributes events per character, and enforces pool LRU limits", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-tavern-pool-"));
+    const chars = [
+      { id: 0, name: "Char0", avatar: "c0.png", chat: "c0-chat.jsonl" },
+      { id: 1, name: "Char1", avatar: "c1.png", chat: "c1-chat.jsonl" },
+      { id: 2, name: "Char2", avatar: "c2.png", chat: "c2-chat.jsonl" },
+    ];
+
+    interface FakeTabState {
+      id: number;
+      characterId: number;
+      isLiveGenerating: boolean;
+      streamText: string;
+      userMessageText: string | null;
+      closed: boolean;
+      exposedEvent?: (name: string, payload: unknown) => unknown;
+      listeners: Map<string, Array<(...args: unknown[]) => void>>;
+    }
+
+    const tabs: FakeTabState[] = [];
+    let nextTabId = 1;
+
+    const createFakePage = (): PwPage => {
+      const tab: FakeTabState = {
+        id: nextTabId++,
+        characterId: 0,
+        isLiveGenerating: false,
+        streamText: "",
+        userMessageText: null,
+        closed: false,
+        listeners: new Map(),
+      };
+      tabs.push(tab);
+
+      return {
+        url: () => "http://127.0.0.1:8000/",
+        goto: async () => undefined,
+        reload: async () => undefined,
+        isClosed: () => tab.closed,
+        close: async () => {
+          tab.closed = true;
+          for (const fn of tab.listeners.get("close") ?? []) fn();
+        },
+        on: (ev, fn) => {
+          const list = tab.listeners.get(ev) ?? [];
+          list.push(fn);
+          tab.listeners.set(ev, list);
+        },
+        exposeFunction: async (name, fn) => {
+          if (name === "__relayTavernEvent") {
+            tab.exposedEvent = fn as (n: string, p: unknown) => unknown;
+          }
+        },
+        evaluate: async (fn: unknown, arg?: unknown) => {
+          const ch = chars[tab.characterId] ?? chars[0];
+          if (typeof fn === "string") {
+            if (fn.includes("preloaderVisible")) {
+              return { isLogin: false, hasContext: true, charCount: chars.length, preloaderVisible: false } as never;
+            }
+            if (fn.includes("__relayTavernBound")) {
+              return undefined as never;
+            }
+            if (fn.includes("characterAvatar") && fn.includes("isLiveGenerating")) {
+              return {
+                characterId: ch.id,
+                characterName: ch.name,
+                characterAvatar: ch.avatar,
+                chatFile: ch.chat,
+                isLiveGenerating: tab.isLiveGenerating,
+              } as never;
+            }
+            if (fn.includes("lastChatRaw")) {
+              return chars.map((c, idx) => ({
+                id: c.id,
+                name: c.name,
+                avatar: c.avatar,
+                chat: c.chat,
+                lastChatRaw: 1_700_000_000_000 - idx * 1000,
+                tags: [],
+                tagline: `Bio ${c.id}`,
+              })) as never;
+            }
+            if (fn.includes("totalMessageCount")) {
+              const msgs = [
+                {
+                  mesId: 0,
+                  name: ch.name,
+                  avatarPath: `/thumbnail?type=avatar&file=${ch.avatar}`,
+                  isUser: false,
+                  isSystem: false,
+                  sendDate: "now",
+                  rawText: `Opening from ${ch.name}`,
+                  reasoning: "",
+                  swipeId: 0,
+                  swipeCount: 1,
+                  hasDom: false,
+                  isStreaming: false,
+                  rawBlocks: [],
+                },
+              ];
+              if (tab.userMessageText) {
+                msgs.push({
+                  mesId: 1,
+                  name: "You",
+                  avatarPath: null as unknown as string,
+                  isUser: true,
+                  isSystem: false,
+                  sendDate: "now",
+                  rawText: tab.userMessageText,
+                  reasoning: "",
+                  swipeId: 0,
+                  swipeCount: 1,
+                  hasDom: false,
+                  isStreaming: false,
+                  rawBlocks: [],
+                });
+              }
+              if (tab.streamText) {
+                msgs.push({
+                  mesId: msgs.length,
+                  name: ch.name,
+                  avatarPath: `/thumbnail?type=avatar&file=${ch.avatar}`,
+                  isUser: false,
+                  isSystem: false,
+                  sendDate: "now",
+                  rawText: tab.streamText,
+                  reasoning: "",
+                  swipeId: 0,
+                  swipeCount: 1,
+                  hasDom: false,
+                  isStreaming: tab.isLiveGenerating,
+                  rawBlocks: [],
+                });
+              }
+              return {
+                userName: "You",
+                messages: msgs,
+                variables: {},
+                totalMessageCount: msgs.length,
+                hasMore: false,
+                isLiveGenerating: tab.isLiveGenerating,
+              } as never;
+            }
+            if (fn.includes("domReasoning")) {
+              return {
+                isLiveGenerating: tab.isLiveGenerating,
+                mesId: tab.streamText ? 2 : null,
+                text: tab.streamText,
+                reasoning: "",
+              } as never;
+            }
+            if (fn.includes("stopGeneration")) {
+              tab.isLiveGenerating = false;
+              return true as never;
+            }
+            return undefined as never;
+          }
+
+          if (arg && typeof arg === "object" && "characterId" in (arg as Record<string, unknown>)) {
+            tab.characterId = Number((arg as { characterId: number }).characterId);
+            return undefined as never;
+          }
+          if (typeof arg === "string") {
+            tab.userMessageText = arg;
+            tab.isLiveGenerating = true;
+            return undefined as never;
+          }
+          return undefined as never;
+        },
+      };
+    };
+
+    const fakeContext: PwBrowserContext = {
+      pages: () => [],
+      newPage: async () => createFakePage(),
+      cookies: async () => [],
+      on: () => undefined,
+      close: async () => undefined,
+    };
+
+    const fakePwLoader = async (): Promise<PwModule> => ({
+      chromium: {
+        launchPersistentContext: async () => fakeContext,
+      },
+    });
+
+    const emitted: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const fakeDb = { getSetting: () => null } as unknown as RelayDatabase;
+    const fakeSessionManager = {
+      emitExternal: (type: string, _sid: string, payload: Record<string, unknown>) => {
+        emitted.push({ type, payload });
+      },
+    } as unknown as SessionManager;
+
+    const config: AppConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      relayToken: "pool-test-token",
+      dataDir: tmpDir,
+      uploadsDir: path.join(tmpDir, "uploads"),
+      dbPath: path.join(tmpDir, "relay.db"),
+      agentsConfigPath: path.join(tmpDir, "agents.json"),
+      defaultCwd: tmpDir,
+      homeDir: tmpDir,
+      stUrl: "http://127.0.0.1:8000",
+      stPublicUrl: "https://st.apps.makima.sbs",
+      tavernProfileDir: path.join(tmpDir, "profile"),
+      tavernAuthPath: path.join(tmpDir, "auth.enc.json"),
+      tavernEnabled: true,
+      tavernMaxPages: 2,
+    };
+
+    const bridge = new TavernBridge(config, fakeDb, fakeSessionManager, {
+      playwrightLoader: fakePwLoader,
+      maxPages: 2,
+    });
+
+    try {
+      // 1. Select Char 0 and start generating on Tab 1
+      const sel0 = await bridge.selectCharacter({ characterId: 0 });
+      assert.equal(sel0.state.character?.id, 0);
+      assert.equal(tabs.length, 1);
+
+      const send0 = await bridge.sendMessage("Hello Char0", 0);
+      assert.equal(send0.state.character?.id, 0);
+      assert.deepEqual(send0.state.status.generatingCharacterIds, [0]);
+
+      // 2. While Char 0 is generating, select Char 1 -> allocates Tab 2 without touching Tab 1
+      const sel1 = await bridge.selectCharacter({ characterId: 1 });
+      assert.equal(tabs.length, 2);
+      assert.equal(sel1.state.character?.id, 1);
+      assert.equal(sel1.state.messages[0].rawText, "Opening from Char1");
+      assert.equal(tabs[0].characterId, 0);
+      assert.equal(tabs[0].isLiveGenerating, true);
+      assert.deepEqual(sel1.state.status.generatingCharacterIds, [0]);
+
+      // 3. Send message to Char 1 concurrently -> both Char 0 & Char 1 are generating
+      const send1 = await bridge.sendMessage("Hello Char1", 1);
+      assert.equal(send1.state.character?.id, 1);
+      assert.deepEqual(send1.state.status.generatingCharacterIds, [0, 1]);
+
+      // 4. Streaming token + finalization on Tab 0 emits strictly characterId: 0 even while focused on 1
+      tabs[0].streamText = "Partial reply from Char0";
+      tabs[0].exposedEvent?.("STREAM_TOKEN_RECEIVED", { isLiveGenerating: true });
+      await new Promise((r) => setTimeout(r, 90));
+      const deltas0 = emitted.filter(
+        (e) => e.type === "tavern_stream_delta" && e.payload.characterId === 0
+      );
+      assert.ok(deltas0.length >= 1);
+      assert.equal(deltas0[0].payload.text, "Partial reply from Char0");
+
+      tabs[0].isLiveGenerating = false;
+      tabs[0].streamText = "Final reply from Char0";
+      tabs[0].exposedEvent?.("GENERATION_ENDED", { isLiveGenerating: false });
+      await new Promise((r) => setTimeout(r, 550));
+
+      const finalized0 = emitted.find(
+        (e) => e.type === "tavern_message_finalized" && e.payload.characterId === 0
+      );
+      assert.ok(finalized0);
+      assert.equal((finalized0.payload.message as TavernMessage).rawText, "Final reply from Char0");
+
+      const statusAfter0 = (await bridge.getStatus()).status;
+      assert.deepEqual(statusAfter0.generatingCharacterIds, [1]);
+
+      // 5. While Tab 0 is idle & Tab 1 is still generating, re-make Tab 0 busy briefly to verify 429 limit
+      await bridge.sendMessage("Second turn Char0", 0);
+      await assert.rejects(
+        () => bridge.selectCharacter({ characterId: 2 }),
+        (err: unknown) => (err as { statusCode?: number }).statusCode === 429
+      );
+
+      // 6. Stop ONLY Char 0 -> Char 1 stays generating; selecting Char 2 evicts LRU idle Tab 0
+      const stop0 = await bridge.stopGeneration(0);
+      assert.equal(stop0.stopped, true);
+      tabs[0].isLiveGenerating = false;
+
+      const statusOnly1 = (await bridge.getStatus()).status;
+      assert.deepEqual(statusOnly1.generatingCharacterIds, [1]);
+
+      const sel2 = await bridge.selectCharacter({ characterId: 2 });
+      assert.equal(sel2.state.character?.id, 2);
+      assert.equal(tabs.length, 2);
+      assert.equal(tabs[1].characterId, 1);
+      assert.equal(tabs[1].isLiveGenerating, true);
+      assert.deepEqual((await bridge.getStatus()).status.generatingCharacterIds, [1]);
+    } finally {
+      await bridge.dispose();
+    }
   });
 });

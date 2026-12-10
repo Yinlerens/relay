@@ -80,6 +80,19 @@ function resolveAssetCacheSeconds(safePath: string): number {
   return 3600;
 }
 
+function parseOptionalCharacterId(raw: unknown): number | undefined {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+    return Math.trunc(raw);
+  }
+  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
+    const parsed = Number.parseInt(raw.trim(), 10);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return undefined;
+}
+
 export function registerTavernRoutes(
   app: FastifyInstance,
   config: AppConfig,
@@ -143,9 +156,10 @@ export function registerTavernRoutes(
     });
   });
 
-  app.get<{ Querystring: { limit?: string; before?: string } }>(
+  app.get<{ Querystring: { characterId?: string; limit?: string; before?: string } }>(
     "/api/tavern/current",
     async (req) => {
+      const characterId = parseOptionalCharacterId(req.query?.characterId);
       const rawLimit = req.query?.limit ? Number.parseInt(req.query.limit, 10) : NaN;
       const rawBefore = req.query?.before ? Number.parseInt(req.query.before, 10) : NaN;
       const limit =
@@ -153,40 +167,50 @@ export function registerTavernRoutes(
       const beforeMesId =
         Number.isFinite(rawBefore) && rawBefore >= 0 ? rawBefore : undefined;
       return bridge.getCurrentState(
-        limit !== undefined || beforeMesId !== undefined ? { limit, beforeMesId } : undefined
+        characterId !== undefined || limit !== undefined || beforeMesId !== undefined
+          ? { characterId, limit, beforeMesId }
+          : undefined
       );
     }
   );
 
-  app.post<{ Body: { text?: string } }>("/api/tavern/send", async (req, reply) => {
-    const text = req.body?.text ?? "";
-    if (!text.trim()) {
-      return reply.code(400).send({ error: "text is required" });
+  app.post<{ Body: { text?: string; characterId?: number } }>(
+    "/api/tavern/send",
+    async (req, reply) => {
+      const text = req.body?.text ?? "";
+      if (!text.trim()) {
+        return reply.code(400).send({ error: "text is required" });
+      }
+      const characterId = parseOptionalCharacterId(req.body?.characterId);
+      const res = await bridge.sendMessage(text, characterId);
+      return reply.code(202).send(res);
     }
-    const res = await bridge.sendMessage(text);
+  );
+
+  app.post<{ Body?: { characterId?: number } }>("/api/tavern/stop", async (req) => {
+    const characterId = parseOptionalCharacterId(req.body?.characterId);
+    return bridge.stopGeneration(characterId);
+  });
+
+  app.post<{ Body?: { characterId?: number } }>("/api/tavern/regenerate", async (req, reply) => {
+    const characterId = parseOptionalCharacterId(req.body?.characterId);
+    const res = await bridge.regenerate(characterId);
     return reply.code(202).send(res);
   });
 
-  app.post("/api/tavern/stop", async () => {
-    return bridge.stopGeneration();
-  });
-
-  app.post("/api/tavern/regenerate", async (_req, reply) => {
-    const res = await bridge.regenerate();
+  app.post<{ Body?: { characterId?: number } }>("/api/tavern/continue", async (req, reply) => {
+    const characterId = parseOptionalCharacterId(req.body?.characterId);
+    const res = await bridge.continueGeneration(characterId);
     return reply.code(202).send(res);
   });
 
-  app.post("/api/tavern/continue", async (_req, reply) => {
-    const res = await bridge.continueGeneration();
-    return reply.code(202).send(res);
-  });
-
-  app.post("/api/tavern/clear-error", async () => {
-    return bridge.clearGenerationError();
+  app.post<{ Body?: { characterId?: number } }>("/api/tavern/clear-error", async (req) => {
+    const characterId = parseOptionalCharacterId(req.body?.characterId);
+    return bridge.clearGenerationError(characterId);
   });
 
   app.post<{
-    Body: { mesId?: number; direction?: TavernSwipeDirection };
+    Body: { mesId?: number; direction?: TavernSwipeDirection; characterId?: number };
   }>("/api/tavern/swipe", async (req, reply) => {
     const mesId = req.body?.mesId;
     const direction = req.body?.direction;
@@ -196,12 +220,13 @@ export function registerTavernRoutes(
     if (direction !== "left" && direction !== "right" && direction !== "new") {
       return reply.code(400).send({ error: "direction must be left, right, or new" });
     }
-    return bridge.swipe(Math.trunc(mesId), direction);
+    const characterId = parseOptionalCharacterId(req.body?.characterId);
+    return bridge.swipe(Math.trunc(mesId), direction, characterId);
   });
 
   app.patch<{
     Params: { mesId: string };
-    Body: { text?: string };
+    Body: { text?: string; characterId?: number };
   }>("/api/tavern/messages/:mesId", async (req, reply) => {
     const mesId = Number.parseInt(req.params.mesId, 10);
     if (!Number.isFinite(mesId) || mesId < 0) {
@@ -210,24 +235,36 @@ export function registerTavernRoutes(
     if (typeof req.body?.text !== "string") {
       return reply.code(400).send({ error: "text is required" });
     }
-    return bridge.editMessage(mesId, req.body.text);
+    const characterId = parseOptionalCharacterId(req.body?.characterId);
+    return bridge.editMessage(mesId, req.body.text, characterId);
   });
 
-  app.delete<{ Params: { mesId: string } }>("/api/tavern/messages/:mesId", async (req, reply) => {
+  app.delete<{
+    Params: { mesId: string };
+    Querystring: { characterId?: string };
+    Body?: { characterId?: number };
+  }>("/api/tavern/messages/:mesId", async (req, reply) => {
     const mesId = Number.parseInt(req.params.mesId, 10);
     if (!Number.isFinite(mesId) || mesId < 0) {
       return reply.code(400).send({ error: "Invalid mesId" });
     }
-    return bridge.deleteMessage(mesId);
+    const characterId = parseOptionalCharacterId(
+      req.query?.characterId ?? req.body?.characterId
+    );
+    return bridge.deleteMessage(mesId, characterId);
   });
 
-  app.post<{ Body: { command?: string } }>("/api/tavern/slash", async (req, reply) => {
-    const command = req.body?.command ?? "";
-    if (!command.trim()) {
-      return reply.code(400).send({ error: "command is required" });
+  app.post<{ Body: { command?: string; characterId?: number } }>(
+    "/api/tavern/slash",
+    async (req, reply) => {
+      const command = req.body?.command ?? "";
+      if (!command.trim()) {
+        return reply.code(400).send({ error: "command is required" });
+      }
+      const characterId = parseOptionalCharacterId(req.body?.characterId);
+      return bridge.runSlash(command, characterId);
     }
-    return bridge.runSlash(command);
-  });
+  );
 
   app.get<{ Querystring: { path?: string } }>("/api/tavern/asset", async (req, reply) => {
     const rawPath = req.query?.path;

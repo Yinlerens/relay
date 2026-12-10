@@ -154,13 +154,15 @@ struct TavernStatus: Codable, Hashable, Sendable {
     var currentCharacterName: String?
     var currentChatFile: String?
     var isGenerating: Bool
+    var generatingCharacterIds: [Int]
     var lastError: String?
     var lastGenerationError: TavernGenerationError?
+    var generationErrorsByCharacter: [String: TavernGenerationError]?
 
     enum CodingKeys: String, CodingKey {
         case enabled, ready, needsLogin, handle, publicUrl
         case currentCharacterId, currentCharacterName, currentChatFile
-        case isGenerating, lastError, lastGenerationError
+        case isGenerating, generatingCharacterIds, lastError, lastGenerationError, generationErrorsByCharacter
     }
 
     init(
@@ -173,8 +175,10 @@ struct TavernStatus: Codable, Hashable, Sendable {
         currentCharacterName: String? = nil,
         currentChatFile: String? = nil,
         isGenerating: Bool = false,
+        generatingCharacterIds: [Int] = [],
         lastError: String? = nil,
-        lastGenerationError: TavernGenerationError? = nil
+        lastGenerationError: TavernGenerationError? = nil,
+        generationErrorsByCharacter: [String: TavernGenerationError]? = nil
     ) {
         self.enabled = enabled
         self.ready = ready
@@ -185,8 +189,10 @@ struct TavernStatus: Codable, Hashable, Sendable {
         self.currentCharacterName = currentCharacterName
         self.currentChatFile = currentChatFile
         self.isGenerating = isGenerating
+        self.generatingCharacterIds = generatingCharacterIds
         self.lastError = lastError
         self.lastGenerationError = lastGenerationError
+        self.generationErrorsByCharacter = generationErrorsByCharacter
     }
 
     init(from decoder: Decoder) throws {
@@ -200,8 +206,20 @@ struct TavernStatus: Codable, Hashable, Sendable {
         currentCharacterName = c.flexOptionalString(.currentCharacterName)
         currentChatFile = c.flexOptionalString(.currentChatFile)
         isGenerating = c.flexBool(.isGenerating)
+        generatingCharacterIds = c.flexArray(Int.self, .generatingCharacterIds)
         lastError = c.flexOptionalString(.lastError)
         lastGenerationError = try? c.decodeIfPresent(TavernGenerationError.self, forKey: .lastGenerationError)
+        generationErrorsByCharacter = try? c.decodeIfPresent([String: TavernGenerationError].self, forKey: .generationErrorsByCharacter)
+    }
+
+    var effectiveGeneratingCharacterIds: Set<Int> {
+        if !generatingCharacterIds.isEmpty {
+            return Set(generatingCharacterIds)
+        }
+        if isGenerating, let cid = currentCharacterId {
+            return [cid]
+        }
+        return []
     }
 
     var publicURL: URL? {

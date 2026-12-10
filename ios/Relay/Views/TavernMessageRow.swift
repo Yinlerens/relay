@@ -6,6 +6,7 @@ import UIKit
 struct TavernMessageRow: View {
     let message: TavernMessage
     let isLastAssistant: Bool
+    let isBusy: Bool
     let variablesJSON: String
     let imageNamespace: Namespace.ID
     var onOpenImage: (TavernImageItem) -> Void
@@ -241,7 +242,7 @@ struct TavernMessageRow: View {
         let current = min(max(0, message.swipeId), total - 1)
         let hasPrev = current > 0
         let hasNext = current + 1 < total
-        let busy = store.isMutatingTavern || store.isTavernGenerating
+        let busy = isBusy
 
         return HStack(spacing: 10) {
             HStack(spacing: 2) {

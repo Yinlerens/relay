@@ -117,10 +117,8 @@ struct TavernCharacterListView<Header: View>: View {
             Section {
                 ForEach(filteredCharacters) { character in
                     let isCurrent = store.tavernStatus?.currentCharacterId == character.id
-                    let isGenerating = isCurrent && store.isTavernGenerating
-                    let rowError = (store.tavernGenerationError?.characterId == character.id && !isGenerating)
-                        ? store.tavernGenerationError
-                        : nil
+                    let isGenerating = store.isTavernGenerating(characterId: character.id)
+                    let rowError = !isGenerating ? store.tavernGenerationError(for: character.id) : nil
                     Button {
                         Haptics.tap(.soft)
                         onSelectCharacter(character.id)
@@ -490,7 +488,7 @@ struct TavernCharacterRow: View {
                             .padding(.horizontal, 6.5)
                             .padding(.vertical, 2)
                             .background(Capsule().fill(Palette.danger.opacity(0.13)))
-                    } else if isCurrent {
+                    } else if isGenerating || isCurrent {
                         Text(isGenerating ? "生成中" : "当前")
                             .font(.system(size: 10.5, weight: .bold))
                             .foregroundStyle(TavernTheme.tint)

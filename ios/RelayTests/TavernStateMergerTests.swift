@@ -86,4 +86,90 @@ final class TavernStateMergerTests: XCTestCase {
         XCTAssertEqual(mergedReset.messages.map(\.mesId), [5])
         XCTAssertEqual(mergedReset.hasMore, true)
     }
+
+    func testTavernStatusEffectiveGeneratingCharacterIdsAndLegacyFallback() throws {
+        let multiJSON = """
+        {
+          "enabled": true,
+          "ready": true,
+          "needsLogin": false,
+          "publicUrl": "https://st.apps.makima.sbs",
+          "currentCharacterId": 1,
+          "isGenerating": true,
+          "generatingCharacterIds": [0, 2]
+        }
+        """
+        let multiStatus = try JSONDecoder().decode(TavernStatus.self, from: Data(multiJSON.utf8))
+        XCTAssertEqual(multiStatus.effectiveGeneratingCharacterIds, Set([0, 2]))
+
+        let legacyStatus = TavernStatus(
+            enabled: true,
+            ready: true,
+            currentCharacterId: 3,
+            isGenerating: true,
+            generatingCharacterIds: []
+        )
+        XCTAssertEqual(legacyStatus.effectiveGeneratingCharacterIds, Set([3]))
+    }
+
+    @MainActor
+    func testAppStoreIsolatesConcurrentCharacterStatesAcrossSocketAndMismatchedSelects() {
+        let store = AppStore()
+        store.resetTavernState()
+
+        let state0 = makeState(
+            charId: 0,
+            chatFile: "Alice - 1.jsonl",
+            messages: [
+                TavernMessage(mesId: 0, name: "Alice", rawText: "Hello from Alice", renderedHash: "a0")
+            ]
+        )
+        let state1 = TavernChatState(
+            status: TavernStatus(enabled: true, ready: true, currentCharacterId: 1, currentChatFile: "Bob - 1.jsonl"),
+            character: TavernCharacter(id: 1, name: "Bob", chat: "Bob - 1.jsonl"),
+            chatFile: "Bob - 1.jsonl",
+            userName: "You",
+            messages: [
+                TavernMessage(mesId: 0, name: "Bob", rawText: "Keep Bob message intact", renderedHash: "b0"),
+                TavernMessage(mesId: 1, name: "You", isUser: true, rawText: "Hi Bob", renderedHash: "b1"),
+            ]
+        )
+
+        store.applyTavernState(state0, expectedCharacterId: 0, persist: false)
+        store.applyTavernState(state1, expectedCharacterId: 1, persist: false)
+        store.activeTavernCharacterId = 1
+
+        // 1. Mismatched select/response for character 0 must NEVER overwrite character 1
+        store.applyTavernState(state0, expectedCharacterId: 1, persist: false)
+        XCTAssertEqual(store.tavernState(for: 1)?.character?.id, 1)
+        XCTAssertEqual(store.tavernState(for: 1)?.messages.map(\.rawText), ["Keep Bob message intact", "Hi Bob"])
+
+        // 2. Streaming delta for character 0 updates only character 0 while leaving character 1 idle & intact
+        let deltaJSON = """
+        {"type":"tavern_stream_delta","payload":{"characterId":0,"chatFile":"Alice - 1.jsonl","mesId":1,"text":"Alice streaming..."}}
+        """
+        store.handleSocketData(Data(deltaJSON.utf8))
+        XCTAssertTrue(store.isTavernGenerating(characterId: 0))
+        XCTAssertFalse(store.isTavernGenerating(characterId: 1))
+        XCTAssertEqual(store.tavernState(for: 0)?.messages.last?.rawText, "Alice streaming...")
+        XCTAssertEqual(store.tavernState(for: 1)?.messages.count, 2)
+
+        // 3. chat_updated & message_finalized for character 0 never clear character 1
+        let finalizedJSON = """
+        {"type":"tavern_message_finalized","payload":{"characterId":0,"chatFile":"Alice - 1.jsonl","isGenerating":false,"message":{"mesId":1,"name":"Alice","isUser":false,"isSystem":false,"sendDate":"now","rawText":"Alice finished","reasoning":"","swipeId":0,"swipeCount":1,"blocks":[{"id":"b","kind":"markdown","markdown":"Alice finished"}],"renderedHash":"a1","isStreaming":false}}}
+        """
+        store.handleSocketData(Data(finalizedJSON.utf8))
+        XCTAssertFalse(store.isTavernGenerating(characterId: 0))
+        XCTAssertEqual(store.tavernState(for: 0)?.messages.last?.rawText, "Alice finished")
+        XCTAssertEqual(store.tavernState(for: 1)?.messages.map(\.rawText), ["Keep Bob message intact", "Hi Bob"])
+
+        // 4. Error on character 0 stays scoped to character 0
+        let errJSON = """
+        {"type":"tavern_error","payload":{"id":"err-0","characterId":0,"characterName":"Alice","kind":"rate_limit","message":"429 rate limited"}}
+        """
+        store.handleSocketData(Data(errJSON.utf8))
+        XCTAssertEqual(store.tavernGenerationError(for: 0)?.message, "429 rate limited")
+        XCTAssertNil(store.tavernGenerationError(for: 1))
+        XCTAssertEqual(store.tavernState(for: 1)?.messages.count, 2)
+    }
 }

@@ -371,9 +371,10 @@ struct RelayAPI: Sendable {
         return try await send(request, as: TavernStateResponse.self)
     }
 
-    func tavernCurrent(limit: Int? = nil, before: Int? = nil) async throws -> TavernStateResponse {
+    func tavernCurrent(characterId: Int? = nil, limit: Int? = nil, before: Int? = nil) async throws -> TavernStateResponse {
         var request = authorizedRequest("/api/tavern/current")
         var queryItems: [URLQueryItem] = []
+        if let characterId { queryItems.append(URLQueryItem(name: "characterId", value: String(characterId))) }
         if let limit { queryItems.append(URLQueryItem(name: "limit", value: String(limit))) }
         if let before { queryItems.append(URLQueryItem(name: "before", value: String(before))) }
         if !queryItems.isEmpty,
@@ -385,77 +386,94 @@ struct RelayAPI: Sendable {
         return try await send(request, as: TavernStateResponse.self)
     }
 
-    func tavernSend(text: String) async throws -> TavernActionStateResponse {
+    func tavernSend(text: String, characterId: Int? = nil) async throws -> TavernActionStateResponse {
+        var body: [String: Any] = ["text": text]
+        if let characterId { body["characterId"] = characterId }
         var request = authorizedRequest("/api/tavern/send", method: "POST")
         request.timeoutInterval = 60
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["text": text])
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return try await send(request, as: TavernActionStateResponse.self)
     }
 
-    func tavernStop() async throws -> TavernStopResponse {
+    func tavernStop(characterId: Int? = nil) async throws -> TavernStopResponse {
+        var body: [String: Any] = [:]
+        if let characterId { body["characterId"] = characterId }
         var request = authorizedRequest("/api/tavern/stop", method: "POST")
-        request.httpBody = Data("{}".utf8)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return try await send(request, as: TavernStopResponse.self)
     }
 
-    func tavernRegenerate() async throws -> OkResponse {
+    func tavernRegenerate(characterId: Int? = nil) async throws -> OkResponse {
+        var body: [String: Any] = [:]
+        if let characterId { body["characterId"] = characterId }
         var request = authorizedRequest("/api/tavern/regenerate", method: "POST")
         request.timeoutInterval = 60
-        request.httpBody = Data("{}".utf8)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return try await send(request, as: OkResponse.self)
     }
 
-    func tavernContinue() async throws -> OkResponse {
+    func tavernContinue(characterId: Int? = nil) async throws -> OkResponse {
+        var body: [String: Any] = [:]
+        if let characterId { body["characterId"] = characterId }
         var request = authorizedRequest("/api/tavern/continue", method: "POST")
         request.timeoutInterval = 60
-        request.httpBody = Data("{}".utf8)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return try await send(request, as: OkResponse.self)
     }
 
-    func tavernClearError() async throws -> TavernStatusResponse {
+    func tavernClearError(characterId: Int? = nil) async throws -> TavernStatusResponse {
+        var body: [String: Any] = [:]
+        if let characterId { body["characterId"] = characterId }
         var request = authorizedRequest("/api/tavern/clear-error", method: "POST")
         request.timeoutInterval = 30
-        request.httpBody = Data("{}".utf8)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return try await send(request, as: TavernStatusResponse.self)
     }
 
-    func tavernSwipe(mesId: Int, direction: TavernSwipeDirection) async throws -> TavernMessageMutationResponse {
-        var request = authorizedRequest("/api/tavern/swipe", method: "POST")
-        request.timeoutInterval = 60
-        request.httpBody = try JSONSerialization.data(withJSONObject: [
+    func tavernSwipe(mesId: Int, direction: TavernSwipeDirection, characterId: Int? = nil) async throws -> TavernMessageMutationResponse {
+        var body: [String: Any] = [
             "mesId": mesId,
             "direction": direction.rawValue,
-        ])
+        ]
+        if let characterId { body["characterId"] = characterId }
+        var request = authorizedRequest("/api/tavern/swipe", method: "POST")
+        request.timeoutInterval = 60
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return try await send(request, as: TavernMessageMutationResponse.self)
     }
 
-    func tavernEditMessage(mesId: Int, text: String) async throws -> TavernMessageMutationResponse {
-        try await json(
+    func tavernEditMessage(mesId: Int, text: String, characterId: Int? = nil) async throws -> TavernMessageMutationResponse {
+        var body: [String: Any] = ["text": text]
+        if let characterId { body["characterId"] = characterId }
+        return try await json(
             "/api/tavern/messages/\(mesId)",
             method: "PATCH",
-            body: ["text": text],
+            body: body,
             as: TavernMessageMutationResponse.self
         )
     }
 
-    func tavernDeleteMessage(mesId: Int) async throws -> TavernActionStateResponse {
-        try await json(
-            "/api/tavern/messages/\(mesId)",
+    func tavernDeleteMessage(mesId: Int, characterId: Int? = nil) async throws -> TavernActionStateResponse {
+        let path = characterId.map { "/api/tavern/messages/\(mesId)?characterId=\($0)" } ?? "/api/tavern/messages/\(mesId)"
+        return try await json(
+            path,
             method: "DELETE",
             as: TavernActionStateResponse.self
         )
     }
 
-    func tavernSlash(command: String) async throws -> TavernSlashResponse {
+    func tavernSlash(command: String, characterId: Int? = nil) async throws -> TavernSlashResponse {
+        var body: [String: Any] = ["command": command]
+        if let characterId { body["characterId"] = characterId }
         var request = authorizedRequest("/api/tavern/slash", method: "POST")
         request.timeoutInterval = 60
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["command": command])
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return try await send(request, as: TavernSlashResponse.self)
     }

@@ -27,9 +27,7 @@ struct TavernChatView: View {
     }
 
     private var state: TavernChatState? {
-        guard let current = store.tavernState else { return nil }
-        if let cid = current.character?.id, cid != characterId { return nil }
-        return current
+        store.tavernState(for: characterId)
     }
 
     private var character: TavernCharacter? {
@@ -55,11 +53,11 @@ struct TavernChatView: View {
     }
 
     private var isGenerating: Bool {
-        guard store.isTavernGenerating else { return false }
-        if let currentId = store.tavernStatus?.currentCharacterId, currentId != characterId {
-            return false
-        }
-        return true
+        store.isTavernGenerating(characterId: characterId)
+    }
+
+    private var generationError: TavernGenerationError? {
+        store.tavernGenerationError(for: characterId)
     }
 
     private var canSend: Bool {
@@ -70,7 +68,7 @@ struct TavernChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 24) {
-                    if store.isLoadingTavernChat && messages.isEmpty {
+                    if store.isLoadingTavernChat(for: characterId) && messages.isEmpty {
                         VStack(spacing: 14) {
                             ProgressView()
                             Text("正在加载 \(characterName) 的历史对话…")
@@ -92,26 +90,27 @@ struct TavernChatView: View {
                         TavernMessageRow(
                             message: message,
                             isLastAssistant: message.mesId == lastAssistantMesId,
-                            variablesJSON: store.tavernVariablesJSON,
+                            isBusy: store.isMutatingTavern(for: characterId) || isGenerating,
+                            variablesJSON: store.tavernVariablesJSON(for: characterId),
                             imageNamespace: tavernImageNamespace,
                             onOpenImage: { item in viewerImage = item },
                             onEdit: { editingMessage = message },
                             onDelete: { deletingMessage = message },
                             onSwipe: { dir in
-                                Task { await store.swipeTavern(mesId: message.mesId, direction: dir) }
+                                Task { await store.swipeTavern(mesId: message.mesId, direction: dir, characterId: characterId) }
                             },
                             onRegenerate: {
-                                Task { await store.regenerateTavern() }
+                                Task { await store.regenerateTavern(characterId: characterId) }
                             },
                             onContinue: {
-                                Task { await store.continueTavern() }
+                                Task { await store.continueTavern(characterId: characterId) }
                             },
                             onSlash: { cmd in
-                                Task { await store.runTavernSlash(cmd) }
+                                Task { await store.runTavernSlash(cmd, characterId: characterId) }
                             },
                             onSendFromCard: { text in
                                 Haptics.tap(.medium)
-                                Task { await store.sendTavernMessage(text: text) }
+                                Task { await store.sendTavernMessage(text: text, characterId: characterId) }
                             },
                             onFillDraft: { text in
                                 store.setTavernDraft(text, for: characterId)
@@ -125,8 +124,7 @@ struct TavernChatView: View {
                     if isGenerating && (messages.last?.isUser == true || messages.last?.isStreaming != true) {
                         pendingAssistantRow
                             .transition(.opacity)
-                    } else if let genErr = store.tavernGenerationError,
-                              (genErr.characterId == nil || genErr.characterId == characterId) {
+                    } else if let genErr = generationError {
                         generationErrorCard(genErr)
                             .transition(.opacity.combined(with: .move(edge: .bottom)))
                     } else if !isGenerating && messages.last?.isUser == true {
@@ -190,7 +188,7 @@ struct TavernChatView: View {
                     scrollToBottom(proxy, animated: true)
                 }
             }
-            .onChange(of: store.tavernGenerationError) { _, err in
+            .onChange(of: generationError) { _, err in
                 if err != nil && isAtBottom {
                     scrollToBottom(proxy, animated: true)
                 }
@@ -257,14 +255,14 @@ struct TavernChatView: View {
 
                 Menu {
                     Button {
-                        Task { await store.regenerateTavern() }
+                        Task { await store.regenerateTavern(characterId: characterId) }
                     } label: {
                         Label("重新生成", systemImage: "arrow.clockwise")
                     }
                     .disabled(isGenerating || messages.isEmpty)
 
                     Button {
-                        Task { await store.continueTavern() }
+                        Task { await store.continueTavern(characterId: characterId) }
                     } label: {
                         Label("继续生成", systemImage: "text.append")
                     }
@@ -302,7 +300,7 @@ struct TavernChatView: View {
             )
         }
         .sheet(item: $editingMessage) { msg in
-            TavernEditMessageSheet(message: msg)
+            TavernEditMessageSheet(characterId: characterId, message: msg)
         }
         .fullScreenCover(item: $viewerImage) { item in
             TavernImageViewer(item: item)
@@ -319,7 +317,7 @@ struct TavernChatView: View {
             Button("删除楼层", role: .destructive) {
                 if let target = deletingMessage {
                     deletingMessage = nil
-                    Task { await store.deleteTavernMessage(mesId: target.mesId) }
+                    Task { await store.deleteTavernMessage(mesId: target.mesId, characterId: characterId) }
                 }
             }
             Button("取消", role: .cancel) { deletingMessage = nil }
@@ -346,7 +344,7 @@ struct TavernChatView: View {
         let perform = {
             if let lastMesId = messages.last?.mesId,
                !isGenerating,
-               store.tavernGenerationError == nil,
+               generationError == nil,
                messages.last?.isUser != true {
                 proxy.scrollTo(lastMesId, anchor: .bottom)
             }
@@ -406,7 +404,7 @@ struct TavernChatView: View {
                 }
                 Spacer(minLength: 4)
                 Button {
-                    Task { await store.clearTavernGenerationError() }
+                    Task { await store.clearTavernGenerationError(characterId: characterId) }
                 } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 11, weight: .bold))
@@ -427,7 +425,7 @@ struct TavernChatView: View {
             HStack(spacing: 10) {
                 Button {
                     Haptics.tap(.medium)
-                    Task { await store.regenerateTavern() }
+                    Task { await store.regenerateTavern(characterId: characterId) }
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: "arrow.clockwise")
@@ -475,7 +473,7 @@ struct TavernChatView: View {
             Spacer()
             Button {
                 Haptics.tap(.soft)
-                Task { await store.regenerateTavern() }
+                Task { await store.regenerateTavern(characterId: characterId) }
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "arrow.clockwise")
@@ -500,16 +498,16 @@ struct TavernChatView: View {
             Spacer()
             Button {
                 Haptics.tap(.soft)
-                Task { await store.loadOlderTavernMessages() }
+                Task { await store.loadOlderTavernMessages(characterId: characterId) }
             } label: {
                 HStack(spacing: 7) {
-                    if store.isLoadingOlderTavernMessages {
+                    if store.isLoadingOlderTavernMessages(for: characterId) {
                         ProgressView().controlSize(.mini)
                     } else {
                         Image(systemName: "arrow.up.circle")
                             .font(.system(size: 13, weight: .semibold))
                     }
-                    Text(store.isLoadingOlderTavernMessages ? "正在加载…" : label)
+                    Text(store.isLoadingOlderTavernMessages(for: characterId) ? "正在加载…" : label)
                         .font(.system(size: 12.5, weight: .semibold))
                 }
                 .foregroundStyle(TavernTheme.tint)
@@ -519,7 +517,7 @@ struct TavernChatView: View {
             .buttonStyle(.glass)
             .buttonBorderShape(.capsule)
             .tint(TavernTheme.tint)
-            .disabled(store.isLoadingOlderTavernMessages)
+            .disabled(store.isLoadingOlderTavernMessages(for: characterId))
             Spacer()
         }
         .padding(.bottom, 4)
@@ -615,7 +613,7 @@ struct TavernChatView: View {
 
     private func primaryAction() {
         if isGenerating {
-            Task { await store.stopTavernGeneration() }
+            Task { await store.stopTavernGeneration(characterId: characterId) }
             return
         }
         guard canSend else { return }
@@ -623,7 +621,7 @@ struct TavernChatView: View {
         store.setTavernDraft("", for: characterId)
         isSending = true
         Task {
-            let ok = await store.sendTavernMessage(text: outgoing)
+            let ok = await store.sendTavernMessage(text: outgoing, characterId: characterId)
             isSending = false
             if !ok && store.tavernDraft(for: characterId).isEmpty {
                 store.setTavernDraft(outgoing, for: characterId)
