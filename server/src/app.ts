@@ -36,6 +36,20 @@ export interface CreateRelayServerOptions {
   logger?: boolean | { level?: string };
 }
 
+export function normalizeIncomingUrl(rawUrl: string | undefined): string {
+  const url = rawUrl || "/";
+  if (url.startsWith("/")) return url;
+  if (/^(?:https?|wss?):\/\//i.test(url)) {
+    try {
+      const parsed = new URL(url);
+      return `${parsed.pathname || "/"}${parsed.search || ""}`;
+    } catch {
+      return url;
+    }
+  }
+  return url;
+}
+
 export async function createRelayServer(
   config: AppConfig,
   agents: AgentProfile[],
@@ -52,7 +66,10 @@ export async function createRelayServer(
     options?.tavernBridge ?? new TavernBridge(config, db, manager);
 
   const loggingEnabled = Boolean(options?.logger);
-  const app = Fastify({ logger: options?.logger ?? false });
+  const app = Fastify({
+    logger: options?.logger ?? false,
+    rewriteUrl: (req) => normalizeIncomingUrl(req.url),
+  });
   let uploadCleanupTimer: NodeJS.Timeout | null = null;
 
   await app.register(multipart, {
@@ -128,6 +145,10 @@ export async function createRelayServer(
     socket.on("close", () => {
       unsubscribe();
     });
+
+    if (socket.readyState === 1) {
+      socket.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+    }
   });
 
   const runUploadCleanup = () => {
