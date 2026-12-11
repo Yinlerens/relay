@@ -301,7 +301,10 @@ struct ChatView: View {
     /// Cheap O(1) signature that changes whenever the tail message streams.
     private func streamSignature(_ messages: [Message]) -> Int {
         guard let last = messages.last else { return 0 }
-        return last.content.utf8.count &+ last.thinking.utf8.count &* 31 &+ last.toolCalls.count &* 7919
+        return last.content.utf8.count
+            &+ last.thinking.utf8.count &* 31
+            &+ last.toolCalls.count &* 7919
+            &+ last.attachments.count &* 131_071
     }
 
     private func precedingUserMessage(before index: Int, in messages: [Message]) -> Message? {

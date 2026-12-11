@@ -45,8 +45,12 @@ struct MessageRow: View, Equatable {
                 message: message,
                 style: style,
                 agentName: agentName,
+                imageNamespace: imageNamespace,
                 canRetry: canRetry,
                 isRunning: isRunning,
+                loadingFileId: loadingFileId,
+                onOpenImage: onOpenImage,
+                onOpenFile: onOpenFile,
                 onRetry: onRetryAssistant
             )
         }
@@ -257,15 +261,22 @@ struct AssistantMessageView: View {
     let message: Message
     let style: AgentStyle
     let agentName: String
+    let imageNamespace: Namespace.ID
     var canRetry: Bool = false
     var isRunning: Bool = false
+    var loadingFileId: String? = nil
+    var onOpenImage: (Attachment) -> Void
+    var onOpenFile: (Attachment) -> Void = { _ in }
     var onRetry: (() -> Void)? = nil
 
     @State private var copied = false
 
+    private var images: [Attachment] { message.attachments.filter(\.isImage) }
+    private var files: [Attachment] { message.attachments.filter { !$0.isImage } }
+    private var hasAttachments: Bool { !images.isEmpty || !files.isEmpty }
     private var isStreaming: Bool { message.isStreaming }
     private var hasContent: Bool { !message.content.isEmpty }
-    private var isThinkingPhase: Bool { isStreaming && !hasContent }
+    private var isThinkingPhase: Bool { isStreaming && !hasContent && !hasAttachments }
     private var showsRetryPill: Bool {
         !isStreaming && (message.isError || message.isCancelled) && canRetry && onRetry != nil
     }
@@ -295,17 +306,88 @@ struct AssistantMessageView: View {
 
             if hasContent {
                 MarkdownView(text: message.content, style: style, isStreaming: isStreaming)
-            } else if isStreaming && message.thinking.isEmpty && message.toolCalls.isEmpty {
+            } else if isStreaming && message.thinking.isEmpty && message.toolCalls.isEmpty && !hasAttachments {
                 TypingDots(color: style.tint)
                     .padding(.vertical, 6)
             }
 
-            if !isStreaming && (hasContent || showsRetryPill) {
+            if !images.isEmpty {
+                assistantImagesGallery
+            }
+
+            if !files.isEmpty {
+                assistantFilesList
+            }
+
+            if !isStreaming && (hasContent || hasAttachments || showsRetryPill) {
                 footer
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .animation(.spring(response: 0.4, dampingFraction: 0.86), value: message.status)
+    }
+
+    @ViewBuilder
+    private var assistantImagesGallery: some View {
+        if images.count == 1, let image = images.first {
+            Button {
+                Haptics.tap(.soft)
+                onOpenImage(image)
+            } label: {
+                AssistantNaturalImageView(attachmentId: image.id, sessionId: message.sessionId)
+            }
+            .buttonStyle(.pressable)
+            .matchedTransitionSource(id: image.id, in: imageNamespace)
+            .accessibilityLabel("查看大图 \(image.filename)")
+        } else {
+            let columns = [
+                GridItem(.flexible(), spacing: 8),
+                GridItem(.flexible(), spacing: 8),
+            ]
+            LazyVGrid(columns: columns, spacing: 8) {
+                ForEach(images) { image in
+                    Button {
+                        Haptics.tap(.soft)
+                        onOpenImage(image)
+                    } label: {
+                        Color.clear
+                            .aspectRatio(1, contentMode: .fit)
+                            .overlay {
+                                AuthImageView(attachmentId: image.id, sessionId: message.sessionId, contentMode: .fill)
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(Palette.hairline, lineWidth: 0.6)
+                            )
+                    }
+                    .buttonStyle(.pressable)
+                    .matchedTransitionSource(id: image.id, in: imageNamespace)
+                    .accessibilityLabel("查看大图 \(image.filename)")
+                }
+            }
+        }
+    }
+
+    private var assistantFilesList: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(files) { file in
+                Button {
+                    Haptics.tap(.soft)
+                    onOpenFile(file)
+                } label: {
+                    FileChip(
+                        filename: file.filename,
+                        mimeType: file.mimeType,
+                        sizeBytes: file.sizeBytes,
+                        isLoading: loadingFileId == file.id
+                    )
+                }
+                .buttonStyle(.pressable)
+                .disabled(loadingFileId == file.id)
+                .accessibilityLabel("预览文件 \(file.filename)")
+            }
+        }
     }
 
     private func statusBadge(_ text: String, color: Color) -> some View {
@@ -700,6 +782,79 @@ struct ToolActivityPill: View {
         case "fetch": return "globe"
         case "switch_mode": return "arrow.triangle.swap"
         default: return "gearshape"
+        }
+    }
+}
+
+private struct AssistantNaturalImageView: View {
+    @Environment(AppStore.self) private var store
+    var attachmentId: String
+    var sessionId: String? = nil
+
+    @State private var image: UIImage?
+    @State private var failed = false
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxHeight: 380)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .stroke(Palette.hairline, lineWidth: 0.6)
+                    )
+                    .transition(.opacity)
+            } else if failed {
+                ZStack {
+                    Palette.fieldFill
+                    VStack(spacing: 6) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.system(size: 20))
+                            .foregroundStyle(Palette.textTertiary)
+                        Text("图片加载失败")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Palette.textTertiary)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 160)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(Palette.hairline, lineWidth: 0.6)
+                )
+            } else {
+                ZStack {
+                    Palette.fieldFill
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(Palette.hairline, lineWidth: 0.6)
+                )
+            }
+        }
+        .task(id: attachmentId) {
+            if let hit = AttachmentImageCache.shared.cached(attachmentId) {
+                image = hit
+                return
+            }
+            guard let api = sessionId.flatMap({ store.api(forSession: $0) }) ?? store.api else {
+                failed = true
+                return
+            }
+            let loaded = await AttachmentImageCache.shared.image(for: attachmentId, api: api)
+            withAnimation(.easeOut(duration: 0.25)) {
+                image = loaded
+                failed = loaded == nil
+            }
         }
     }
 }

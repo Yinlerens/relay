@@ -610,6 +610,7 @@ export class RelayDatabase {
     patch: Partial<{
       content: string;
       thinking: string;
+      attachments: AttachmentRef[];
       toolCalls: ToolActivityItem[];
       usage: UsageStats | null;
       status: MessageStatus;
@@ -625,6 +626,10 @@ export class RelayDatabase {
     if (patch.thinking !== undefined) {
       sets.push("thinking = ?");
       values.push(patch.thinking);
+    }
+    if (patch.attachments !== undefined) {
+      sets.push("attachments_json = ?");
+      values.push(JSON.stringify(patch.attachments));
     }
     if (patch.toolCalls !== undefined) {
       sets.push("tool_calls_json = ?");

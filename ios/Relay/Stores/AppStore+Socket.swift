@@ -87,11 +87,20 @@ extension AppStore {
             ensureAssistantPlaceholder(sessionId: sid, messageId: p.messageId)
             mutateMessage(sessionId: sid, messageId: p.messageId) { $0.toolCalls = p.toolCalls }
 
+        case "message_attachments":
+            guard let p = decodePayload(WSMessageAttachmentsPayload.self, from: data) else { return }
+            flushDeltas()
+            ensureAssistantPlaceholder(sessionId: sid, messageId: p.messageId)
+            mutateMessage(sessionId: sid, messageId: p.messageId) { $0.attachments = p.attachments }
+
         case "turn_completed":
             guard let p = decodePayload(WSTurnCompletedPayload.self, from: data) else { return }
             flushDeltas()
             mutateMessage(sessionId: sid, messageId: p.messageId) { m in
                 m.status = p.status ?? "completed"
+                if let attachments = p.attachments, !attachments.isEmpty {
+                    m.attachments = attachments
+                }
                 if let usage = p.usage { m.usage = usage }
             }
             if let s = p.session { upsertSession(s, isLocal: isLocal) }

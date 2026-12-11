@@ -41,6 +41,7 @@ targets:
         LSRequiresIPhoneOS: true
         ITSAppUsesNonExemptEncryption: false
         NSPhotoLibraryUsageDescription: Relay 需要访问你的照片，以便把图片作为附件发送给 Agent。
+        NSPhotoLibraryAddUsageDescription: Relay 需要将图片保存到你的相册。
         NSLocalNetworkUsageDescription: Relay 需要访问本地网络，以连接你自托管的 Relay 服务端。
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

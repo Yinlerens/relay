@@ -626,10 +626,16 @@ struct WSToolActivityPayload: Decodable, Sendable {
     var toolCalls: [ToolActivity]
 }
 
+struct WSMessageAttachmentsPayload: Decodable, Sendable {
+    var messageId: String
+    var attachments: [Attachment]
+}
+
 struct WSTurnCompletedPayload: Decodable, Sendable {
     var messageId: String
     var stopReason: String?
     var status: String?
+    var attachments: [Attachment]?
     var usage: UsageStats?
     var session: SessionSummary?
 }

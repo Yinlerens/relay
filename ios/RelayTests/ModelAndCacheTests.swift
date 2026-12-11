@@ -79,4 +79,53 @@ final class ModelAndCacheTests: XCTestCase {
             XCTAssertFalse(store.hasTavernDraft(for: 7))
         }
     }
+
+    func testHandleSocketMessageAttachmentsAndTurnCompletedAttachments() async {
+        await MainActor.run {
+            let store = AppStore()
+            let session = SessionSummary(id: "local-sess-1", agentId: "dsh", title: "DSH", cwd: "C:\\Users\\19195\\Documents\\dsh")
+            store.upsertSession(session, isLocal: true)
+            let msg = Message(
+                id: "msg-a1",
+                sessionId: "local-sess-1",
+                role: .assistant,
+                content: "成片如下",
+                status: "streaming"
+            )
+            store.messages["local-sess-1"] = [msg]
+
+            let liveEvent = Data(#"""
+            {
+              "type": "message_attachments",
+              "sessionId": "local-sess-1",
+              "payload": {
+                "messageId": "msg-a1",
+                "attachments": [
+                  { "id": "att-1", "filename": "art.png", "mimeType": "image/png", "sizeBytes": 1234, "isImage": true }
+                ]
+              }
+            }
+            """#.utf8)
+            store.handleSocketData(liveEvent, isLocal: true)
+            XCTAssertEqual(store.messages["local-sess-1"]?.first?.attachments.map(\.id), ["att-1"])
+
+            let completedEvent = Data(#"""
+            {
+              "type": "turn_completed",
+              "sessionId": "local-sess-1",
+              "payload": {
+                "messageId": "msg-a1",
+                "status": "completed",
+                "attachments": [
+                  { "id": "att-1", "filename": "art.png", "mimeType": "image/png", "sizeBytes": 1234, "isImage": true },
+                  { "id": "att-2", "filename": "art2.webp", "mimeType": "image/webp", "sizeBytes": 2048, "isImage": true }
+                ]
+              }
+            }
+            """#.utf8)
+            store.handleSocketData(completedEvent, isLocal: true)
+            XCTAssertEqual(store.messages["local-sess-1"]?.first?.attachments.map(\.id), ["att-1", "att-2"])
+            XCTAssertEqual(store.messages["local-sess-1"]?.first?.status, "completed")
+        }
+    }
 }

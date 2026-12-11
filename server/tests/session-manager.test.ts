@@ -6,8 +6,11 @@ import { afterEach, describe, it } from "node:test";
 import { createRelayServer, type RelayServerInstance } from "../src/app.js";
 import {
   SessionManager,
+  extractAcpImageBlocks,
   extractConfigOptions,
   extractEffectiveModels,
+  extractMarkdownLocalImagePaths,
+  extractToolImagePaths,
   type WsEventEnvelope,
 } from "../src/acp/manager.js";
 import type { AgentProfile, AppConfig } from "../src/config.js";
@@ -1039,6 +1042,219 @@ rl.on("line", (line) => {
       );
     } finally {
       await manager.disposeAll();
+    }
+  });
+});
+
+describe("Assistant image attachments & Markdown fallback", () => {
+  let tmpDir: string | null = null;
+  let server: RelayServerInstance | null = null;
+
+  afterEach(async () => {
+    await server?.close();
+    server = null;
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 });
+      tmpDir = null;
+    }
+  });
+
+  it("extracts ACP image blocks from chunks and tool_call_update content", () => {
+    const chunkImages = extractAcpImageBlocks({
+      type: "image",
+      mimeType: "image/png",
+      data: "AQID",
+    });
+    assert.deepEqual(chunkImages, [{ mimeType: "image/png", data: "AQID" }]);
+
+    const toolImages = extractAcpImageBlocks([
+      { type: "content", content: { type: "text", text: "ok" } },
+      { type: "content", content: { type: "image", mimeType: "image/jpeg", data: "BAUG" } },
+      { type: "image", data: "BwgJ" },
+    ]);
+    assert.deepEqual(toolImages, [
+      { mimeType: "image/jpeg", data: "BAUG" },
+      { mimeType: "image/png", data: "BwgJ" },
+    ]);
+  });
+
+  it("persists lossless local tool images, pure image chunks, markdown fallback images, and deduplicates by SHA-256", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-assistant-img-"));
+    const config = makeTestConfig(tmpDir);
+
+    const originalPngPath = path.join(tmpDir, "original-art.png");
+    const originalPngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    fs.writeFileSync(originalPngPath, originalPngBytes);
+
+    const extraWebpPath = path.join(tmpDir, "extra preview.webp");
+    const extraWebpBytes = Buffer.from("RIFFxxxxWEBPVP8 ", "ascii");
+    fs.writeFileSync(extraWebpPath, extraWebpBytes);
+
+    const inlineGifBytes = Buffer.from("GIF89a\x01\x00\x01\x00", "latin1");
+    const inlineGifB64 = inlineGifBytes.toString("base64");
+    const compressedJpgB64 = Buffer.from("compressed-jpeg-thumb").toString("base64");
+
+    const mockImgAgentScript = `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+const originalPath = process.env.MOCK_ORIG_PNG;
+const extraPath = process.env.MOCK_EXTRA_WEBP;
+const jpgB64 = process.env.MOCK_JPG_B64;
+const gifB64 = process.env.MOCK_GIF_B64;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: { promptCapabilities: { image: true } } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "img-sess-1" } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const sid = msg.params.sessionId;
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-img-1",
+          name: "read_image",
+          title: "read_image",
+          kind: "read",
+          status: "in_progress",
+          rawInput: { file_path: originalPath }
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-img-1",
+          status: "completed",
+          content: [
+            { type: "content", content: { type: "text", text: "<path>" + originalPath + "</path>" } },
+            { type: "content", content: { type: "image", mimeType: "image/jpeg", data: jpgB64 } }
+          ]
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "image", mimeType: "image/gif", data: gifB64 }
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: sid,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "Generated: ![dup](<" + originalPath + ">) ![extra](" + extraPath.replace(/ /g, "\\\\ ") + ")"
+          }
+        }
+      }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+`;
+    const scriptPath = path.join(tmpDir, "mock-img-agent.cjs");
+    fs.writeFileSync(scriptPath, mockImgAgentScript, "utf8");
+
+    const imgAgent: AgentProfile = {
+      id: "img-agent",
+      name: "Image Agent",
+      subtitle: "Test",
+      icon: "photo",
+      accent: "amber",
+      command: process.execPath,
+      args: [scriptPath],
+      env: {
+        MOCK_ORIG_PNG: originalPngPath,
+        MOCK_EXTRA_WEBP: extraWebpPath,
+        MOCK_JPG_B64: compressedJpgB64,
+        MOCK_GIF_B64: inlineGifB64,
+      },
+    };
+
+    const parsedPaths = extractToolImagePaths(
+      { file_path: originalPngPath },
+      undefined,
+      `<path>${originalPngPath}</path>`,
+      [`${originalPngPath}:1`]
+    );
+    assert.deepEqual(parsedPaths, [originalPngPath]);
+    assert.deepEqual(extractMarkdownLocalImagePaths(`![x](<${originalPngPath}>)`), [originalPngPath]);
+
+    server = await createRelayServer(config, [imgAgent]);
+    const { baseUrl } = await server.listen();
+
+    const created = await server.manager.createSession({ agentId: "img-agent", title: "Img Test" });
+    const attachmentEvents: Array<Record<string, unknown>> = [];
+    const unsubscribe = server.manager.subscribe((ev) => {
+      if (ev.sessionId === created.id && ev.type === "message_attachments") {
+        attachmentEvents.push(ev.payload as Record<string, unknown>);
+      }
+    });
+
+    try {
+      const donePromise = waitForEvent(server.manager, created.id, (ev) => ev.type === "turn_completed");
+      await server.manager.startPrompt(created.id, { text: "Show images" });
+      const doneEv = await donePromise;
+
+      const donePayload = doneEv.payload as { attachments?: Array<{ id: string; filename: string; mimeType: string }> };
+      assert.equal(attachmentEvents.length, 3);
+      assert.equal(donePayload.attachments?.length, 3);
+
+      const msgs = server.db.listMessages(created.id);
+      const assistant = msgs.find((m) => m.role === "assistant");
+      assert.ok(assistant);
+      assert.equal(assistant.attachments.length, 3);
+      assert.equal(assistant.attachments[0]?.filename, "original-art.png");
+      assert.equal(assistant.attachments[0]?.mimeType, "image/png");
+      assert.equal(assistant.attachments[1]?.mimeType, "image/gif");
+      assert.equal(assistant.attachments[2]?.mimeType, "image/webp");
+
+      const firstRes = await fetch(`${baseUrl}/api/uploads/${assistant.attachments[0]!.id}`, {
+        headers: { Authorization: `Bearer ${config.relayToken}` },
+      });
+      assert.equal(firstRes.status, 200);
+      const fetchedOriginal = Buffer.from(await firstRes.arrayBuffer());
+      assert.deepEqual(fetchedOriginal, originalPngBytes);
+
+      const thirdRes = await fetch(`${baseUrl}/api/uploads/${assistant.attachments[2]!.id}`, {
+        headers: { Authorization: `Bearer ${config.relayToken}` },
+      });
+      assert.equal(thirdRes.status, 200);
+      const fetchedExtra = Buffer.from(await thirdRes.arrayBuffer());
+      assert.deepEqual(fetchedExtra, extraWebpBytes);
+
+      const diskFilesBefore = fs.readdirSync(config.uploadsDir);
+      assert.equal(diskFilesBefore.length, 3);
+
+      assert.equal(server.manager.deleteSession(created.id), true);
+      const diskFilesAfter = fs.readdirSync(config.uploadsDir);
+      assert.equal(diskFilesAfter.length, 0);
+    } finally {
+      unsubscribe();
     }
   });
 });

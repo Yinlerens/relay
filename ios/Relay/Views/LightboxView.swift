@@ -1,8 +1,16 @@
+import Photos
 import SwiftUI
 import UIKit
 
 /// Full-screen zoomable lightbox for authenticated image attachments.
 struct LightboxView: View {
+    private enum SaveState: Equatable {
+        case idle
+        case saving
+        case saved
+        case failed
+    }
+
     let attachment: Attachment
     var sessionId: String? = nil
 
@@ -14,6 +22,7 @@ struct LightboxView: View {
     @State private var offset: CGSize = .zero
     @State private var baseOffset: CGSize = .zero
     @State private var chromeVisible = true
+    @State private var saveState: SaveState = .idle
 
     var body: some View {
         ZStack {
@@ -77,6 +86,35 @@ struct LightboxView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if let image {
+                        Button {
+                            Task { await saveToPhotoLibrary(image) }
+                        } label: {
+                            Group {
+                                switch saveState {
+                                case .saving:
+                                    ProgressView()
+                                        .tint(.white)
+                                        .controlSize(.small)
+                                case .saved:
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(Palette.success)
+                                case .failed:
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(Palette.warning)
+                                case .idle:
+                                    Image(systemName: "square.and.arrow.down")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                }
+                            }
+                            .frame(width: 24, height: 24)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(saveState == .saving)
+                        .accessibilityLabel("保存到相册")
+
                         ShareLink(
                             item: Image(uiImage: image),
                             preview: SharePreview(attachment.filename, image: Image(uiImage: image))
@@ -84,6 +122,7 @@ struct LightboxView: View {
                             Image(systemName: "square.and.arrow.up")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(.white)
+                                .frame(width: 24, height: 24)
                         }
                     }
                 }
@@ -138,5 +177,30 @@ struct LightboxView: View {
         baseScale = 1
         offset = .zero
         baseOffset = .zero
+    }
+
+    private func saveToPhotoLibrary(_ imageToSave: UIImage) async {
+        guard saveState != .saving else { return }
+        saveState = .saving
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            saveState = .failed
+            Haptics.error()
+            return
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: imageToSave)
+            }
+            saveState = .saved
+            Haptics.success()
+            try? await Task.sleep(for: .seconds(2))
+            if saveState == .saved {
+                saveState = .idle
+            }
+        } catch {
+            saveState = .failed
+            Haptics.error()
+        }
     }
 }

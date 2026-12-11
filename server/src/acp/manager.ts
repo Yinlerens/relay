@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentProfile, AppConfig } from "../config.js";
 import type {
   MessageRecord,
@@ -80,6 +82,8 @@ interface ActiveTurn {
   assistantMessageId: string;
   content: string;
   thinking: string;
+  attachments: AttachmentRef[];
+  seenAttachmentHashes: Set<string>;
   toolCalls: ToolActivityItem[];
   usage: UsageStats | null;
   seenUsageIds: Set<string>;
@@ -92,6 +96,26 @@ interface ActiveTurn {
 
 const IDLE_TTL_MS = 30 * 60_000;
 const MODEL_PROBE_TTL_MS = 10 * 60_000;
+const MAX_TURN_IMAGES = 12;
+const MAX_TURN_IMAGE_BYTES = 25 * 1024 * 1024;
+
+const IMAGE_EXT_TO_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".bmp": "image/bmp",
+};
+
+const MIME_TO_IMAGE_EXT: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/bmp": ".bmp",
+};
 
 export function roundCredits(value: number): number {
   return Math.round(value * 10_000) / 10_000;
@@ -1137,6 +1161,8 @@ export class SessionManager {
       assistantMessageId: assistantMessage.id,
       content: "",
       thinking: "",
+      attachments: [],
+      seenAttachmentHashes: new Set<string>(),
       toolCalls: [],
       usage: null,
       seenUsageIds: new Set<string>(),
@@ -1228,6 +1254,7 @@ export class SessionManager {
 
       const stopReason = typeof res.stopReason === "string" ? res.stopReason : "end_turn";
       if (this.disposed) return;
+      this.collectMarkdownTurnImages(turn, session.id);
       const resUsage =
         res.usage && typeof res.usage === "object" ? (res.usage as UsageStats) : null;
       const usage = mergeUsageStats(resUsage, turn.usage);
@@ -1237,6 +1264,7 @@ export class SessionManager {
       this.db.updateMessage(turn.assistantMessageId, {
         content: turn.content,
         thinking: turn.thinking,
+        attachments: turn.attachments,
         toolCalls: turn.toolCalls,
         usage,
         status: finalStatus,
@@ -1250,6 +1278,7 @@ export class SessionManager {
         messageId: turn.assistantMessageId,
         stopReason,
         status: finalStatus,
+        attachments: turn.attachments,
         usage,
         session: latestSession,
       });
@@ -1282,9 +1311,11 @@ export class SessionManager {
         ? `${turn.content}\n\n> 请求出错: ${errMsg}`
         : `请求出错: ${errMsg}`;
       const finalStatus: MessageStatus = turn.cancelled ? "cancelled" : "error";
+      this.collectMarkdownTurnImages(turn, session.id);
       this.db.updateMessage(turn.assistantMessageId, {
         content: finalContent,
         thinking: turn.thinking,
+        attachments: turn.attachments,
         toolCalls: turn.toolCalls,
         status: finalStatus,
       });
@@ -1340,7 +1371,179 @@ export class SessionManager {
       this.db.updateMessage(turn.assistantMessageId, {
         content: turn.content,
         thinking: turn.thinking,
+        attachments: turn.attachments,
         toolCalls: turn.toolCalls,
+      });
+    }
+  }
+
+  private persistTurnImage(
+    turn: ActiveTurn,
+    input: { buffer: Buffer; mimeType: string; filename: string }
+  ): boolean {
+    if (
+      input.buffer.byteLength <= 0 ||
+      input.buffer.byteLength > MAX_TURN_IMAGE_BYTES ||
+      turn.attachments.length >= MAX_TURN_IMAGES
+    ) {
+      return false;
+    }
+    const hash = crypto.createHash("sha256").update(input.buffer).digest("hex");
+    if (turn.seenAttachmentHashes.has(hash)) {
+      return false;
+    }
+
+    const mimeType = input.mimeType.toLowerCase().startsWith("image/")
+      ? input.mimeType.toLowerCase()
+      : "image/png";
+    const expectedExt = MIME_TO_IMAGE_EXT[mimeType] || ".png";
+    const rawBase = path.basename(input.filename || `image${expectedExt}`);
+    let safeName =
+      rawBase.replace(/[^\w.\-()\u4e00-\u9fa5]/g, "_").slice(0, 100) ||
+      `image${expectedExt}`;
+    const ext = path.extname(safeName).toLowerCase();
+    if (!IMAGE_EXT_TO_MIME[ext]) {
+      safeName = `${safeName}${expectedExt}`.slice(0, 100);
+    }
+
+    const id = crypto.randomUUID();
+    const diskPath = path.join(this.config.uploadsDir, `${id}-${safeName}`);
+    try {
+      fs.mkdirSync(this.config.uploadsDir, { recursive: true });
+      fs.writeFileSync(diskPath, input.buffer);
+      const record = this.db.createUpload({
+        id,
+        filename: safeName,
+        mimeType,
+        sizeBytes: input.buffer.byteLength,
+        diskPath,
+        createdAt: Date.now(),
+      });
+      turn.seenAttachmentHashes.add(hash);
+      turn.attachments.push({
+        id: record.id,
+        filename: record.filename,
+        mimeType: record.mimeType,
+        sizeBytes: record.sizeBytes,
+        isImage: true,
+      });
+      return true;
+    } catch {
+      try {
+        fs.rmSync(diskPath, { force: true });
+      } catch {
+        // best-effort cleanup
+      }
+      return false;
+    }
+  }
+
+  private tryReadOriginalLocalImage(
+    candidatePaths: string[]
+  ): { buffer: Buffer; mimeType: string; filename: string } | null {
+    for (const candidate of candidatePaths) {
+      try {
+        const stat = fs.statSync(candidate);
+        if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_TURN_IMAGE_BYTES) {
+          continue;
+        }
+        const ext = path.extname(candidate).toLowerCase();
+        const mimeType = IMAGE_EXT_TO_MIME[ext];
+        if (!mimeType) continue;
+        const buffer = fs.readFileSync(candidate);
+        if (buffer.byteLength <= 0 || buffer.byteLength > MAX_TURN_IMAGE_BYTES) {
+          continue;
+        }
+        return {
+          buffer,
+          mimeType,
+          filename: path.basename(candidate),
+        };
+      } catch {
+        // fallback to next candidate or ACP base64 payload
+      }
+    }
+    return null;
+  }
+
+  private collectAcpImages(
+    turn: ActiveTurn,
+    sessionId: string,
+    rawContent: unknown,
+    candidatePaths: string[]
+  ): void {
+    const blocks = extractAcpImageBlocks(rawContent);
+    if (blocks.length === 0) return;
+
+    let added = 0;
+    const original =
+      blocks.length === 1 && candidatePaths.length > 0
+        ? this.tryReadOriginalLocalImage(candidatePaths)
+        : null;
+
+    for (let i = 0; i < blocks.length; i += 1) {
+      if (turn.attachments.length >= MAX_TURN_IMAGES) break;
+      const block = blocks[i]!;
+      if (i === 0 && original) {
+        if (this.persistTurnImage(turn, original)) {
+          added += 1;
+          continue;
+        }
+      }
+      let buf: Buffer;
+      try {
+        buf = Buffer.from(block.data, "base64");
+      } catch {
+        continue;
+      }
+      const ext = MIME_TO_IMAGE_EXT[block.mimeType.toLowerCase()] || ".png";
+      const fallbackName =
+        candidatePaths[i] && IMAGE_EXT_TO_MIME[path.extname(candidatePaths[i]!).toLowerCase()]
+          ? path.basename(candidatePaths[i]!)
+          : `image-${turn.attachments.length + 1}${ext}`;
+      if (
+        this.persistTurnImage(turn, {
+          buffer: buf,
+          mimeType: block.mimeType,
+          filename: fallbackName,
+        })
+      ) {
+        added += 1;
+      }
+    }
+
+    if (added > 0) {
+      this.db.updateMessage(turn.assistantMessageId, {
+        attachments: turn.attachments,
+      });
+      this.emit("message_attachments", sessionId, {
+        messageId: turn.assistantMessageId,
+        attachments: [...turn.attachments],
+      });
+    }
+  }
+
+  private collectMarkdownTurnImages(turn: ActiveTurn, sessionId: string): void {
+    const paths = extractMarkdownLocalImagePaths(turn.content);
+    if (paths.length === 0) return;
+
+    let added = 0;
+    for (const filePath of paths) {
+      if (turn.attachments.length >= MAX_TURN_IMAGES) break;
+      const loaded = this.tryReadOriginalLocalImage([filePath]);
+      if (!loaded) continue;
+      if (this.persistTurnImage(turn, loaded)) {
+        added += 1;
+      }
+    }
+
+    if (added > 0) {
+      this.db.updateMessage(turn.assistantMessageId, {
+        attachments: turn.attachments,
+      });
+      this.emit("message_attachments", sessionId, {
+        messageId: turn.assistantMessageId,
+        attachments: [...turn.attachments],
       });
     }
   }
@@ -1371,8 +1574,10 @@ export class SessionManager {
       }
 
       case "agent_message_chunk": {
+        if (!turn) return;
+        this.collectAcpImages(turn, sessionId, update.content, []);
         const text = extractChunkText(update.content);
-        if (!text || !turn) return;
+        if (!text) return;
         let delta = text;
         if (turn.sawToolSinceLastText) {
           turn.sawToolSinceLastText = false;
@@ -1445,6 +1650,14 @@ export class SessionManager {
             ...(nextLocations ? { locations: nextLocations } : {}),
           };
         }
+
+        const candidatePaths = extractToolImagePaths(
+          update.rawInput,
+          idx === -1 ? inputPreview : turn.toolCalls[idx]?.inputPreview,
+          outputPreview,
+          locations
+        );
+        this.collectAcpImages(turn, sessionId, update.content, candidatePaths);
 
         this.flushTurnIfNeeded(turn);
         this.emit("tool_activity", sessionId, {
@@ -1547,6 +1760,140 @@ function extractChunkText(content: unknown): string {
     return obj.text;
   }
   return "";
+}
+
+function asImageBlock(raw: unknown): { mimeType: string; data: string } | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.type === "image" && typeof obj.data === "string" && obj.data.trim().length > 0) {
+    const mimeRaw = typeof obj.mimeType === "string" ? obj.mimeType.trim() : "";
+    const mimeType = mimeRaw.toLowerCase().startsWith("image/") ? mimeRaw : "image/png";
+    return { mimeType, data: obj.data.trim() };
+  }
+  if (obj.type === "content" && obj.content && typeof obj.content === "object") {
+    return asImageBlock(obj.content);
+  }
+  return null;
+}
+
+export function extractAcpImageBlocks(
+  raw: unknown
+): Array<{ mimeType: string; data: string }> {
+  const out: Array<{ mimeType: string; data: string }> = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      const parsed = asImageBlock(item);
+      if (parsed) out.push(parsed);
+    }
+    return out;
+  }
+  const single = asImageBlock(raw);
+  if (single) out.push(single);
+  return out;
+}
+
+function addCandidateImagePath(target: string[], seen: Set<string>, rawPath: unknown): void {
+  if (typeof rawPath !== "string") return;
+  const trimmed = rawPath.trim();
+  if (!trimmed) return;
+  const ext = path.extname(trimmed).toLowerCase();
+  if (!IMAGE_EXT_TO_MIME[ext]) return;
+  if (!seen.has(trimmed)) {
+    seen.add(trimmed);
+    target.push(trimmed);
+  }
+}
+
+function collectPathsFromObject(
+  obj: unknown,
+  target: string[],
+  seen: Set<string>
+): void {
+  if (!obj || typeof obj !== "object") return;
+  const rec = obj as Record<string, unknown>;
+  for (const key of ["file_path", "filePath", "path", "imagePath", "image_path", "outputPath", "output_path"]) {
+    addCandidateImagePath(target, seen, rec[key]);
+  }
+}
+
+export function extractToolImagePaths(
+  rawInput: unknown,
+  inputPreview: string | undefined,
+  outputPreview: string | undefined,
+  locations?: string[]
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+
+  collectPathsFromObject(rawInput, out, seen);
+
+  if (inputPreview) {
+    try {
+      collectPathsFromObject(JSON.parse(inputPreview), out, seen);
+    } catch {
+      // ignore non-JSON input preview
+    }
+  }
+
+  if (outputPreview) {
+    const pathTagRegex = /<path>([^<\r\n]+)<\/path>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = pathTagRegex.exec(outputPreview)) !== null) {
+      addCandidateImagePath(out, seen, m[1]);
+    }
+  }
+
+  if (Array.isArray(locations)) {
+    for (const loc of locations) {
+      if (typeof loc !== "string") continue;
+      const cleaned = loc.replace(/:\d+$/, "");
+      addCandidateImagePath(out, seen, cleaned);
+    }
+  }
+
+  return out;
+}
+
+export function extractMarkdownLocalImagePaths(markdown: string): string[] {
+  if (!markdown) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const regex = /!\[[^\]]*\]\(([^)\r\n]+)\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(markdown)) !== null) {
+    let rawTarget = (match[1] || "").trim();
+    if (!rawTarget) continue;
+    if (rawTarget.startsWith("<") && rawTarget.includes(">")) {
+      rawTarget = rawTarget.slice(1, rawTarget.indexOf(">")).trim();
+    } else {
+      rawTarget = rawTarget.replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, "").trim();
+    }
+    if (!rawTarget || /^(?:https?|data|blob|relay-st):/i.test(rawTarget)) {
+      continue;
+    }
+    let fsPath = rawTarget;
+    if (/^file:\/\//i.test(rawTarget)) {
+      try {
+        fsPath = fileURLToPath(rawTarget);
+      } catch {
+        continue;
+      }
+    } else {
+      fsPath = fsPath.replace(/\\ /g, " ");
+    }
+    const ext = path.extname(fsPath).toLowerCase();
+    if (!IMAGE_EXT_TO_MIME[ext]) continue;
+    try {
+      if (!fs.existsSync(fsPath)) continue;
+      if (!seen.has(fsPath)) {
+        seen.add(fsPath);
+        out.push(fsPath);
+      }
+    } catch {
+      // ignore invalid paths
+    }
+  }
+  return out;
 }
 
 const ANSI_ESCAPE_REGEX = /\u001B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
