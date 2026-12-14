@@ -76,6 +76,9 @@ struct ParkRootView: View {
             .navigationDestination(item: $selectedWork) { work in
                 ParkWorkDetailView(initialItem: work)
             }
+            .onChange(of: parkStore.searchGeneration) { _, _ in
+                selectedWork = nil
+            }
             .sheet(isPresented: $showSiteManager) {
                 ParkSiteManagerSheet()
             }
@@ -684,7 +687,7 @@ struct ParkRootView: View {
                 Spacer()
             } else {
                 ScrollView {
-                    VStack(spacing: 10) {
+                    LazyVStack(spacing: 10) {
                         if librarySegment == 1 {
                             HStack {
                                 Spacer()

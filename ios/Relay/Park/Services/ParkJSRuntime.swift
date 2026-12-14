@@ -1,16 +1,105 @@
 import Foundation
 import WebKit
 
+/// Immutable transfer box used strictly to move freshly-bridged, read-only WebKit message dictionaries
+/// onto detached background tasks without blocking `@MainActor`.
+private struct ParkUncheckedSendable<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+/// Weak proxy breaking the `WKUserContentController -> ParkJSRuntime` retain cycle.
+@MainActor
+private final class WeakParkScriptMessageHandlerWithReply: NSObject, WKScriptMessageHandlerWithReply {
+    weak var delegate: WKScriptMessageHandlerWithReply?
+
+    init(_ delegate: WKScriptMessageHandlerWithReply) {
+        self.delegate = delegate
+    }
+
+    func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage,
+        replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void
+    ) {
+        guard let delegate else {
+            replyHandler(["__parkBridgeError": true, "code": "CONFIG", "message": "JS 运行时已释放"], nil)
+            return
+        }
+        delegate.userContentController(userContentController, didReceive: message, replyHandler: replyHandler)
+    }
+}
+
+/// Redirect guard for explicit manual GitHub hot-updates: rejects HTTP downgrades and private/local targets.
+private final class ParkHotUpdateRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let url = request.url,
+              url.scheme?.lowercased() == "https",
+              (try? ParkNetworkSecurity.validatePublicURL(url)) != nil else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
+/// Serializes plugin state & settings persistence off `@MainActor` with iOS file protection and backup exclusion.
+private actor ParkDictionaryPersistence {
+    func load(from fileURL: URL) -> Data? {
+        try? Data(contentsOf: fileURL)
+    }
+
+    func save(data: Data, to fileURL: URL) {
+        try? ParkStorageProtection.writeProtected(data, to: fileURL)
+    }
+
+    func saveDictionaryBox(_ box: ParkUncheckedSendable<[String: Any]>, to fileURL: URL) {
+        let dict = box.value
+        guard JSONSerialization.isValidJSONObject(dict),
+              let data = try? JSONSerialization.data(withJSONObject: dict) else {
+            return
+        }
+        try? ParkStorageProtection.writeProtected(data, to: fileURL)
+    }
+}
+
 /// Headless on-device WebKit JS sandbox running official `park_runtime.js` and 99 non-Tavern `.js` plugins.
-/// Supports lazy per-source initialization, persisted `this.store` & settings, and GitHub hot-updates.
+///
+/// Security & Stability Guarantees:
+/// - Isolated `.nonPersistent()` `WKWebsiteDataStore` (never touches `WKWebsiteDataStore.default()`).
+/// - Bundled scripts are locked by default; unsigned remote hot-updates are disabled unless explicitly
+///   confirmed by the user, strictly filename-validated, path-boundary checked, and SHA-256 verified on load.
+/// - Off-main-thread `crypto` and `persist` execution; proper `Park.updateSettings` wiring; `chatRequest` bridge;
+///   and full `didFailProvisionalNavigation` / timeout / WebContent-crash recovery.
 @MainActor
 final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandlerWithReply {
     static let shared = ParkJSRuntime()
 
+    private static let hotUpdateEnabledDefaultsKey = "park.hotUpdateOptInEnabled"
+    private static let hotChecksumsFileName = "checksums.json"
+    private static let hotIndexFileName = "sources_index.json"
+    private static let maxHotScriptBytes = 1_048_576
+
+    /// JS snippet invoking the real `park_runtime.js` `Park.updateSettings` entry point.
+    nonisolated static let updateSettingsJavaScript = """
+    const nextSettings = JSON.parse(settingsJson);
+    if (typeof Park.updateSettings !== 'function') {
+      return false;
+    }
+    Park.updateSettings(sourceKey, nextSettings);
+    return true;
+    """
+
     private var webView: WKWebView?
     private var runtimeReady = false
     private var bootTask: Task<Void, Error>?
-    private var navReadyContinuation: CheckedContinuation<Void, Never>?
+    private var navReadyContinuation: CheckedContinuation<Void, Error>?
+    private var navTimeoutTask: Task<Void, Never>?
 
     private var loadedManifests: [String: ParkSourceManifest] = [:]
     private var loadingSourceTasks: [String: Task<ParkSourceManifest, Error>] = [:]
@@ -20,6 +109,14 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     private let stateRoot: URL
     private let settingsRoot: URL
     private let hotSourcesRoot: URL
+    private let persistence = ParkDictionaryPersistence()
+    private let hotUpdateSession: URLSession
+
+    /// Whether the user has explicitly confirmed using downloaded hot-updated plugins instead of bundled-only mode.
+    var isHotUpdateActive: Bool {
+        UserDefaults.standard.bool(forKey: Self.hotUpdateEnabledDefaultsKey)
+            && FileManager.default.fileExists(atPath: hotSourcesRoot.appendingPathComponent(Self.hotChecksumsFileName).path)
+    }
 
     override init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
@@ -28,23 +125,92 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         self.stateRoot = appSupportRoot.appendingPathComponent("state", isDirectory: true)
         self.settingsRoot = appSupportRoot.appendingPathComponent("settings", isDirectory: true)
         self.hotSourcesRoot = appSupportRoot.appendingPathComponent("hot_sources", isDirectory: true)
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForResource = 60
+        self.hotUpdateSession = URLSession(
+            configuration: cfg,
+            delegate: ParkHotUpdateRedirectDelegate(),
+            delegateQueue: nil
+        )
         super.init()
 
         for dir in [appSupportRoot, stateRoot, settingsRoot, hotSourcesRoot] {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            ParkStorageProtection.ensureProtectedDirectory(dir)
         }
     }
 
-    // MARK: - Bundled + Hot-Updated Catalog Discovery (Tavern Always Excluded)
+    // MARK: - Strict Filename, Path Boundary & SHA-256 Integrity Guards
+
+    /// Strictly validates a plugin script filename against `^[A-Za-z0-9_.-]+\.js$` while rejecting
+    /// directory separators (`/`, `\`), parent traversal (`..`), and hidden dotfiles (leading `.`).
+    nonisolated static func isValidPluginScriptFileName(_ fileName: String) -> Bool {
+        guard !fileName.isEmpty,
+              fileName.count <= 128,
+              fileName.hasSuffix(".js"),
+              fileName.count > 3,
+              !fileName.hasPrefix("."),
+              !fileName.contains("/"),
+              !fileName.contains("\\"),
+              !fileName.contains("..") else {
+            return false
+        }
+        return fileName.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "a" && scalar <= "z")
+                || (scalar >= "0" && scalar <= "9")
+                || scalar == "_" || scalar == "-" || scalar == "."
+        }
+    }
+
+    /// Resolves `fileName` inside `root` and verifies that the canonicalized `standardizedFileURL`
+    /// stays strictly confined within `root` (blocks `../` and symlink/path-normalization escapes).
+    nonisolated static func validatedHotSourceFileURL(fileName: String, in root: URL) throws -> URL {
+        guard isValidPluginScriptFileName(fileName) else {
+            throw ParkPluginError(code: "BLOCKED", message: "拒绝非法插件文件名: \(fileName)")
+        }
+        let rootPath = root.standardizedFileURL.path
+        let boundaryPrefix = rootPath.hasSuffix("/") ? rootPath : (rootPath + "/")
+        let candidate = root.appendingPathComponent(fileName, isDirectory: false).standardizedFileURL
+        guard candidate.path.hasPrefix(boundaryPrefix),
+              candidate.lastPathComponent == fileName else {
+            throw ParkPluginError(code: "BLOCKED", message: "检测到插件路径穿越，已拦截: \(fileName)")
+        }
+        return candidate
+    }
+
+    /// Verifies that `data` matches an expected 64-character hex SHA-256 digest.
+    nonisolated static func verifyScriptIntegrity(_ data: Data, expectedSHA256: String) -> Bool {
+        let trimmed = expectedSHA256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard trimmed.count == 64,
+              trimmed.unicodeScalars.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }) else {
+            return false
+        }
+        return ParkCrypto.sha256Hex(data).lowercased() == trimmed
+    }
+
+    // MARK: - Bundled + Verified Hot-Updated Catalog Discovery (Tavern Always Excluded)
 
     func loadCatalogIndex(bundle: Bundle = .main) -> [ParkIndexEntry] {
-        let hotIndexURL = hotSourcesRoot.appendingPathComponent("sources_index.json")
-        if let data = try? Data(contentsOf: hotIndexURL),
-           let parsed = try? JSONDecoder().decode(ParkSourcesIndexFile.self, from: data),
-           !parsed.sources.isEmpty {
-            return parsed.sources.filter { !$0.isTavern }
+        if isHotUpdateActive {
+            let hotIndexURL = hotSourcesRoot.appendingPathComponent(Self.hotIndexFileName)
+            let checksums = loadVerifiedHotChecksums()
+            if let data = try? Data(contentsOf: hotIndexURL),
+               let expectedIndexHash = checksums[Self.hotIndexFileName],
+               Self.verifyScriptIntegrity(data, expectedSHA256: expectedIndexHash),
+               let parsed = try? JSONDecoder().decode(ParkSourcesIndexFile.self, from: data),
+               !parsed.sources.isEmpty {
+                return parsed.sources.filter { !$0.isTavern && Self.isValidPluginScriptFileName($0.file) }
+            }
         }
 
+        return loadBundledCatalogIndex(bundle: bundle)
+    }
+
+    private func loadBundledCatalogIndex(bundle: Bundle = .main) -> [ParkIndexEntry] {
         let candidates: [URL?] = [
             bundle.url(forResource: "Park", withExtension: nil)?.appendingPathComponent("sources_index.json"),
             bundle.url(forResource: "sources_index", withExtension: "json"),
@@ -54,7 +220,7 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
               let parsed = try? JSONDecoder().decode(ParkSourcesIndexFile.self, from: data) else {
             return []
         }
-        return parsed.sources.filter { !$0.isTavern }
+        return parsed.sources.filter { !$0.isTavern && Self.isValidPluginScriptFileName($0.file) }
     }
 
     // MARK: - Bootstrap Runtime
@@ -77,65 +243,88 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             }
 
             let ucc = WKUserContentController()
-            ucc.addScriptMessageHandler(self, contentWorld: .page, name: "parkNative")
+            ucc.addScriptMessageHandler(
+                WeakParkScriptMessageHandlerWithReply(self),
+                contentWorld: .page,
+                name: "parkNative"
+            )
 
             let cfg = WKWebViewConfiguration()
             cfg.userContentController = ucc
-            cfg.websiteDataStore = .default()
+            // Isolated non-persistent store: never shares cookies or storage with WKWebsiteDataStore.default()!
+            cfg.websiteDataStore = .nonPersistent()
 
             let wv = WKWebView(frame: .zero, configuration: cfg)
             wv.navigationDelegate = self
             self.webView = wv
 
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                self.navReadyContinuation = cont
-                wv.loadHTMLString("<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>", baseURL: URL(string: "https://park.local/"))
-            }
-
-            // Capture WebKit's genuine iOS User-Agent so native URLSession & WebView sheets share identical fingerprint
-            if let ua = try? await wv.evaluateJavaScript("navigator.userAgent") as? String, !ua.isEmpty {
-                let safariUA = ua.contains("Safari/") ? ua : (ua + " Version/26.0 Safari/604.1")
-                wv.customUserAgent = safariUA
-                await ParkNetwork.shared.setDefaultUserAgent(safariUA)
-            }
-
-            let bridgeShim = """
-            (function() {
-              async function callSwift(payload) {
-                const env = await window.webkit.messageHandlers.parkNative.postMessage(payload);
-                if (env && env.__parkBridgeError) {
-                  const err = new Error(env.message || '请求失败');
-                  err.code = env.code || 'NETWORK';
-                  if (env.url) err.url = env.url;
-                  if (env.status) err.status = env.status;
-                  throw err;
+            do {
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                    self.navReadyContinuation = cont
+                    self.navTimeoutTask?.cancel()
+                    self.navTimeoutTask = Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .seconds(15))
+                        self?.completeInitialNavigation(with: .failure(
+                            ParkPluginError(code: "TIMEOUT", message: "JS 沙箱初始化超时")
+                        ))
+                    }
+                    wv.loadHTMLString(
+                        "<!doctype html><html><head><meta charset=\"utf-8\"></head><body></body></html>",
+                        baseURL: URL(string: "https://park.local/")
+                    )
                 }
-                return env ? env.result : null;
-              }
-              window.Park = {
-                __native: {
-                  request(opts) {
-                    return callSwift({ action: 'request', opts: opts || {} });
-                  },
-                  crypto(op, args) {
-                    return callSwift({ action: 'crypto', op: String(op || ''), args: args || {} });
-                  },
-                  cookies(op, args) {
-                    return callSwift({ action: 'cookies', op: String(op || ''), args: args || {} });
-                  },
-                  persist(key, data, flush) {
-                    return callSwift({ action: 'persist', key: String(key || ''), data: data || {}, flush: !!flush });
-                  },
-                  log(key, level, message) {
-                    callSwift({ action: 'log', key: String(key || ''), level: String(level || 'info'), message: message || {} }).catch(() => {});
+
+                // Capture WebKit's genuine iOS User-Agent so native URLSession & WebView sheets share identical fingerprint
+                if let ua = try? await wv.evaluateJavaScript("navigator.userAgent") as? String, !ua.isEmpty {
+                    let safariUA = ua.contains("Safari/") ? ua : (ua + " Version/26.0 Safari/604.1")
+                    wv.customUserAgent = safariUA
+                    await ParkNetwork.shared.setDefaultUserAgent(safariUA)
+                }
+
+                let bridgeShim = """
+                (function() {
+                  async function callSwift(payload) {
+                    const env = await window.webkit.messageHandlers.parkNative.postMessage(payload);
+                    if (env && env.__parkBridgeError) {
+                      const err = new Error(env.message || '请求失败');
+                      err.code = env.code || 'NETWORK';
+                      if (env.url) err.url = env.url;
+                      if (env.status) err.status = env.status;
+                      throw err;
+                    }
+                    return env ? env.result : null;
                   }
-                }
-              };
-            })();
-            """
-            _ = try await wv.callAsyncJavaScript(bridgeShim, arguments: [:], in: nil, contentWorld: .page)
-            _ = try await wv.callAsyncJavaScript(runtimeCode, arguments: [:], in: nil, contentWorld: .page)
-            self.runtimeReady = true
+                  window.Park = {
+                    __native: {
+                      request(opts) {
+                        return callSwift({ action: 'request', opts: opts || {} });
+                      },
+                      chatRequest(opts) {
+                        return callSwift({ action: 'chatRequest', opts: opts || {} });
+                      },
+                      crypto(op, args) {
+                        return callSwift({ action: 'crypto', op: String(op || ''), args: args || {} });
+                      },
+                      cookies(op, args) {
+                        return callSwift({ action: 'cookies', op: String(op || ''), args: args || {} });
+                      },
+                      persist(key, data, flush) {
+                        return callSwift({ action: 'persist', key: String(key || ''), data: data || {}, flush: !!flush });
+                      },
+                      log(key, level, message) {
+                        callSwift({ action: 'log', key: String(key || ''), level: String(level || 'info'), message: message || {} }).catch(() => {});
+                      }
+                    }
+                  };
+                })();
+                """
+                _ = try await wv.callAsyncJavaScript(bridgeShim, arguments: [:], in: nil, contentWorld: .page)
+                _ = try await wv.callAsyncJavaScript(runtimeCode, arguments: [:], in: nil, contentWorld: .page)
+                self.runtimeReady = true
+            } catch {
+                self.teardownWebView()
+                throw error
+            }
         }
 
         self.bootTask = task
@@ -173,25 +362,69 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             }
 
             let sourceCode = try self.readSourceScript(fileName: entry.file, bundle: bundle)
-            let savedData = self.loadPersistedDictionary(in: self.stateRoot, key: entry.key)
-            let savedSettings = self.loadPersistedDictionary(in: self.settingsRoot, key: entry.key)
+            let savedData = await self.loadPersistedDictionaryAsync(in: self.stateRoot, key: entry.key)
+            let savedSettings = await self.loadPersistedDictionaryAsync(in: self.settingsRoot, key: entry.key)
 
-            let registerAndSetupJS = """
+            if let customUA = ParkJSON.string(savedSettings["siteUserAgent"]), !customUA.isEmpty {
+                await ParkNetwork.shared.setSourceUserAgent(customUA, for: entry.key)
+            }
+
+            // Phase 1: Register plugin definition and read declared domains BEFORE running `init()`
+            // so even requests triggered inside `def.init()` are governed by the site's domain allowlist.
+            let registerOnlyJS = """
             Park.__pending = null;
             (0, eval)(scriptCode);
             if (!Park.__pending || !Park.__pending.key) {
               throw new Error('插件未注册有效定义: ' + expectedKey);
             }
             const regKey = Park.__pending.key;
+            const preMf = Park.manifest(regKey);
+            return JSON.stringify({ regKey: regKey, manifest: preMf });
+            """
+
+            let rawPreJSON = try await wv.callAsyncJavaScript(
+                registerOnlyJS,
+                arguments: [
+                    "scriptCode": sourceCode,
+                    "expectedKey": entry.key,
+                ],
+                in: nil,
+                contentWorld: .page
+            )
+            guard let preStr = rawPreJSON as? String,
+                  let preData = preStr.data(using: .utf8),
+                  let preObj = try? JSONSerialization.jsonObject(with: preData) as? [String: Any],
+                  let regKey = ParkJSON.string(preObj["regKey"]),
+                  let preDict = preObj["manifest"] as? [String: Any] else {
+                throw ParkPluginError(code: "PARSE", message: "站点注册解析失败: \(entry.name)")
+            }
+
+            let preManifest = ParkSourceManifest(dict: preDict)
+            await ParkNetwork.shared.registerSourcePolicy(
+                for: regKey,
+                requestDomains: preManifest.allowedRequestDomains,
+                cookieDomains: preManifest.allowedCookieDomains,
+                chatDomains: preManifest.chatDomains
+            )
+            if regKey != entry.key {
+                await ParkNetwork.shared.registerSourcePolicy(
+                    for: entry.key,
+                    requestDomains: preManifest.allowedRequestDomains,
+                    cookieDomains: preManifest.allowedCookieDomains,
+                    chatDomains: preManifest.chatDomains
+                )
+            }
+
+            // Phase 2: Run `Park.setup(regKey, { data, settings })`
+            let setupJS = """
             const mf = await Park.setup(regKey, { data: initialData || {}, settings: initialSettings || {} });
             return JSON.stringify(mf);
             """
 
             let rawJSON = try await wv.callAsyncJavaScript(
-                registerAndSetupJS,
+                setupJS,
                 arguments: [
-                    "scriptCode": sourceCode,
-                    "expectedKey": entry.key,
+                    "regKey": regKey,
                     "initialData": savedData,
                     "initialSettings": savedSettings,
                 ],
@@ -204,7 +437,16 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 throw ParkPluginError(code: "PARSE", message: "站点清单解析失败: \(entry.name)")
             }
             let manifest = ParkSourceManifest(dict: dict)
+            await ParkNetwork.shared.registerSourcePolicy(
+                for: manifest.key,
+                requestDomains: manifest.allowedRequestDomains,
+                cookieDomains: manifest.allowedCookieDomains,
+                chatDomains: manifest.chatDomains
+            )
             self.loadedManifests[entry.key] = manifest
+            if manifest.key != entry.key {
+                self.loadedManifests[manifest.key] = manifest
+            }
             return manifest
         }
 
@@ -280,85 +522,155 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     // MARK: - Site Settings Update & Reload
 
     func loadSourceSettings(for sourceKey: String) -> [String: Any] {
-        loadPersistedDictionary(in: settingsRoot, key: sourceKey)
+        loadPersistedDictionarySync(in: settingsRoot, key: sourceKey)
     }
 
+    /// Persists settings with file protection and synchronizes live plugin state via `Park.updateSettings(key, settings)`.
     func updateSourceSettings(_ settings: [String: Any], for entry: ParkIndexEntry) async throws {
-        savePersistedDictionary(settings, in: settingsRoot, key: entry.key)
-        if loadedManifests[entry.key] != nil, let wv = webView {
-            let settingsData = try JSONSerialization.data(withJSONObject: settings)
-            let settingsJSON = String(decoding: settingsData, as: UTF8.self)
-            let savedData = loadPersistedDictionary(in: stateRoot, key: entry.key)
-            let js = """
-            const src = Park.__sources && Park.__sources.get(sourceKey);
-            if (src) {
-              const nextSettings = JSON.parse(settingsJson);
-              for (const s of (src.def.settings || [])) {
-                src.config[s.key] = nextSettings[s.key] !== undefined ? nextSettings[s.key] : s.default;
-              }
-              if (typeof src.def.onSettingsChanged === 'function') {
-                await src.def.onSettingsChanged.call(src.ctx);
-              }
-            }
-            return true;
-            """
-            _ = try? await wv.callAsyncJavaScript(
-                js,
-                arguments: ["sourceKey": entry.key, "settingsJson": settingsJSON, "savedData": savedData],
+        guard JSONSerialization.isValidJSONObject(settings) else {
+            throw ParkPluginError(code: "CONFIG", message: "站点设置格式无效", sourceKey: entry.key)
+        }
+        let settingsData = try JSONSerialization.data(withJSONObject: settings)
+        let settingsJSON = String(decoding: settingsData, as: UTF8.self)
+        let targetURL = fileURL(in: settingsRoot, key: entry.key)
+        await persistence.save(data: settingsData, to: targetURL)
+
+        if let customUA = ParkJSON.string(settings["siteUserAgent"]), !customUA.isEmpty {
+            await ParkNetwork.shared.setSourceUserAgent(customUA, for: entry.key)
+        }
+
+        if let mf = loadedManifests[entry.key], let wv = webView {
+            let applied = try await wv.callAsyncJavaScript(
+                Self.updateSettingsJavaScript,
+                arguments: [
+                    "sourceKey": mf.key,
+                    "settingsJson": settingsJSON,
+                ],
                 in: nil,
                 contentWorld: .page
-            )
+            ) as? Bool
+            if applied != true {
+                throw ParkPluginError(code: "CONFIG", message: "运行时未能应用站点设置", sourceKey: entry.key)
+            }
         }
     }
 
-    /// Hot-updates non-Tavern official plugins directly from `twobirdsfly/Hentai-Park` on GitHub.
-    func hotUpdateSourcesFromGitHub() async throws -> Int {
+    // MARK: - Hardened Plugin Hot-Update (Disabled by Default; Explicit Confirmation + Path/Integrity Guards)
+
+    /// Remote GitHub hot-updates are **disabled by default** to prevent unsigned remote code execution.
+    /// Callers must pass `userConfirmed: true` after explicit user confirmation; every downloaded entry
+    /// is validated against the filename whitelist, path-traversal boundary, Tavern exclusion, and optional
+    /// pinned SHA-256 digest map before being stored with recorded checksums.
+    func hotUpdateSourcesFromGitHub(
+        userConfirmed: Bool = false,
+        expectedDigests: [String: String]? = nil
+    ) async throws -> Int {
+        guard userConfirmed else {
+            throw ParkPluginError(
+                code: "BLOCKED",
+                message: "默认锁定内置安全插件源，已禁用未签名远程脚本自动热更新；如需手动同步请在站点管理中显式确认"
+            )
+        }
+
         let baseRaw = "https://raw.githubusercontent.com/twobirdsfly/Hentai-Park/main/assets/sources"
         guard let idxURL = URL(string: "\(baseRaw)/index.json") else {
             throw ParkPluginError(code: "CONFIG", message: "更新源地址无效")
         }
-        let (idxData, idxRes) = try await URLSession.shared.data(from: idxURL)
+        try ParkNetworkSecurity.validatePublicURL(idxURL)
+
+        let (idxData, idxRes) = try await hotUpdateSession.data(from: idxURL)
         if let http = idxRes as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw ParkPluginError(code: "HTTP", message: "拉取官方插件清单失败 (HTTP \(http.statusCode))")
         }
-        var indexObj = try JSONDecoder().decode(ParkSourcesIndexFile.self, from: idxData)
-        // Always strip tavern sources even on remote hot-updates!
-        indexObj.sources.removeAll { $0.isTavern }
+        guard !idxData.isEmpty, idxData.count <= Self.maxHotScriptBytes else {
+            throw ParkPluginError(code: "PARSE", message: "插件清单体积异常")
+        }
 
-        let currentByKey = Dictionary(uniqueKeysWithValues: loadCatalogIndex().map { ($0.key, $0) })
+        var indexObj = try JSONDecoder().decode(ParkSourcesIndexFile.self, from: idxData)
+        // Always strip tavern sources and any entry with invalid/traversal filenames!
+        indexObj.sources.removeAll { $0.isTavern }
+        for remoteEntry in indexObj.sources {
+            _ = try Self.validatedHotSourceFileURL(fileName: remoteEntry.file, in: hotSourcesRoot)
+        }
+
+        let bundledWhitelist = Set(loadBundledCatalogIndex().map(\.file))
+        let currentByKey = Dictionary(loadCatalogIndex().map { ($0.key, $0) }, uniquingKeysWith: { _, latest in latest })
+        var checksums = loadVerifiedHotChecksums()
         var updatedCount = 0
 
         for remoteEntry in indexObj.sources {
+            // Only allow updating filenames within our strict whitelist when bundled catalog exists.
+            if !bundledWhitelist.isEmpty && !bundledWhitelist.contains(remoteEntry.file) {
+                continue
+            }
+            let targetFile = try Self.validatedHotSourceFileURL(fileName: remoteEntry.file, in: hotSourcesRoot)
+
             let needsDownload: Bool
-            if let existing = currentByKey[remoteEntry.key], existing.version == remoteEntry.version {
+            if let existing = currentByKey[remoteEntry.key],
+               existing.version == remoteEntry.version,
+               FileManager.default.fileExists(atPath: targetFile.path),
+               let existingHash = checksums[remoteEntry.file],
+               let existingData = try? Data(contentsOf: targetFile),
+               Self.verifyScriptIntegrity(existingData, expectedSHA256: existingHash) {
                 needsDownload = false
             } else {
                 needsDownload = true
             }
             guard needsDownload else { continue }
-            guard let jsURL = URL(string: "\(baseRaw)/\(remoteEntry.file)") else { continue }
-            if let (jsData, jsRes) = try? await URLSession.shared.data(from: jsURL),
-               let http = jsRes as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-               !jsData.isEmpty {
-                let targetFile = hotSourcesRoot.appendingPathComponent(remoteEntry.file)
-                try? jsData.write(to: targetFile, options: .atomic)
-                loadedManifests.removeValue(forKey: remoteEntry.key)
-                updatedCount += 1
+
+            guard let encodedFile = remoteEntry.file.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+                  let jsURL = URL(string: "\(baseRaw)/\(encodedFile)") else {
+                continue
             }
+            try ParkNetworkSecurity.validatePublicURL(jsURL)
+
+            guard let (jsData, jsRes) = try? await hotUpdateSession.data(from: jsURL),
+                  let http = jsRes as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                  !jsData.isEmpty, jsData.count <= Self.maxHotScriptBytes else {
+                continue
+            }
+
+            if let expectedDigests {
+                guard let pinned = expectedDigests[remoteEntry.file],
+                      Self.verifyScriptIntegrity(jsData, expectedSHA256: pinned) else {
+                    throw ParkPluginError(
+                        code: "BLOCKED",
+                        message: "插件脚本 SHA-256 完整性校验失败: \(remoteEntry.file)"
+                    )
+                }
+            }
+
+            guard let jsText = String(data: jsData, encoding: .utf8),
+                  jsText.contains("Park.register(") else {
+                continue
+            }
+
+            try ParkStorageProtection.writeProtected(jsData, to: targetFile)
+            checksums[remoteEntry.file] = ParkCrypto.sha256Hex(jsData)
+            loadedManifests.removeValue(forKey: remoteEntry.key)
+            updatedCount += 1
         }
 
         let filteredData = try JSONEncoder().encode(indexObj)
-        try filteredData.write(to: hotSourcesRoot.appendingPathComponent("sources_index.json"), options: .atomic)
+        let hotIndexURL = hotSourcesRoot.appendingPathComponent(Self.hotIndexFileName)
+        try ParkStorageProtection.writeProtected(filteredData, to: hotIndexURL)
+        checksums[Self.hotIndexFileName] = ParkCrypto.sha256Hex(filteredData)
+
+        let checksumData = try JSONEncoder().encode(checksums)
+        try ParkStorageProtection.writeProtected(
+            checksumData,
+            to: hotSourcesRoot.appendingPathComponent(Self.hotChecksumsFileName)
+        )
+        UserDefaults.standard.set(true, forKey: Self.hotUpdateEnabledDefaultsKey)
         return updatedCount
     }
 
     func resetHotUpdatedSources() {
+        UserDefaults.standard.set(false, forKey: Self.hotUpdateEnabledDefaultsKey)
         try? FileManager.default.removeItem(at: hotSourcesRoot)
-        try? FileManager.default.createDirectory(at: hotSourcesRoot, withIntermediateDirectories: true)
+        ParkStorageProtection.ensureProtectedDirectory(hotSourcesRoot)
         loadedManifests.removeAll()
-        webView?.stopLoading()
-        webView = nil
-        runtimeReady = false
+        teardownWebView()
     }
 
     // MARK: - WKScriptMessageHandlerWithReply (`Park.__native`)
@@ -377,25 +689,43 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         switch action {
         case "crypto":
             let op = (body["op"] as? String) ?? ""
-            let args = (body["args"] as? [String: Any]) ?? [:]
-            do {
-                let out = try ParkCrypto.execute(op: op, args: args)
-                replyHandler(["result": out], nil)
-            } catch {
-                replyHandler([
-                    "__parkBridgeError": true,
-                    "code": "CONFIG",
-                    "message": error.localizedDescription,
-                ], nil)
+            let argsBox = ParkUncheckedSendable(value: (body["args"] as? [String: Any]) ?? [:])
+            Task { @MainActor in
+                do {
+                    let result = try await Task.detached(priority: .userInitiated) {
+                        try ParkCrypto.executeTyped(op: op, args: argsBox.value)
+                    }.value
+                    replyHandler(["result": result.jsValue], nil)
+                } catch {
+                    replyHandler([
+                        "__parkBridgeError": true,
+                        "code": "CONFIG",
+                        "message": error.localizedDescription,
+                    ], nil)
+                }
             }
 
         case "persist":
             let key = (body["key"] as? String) ?? ""
-            let data = (body["data"] as? [String: Any]) ?? [:]
-            if !key.isEmpty {
-                savePersistedDictionary(data, in: stateRoot, key: key)
+            let flush = (body["flush"] as? Bool) ?? false
+            let dataBox = ParkUncheckedSendable(value: (body["data"] as? [String: Any]) ?? [:])
+            if key.isEmpty {
+                replyHandler(["result": true], nil)
+                return
             }
-            replyHandler(["result": true], nil)
+            let targetURL = fileURL(in: stateRoot, key: key)
+            let store = persistence
+            if flush {
+                Task { @MainActor in
+                    await store.saveDictionaryBox(dataBox, to: targetURL)
+                    replyHandler(["result": true], nil)
+                }
+            } else {
+                Task.detached(priority: .utility) {
+                    await store.saveDictionaryBox(dataBox, to: targetURL)
+                }
+                replyHandler(["result": true], nil)
+            }
 
         case "log":
             replyHandler(["result": true], nil)
@@ -428,12 +758,13 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 }
             }
 
-        case "request":
+        case "request", "chatRequest":
             let opts = (body["opts"] as? [String: Any]) ?? [:]
             let req = ParkNativeHTTPRequest(opts: opts)
+            let isChat = (action == "chatRequest")
             Task { @MainActor in
                 do {
-                    let res = try await ParkNetwork.shared.performJSRequest(req)
+                    let res = try await ParkNetwork.shared.performJSRequest(req, isChatRequest: isChat)
                     replyHandler(["result": res.toJSDictionary()], nil)
                 } catch let pErr as ParkPluginError {
                     replyHandler([
@@ -459,37 +790,101 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
 
     // MARK: - WKNavigationDelegate
 
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction
+    ) async -> WKNavigationActionPolicy {
+        guard let url = navigationAction.request.url else { return .cancel }
+        if url.absoluteString == "about:blank" || url.host?.lowercased() == "park.local" {
+            return .allow
+        }
+        return .cancel
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        navReadyContinuation?.resume()
-        navReadyContinuation = nil
+        completeInitialNavigation(with: .success(()))
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        navReadyContinuation?.resume()
-        navReadyContinuation = nil
+        completeInitialNavigation(with: .failure(error))
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        completeInitialNavigation(with: .failure(error))
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        loadedManifests.removeAll()
+        teardownWebView()
     }
 
     // MARK: - Helpers
 
+    private func completeInitialNavigation(with result: Result<Void, Error>) {
+        navTimeoutTask?.cancel()
+        navTimeoutTask = nil
+        guard let cont = navReadyContinuation else { return }
+        navReadyContinuation = nil
+        switch result {
+        case .success:
+            cont.resume()
+        case .failure(let error):
+            cont.resume(throwing: error)
+        }
+    }
+
+    private func teardownWebView() {
+        navTimeoutTask?.cancel()
+        navTimeoutTask = nil
+        if let pending = navReadyContinuation {
+            navReadyContinuation = nil
+            pending.resume(throwing: CancellationError())
+        }
+        if let wv = webView {
+            wv.navigationDelegate = nil
+            wv.configuration.userContentController.removeScriptMessageHandler(forName: "parkNative", contentWorld: .page)
+            wv.stopLoading()
+        }
+        webView = nil
+        runtimeReady = false
+    }
+
+    private func loadVerifiedHotChecksums() -> [String: String] {
+        let url = hotSourcesRoot.appendingPathComponent(Self.hotChecksumsFileName)
+        guard let data = try? Data(contentsOf: url),
+              let map = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return map
+    }
+
     private func readSourceScript(fileName: String, bundle: Bundle) throws -> String {
-        let safeFile = URL(fileURLWithPath: fileName).lastPathComponent
-        let hotCandidate = hotSourcesRoot.appendingPathComponent(safeFile)
-        if FileManager.default.fileExists(atPath: hotCandidate.path),
-           let hotStr = try? String(contentsOf: hotCandidate, encoding: .utf8),
+        guard Self.isValidPluginScriptFileName(fileName) else {
+            throw ParkPluginError(code: "BLOCKED", message: "拒绝加载非法插件文件名: \(fileName)")
+        }
+
+        // Only load from `hot_sources` when user explicitly confirmed hot-updates AND SHA-256 checksum verifies.
+        if isHotUpdateActive,
+           let hotCandidate = try? Self.validatedHotSourceFileURL(fileName: fileName, in: hotSourcesRoot),
+           FileManager.default.fileExists(atPath: hotCandidate.path),
+           let expectedHash = loadVerifiedHotChecksums()[fileName],
+           let hotData = try? Data(contentsOf: hotCandidate),
+           Self.verifyScriptIntegrity(hotData, expectedSHA256: expectedHash),
+           let hotStr = String(data: hotData, encoding: .utf8),
            !hotStr.isEmpty {
             return hotStr
         }
 
-        let baseName = (safeFile as NSString).deletingPathExtension
+        let baseName = (fileName as NSString).deletingPathExtension
         let candidates: [URL?] = [
             bundle.url(forResource: "Park", withExtension: nil)?
                 .appendingPathComponent("sources", isDirectory: true)
-                .appendingPathComponent(safeFile),
+                .appendingPathComponent(fileName),
             bundle.url(forResource: baseName, withExtension: "js"),
         ]
         guard let url = candidates.compactMap({ $0 }).first(where: { FileManager.default.fileExists(atPath: $0.path) }),
               let content = try? String(contentsOf: url, encoding: .utf8) else {
-            throw ParkPluginError(code: "NOT_FOUND", message: "找不到站点插件脚本: \(safeFile)")
+            throw ParkPluginError(code: "NOT_FOUND", message: "找不到站点插件脚本: \(fileName)")
         }
         return content
     }
@@ -499,7 +894,7 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         return dir.appendingPathComponent("\(safe).json")
     }
 
-    private func loadPersistedDictionary(in dir: URL, key: String) -> [String: Any] {
+    private func loadPersistedDictionarySync(in dir: URL, key: String) -> [String: Any] {
         let url = fileURL(in: dir, key: key)
         guard let data = try? Data(contentsOf: url),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -508,9 +903,12 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
         return dict
     }
 
-    private func savePersistedDictionary(_ dict: [String: Any], in dir: URL, key: String) {
-        guard JSONSerialization.isValidJSONObject(dict),
-              let data = try? JSONSerialization.data(withJSONObject: dict) else { return }
-        try? data.write(to: fileURL(in: dir, key: key), options: .atomic)
+    private func loadPersistedDictionaryAsync(in dir: URL, key: String) async -> [String: Any] {
+        let url = fileURL(in: dir, key: key)
+        guard let data = await persistence.load(from: url),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        return dict
     }
 }

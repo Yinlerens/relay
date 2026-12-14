@@ -111,7 +111,8 @@ private struct ParkInteractiveWebViewRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
-        cfg.websiteDataStore = .default()
+        // Per-site isolated WKWebsiteDataStore: prevents cross-site and cross-module cookie pollution.
+        cfg.websiteDataStore = ParkNetwork.websiteDataStore(for: sourceKey)
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
 
@@ -119,24 +120,37 @@ private struct ParkInteractiveWebViewRepresentable: UIViewRepresentable {
         wv.navigationDelegate = context.coordinator
         wv.allowsBackForwardNavigationGestures = true
 
+        let coordinator = context.coordinator
+        let targetSourceKey = sourceKey
+        let targetURLString = initialURLString
         Task { @MainActor in
-            await ParkNetwork.shared.prepareWebKitCookies(for: sourceKey)
-            let ua = await ParkNetwork.shared.effectiveUserAgent(for: sourceKey)
+            await ParkNetwork.shared.prepareWebKitCookies(for: targetSourceKey)
+            let ua = await ParkNetwork.shared.effectiveUserAgent(for: targetSourceKey)
             wv.customUserAgent = ua
-            if let url = URL(string: initialURLString) {
+            if let url = URL(string: targetURLString),
+               (try? ParkNetworkSecurity.validatePublicURL(url, sourceKey: targetSourceKey)) != nil {
                 wv.load(URLRequest(url: url))
+            } else {
+                coordinator.parent.isLoading = false
             }
         }
         return wv
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        context.coordinator.parent = self
         if context.coordinator.lastReloadToken != reloadToken {
             context.coordinator.lastReloadToken = reloadToken
             webView.reload()
         }
     }
 
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.navigationDelegate = nil
+        uiView.stopLoading()
+    }
+
+    @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate {
         var parent: ParkInteractiveWebViewRepresentable
         var lastReloadToken: Int
@@ -144,6 +158,20 @@ private struct ParkInteractiveWebViewRepresentable: UIViewRepresentable {
         init(parent: ParkInteractiveWebViewRepresentable) {
             self.parent = parent
             self.lastReloadToken = parent.reloadToken
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction
+        ) async -> WKNavigationActionPolicy {
+            guard let url = navigationAction.request.url else { return .cancel }
+            if url.absoluteString == "about:blank" {
+                return .allow
+            }
+            if (try? ParkNetworkSecurity.validatePublicURL(url, sourceKey: parent.sourceKey)) != nil {
+                return .allow
+            }
+            return .cancel
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -180,6 +208,7 @@ struct ParkSiteManagerSheet: View {
     @State private var cookieImportEntry: ParkIndexEntry?
     @State private var rawCookieInput: String = ""
     @State private var webLoginRequest: ParkWebSheetRequest?
+    @State private var showHotUpdateConfirmAlert = false
 
     var body: some View {
         @Bindable var bindablePark = parkStore
@@ -201,12 +230,22 @@ struct ParkSiteManagerSheet: View {
                     }
                 }
 
-                Section("本地插件引擎（已剔除酒馆源 · 共 \(parkStore.allSources.count) 站）") {
+                Section {
+                    HStack {
+                        Label(
+                            ParkJSRuntime.shared.isHotUpdateActive ? "已启用手动热更新源" : "已锁定内置安全源（默认）",
+                            systemImage: ParkJSRuntime.shared.isHotUpdateActive ? "exclamationmark.shield" : "checkmark.shield.fill"
+                        )
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(ParkJSRuntime.shared.isHotUpdateActive ? ParkTheme.accentGold : Palette.success)
+                        Spacer()
+                    }
+
                     Button {
-                        Task { await parkStore.hotUpdatePlugins() }
+                        showHotUpdateConfirmAlert = true
                     } label: {
                         HStack {
-                            Label("从官方仓库在线热更新插件", systemImage: "arrow.triangle.2.circlepath.icloud")
+                            Label("手动从官方仓库热更新插件…", systemImage: "arrow.triangle.2.circlepath.icloud")
                             Spacer()
                             if parkStore.isUpdatingPlugins {
                                 ProgressView().controlSize(.small)
@@ -214,6 +253,14 @@ struct ParkSiteManagerSheet: View {
                         }
                     }
                     .disabled(parkStore.isUpdatingPlugins)
+
+                    if ParkJSRuntime.shared.isHotUpdateActive {
+                        Button(role: .destructive) {
+                            parkStore.resetToBundledPlugins()
+                        } label: {
+                            Label("还原并锁定内置安全插件源", systemImage: "arrow.uturn.backward.circle")
+                        }
+                    }
 
                     Button(role: .destructive) {
                         Task {
@@ -223,6 +270,10 @@ struct ParkSiteManagerSheet: View {
                     } label: {
                         Label("清理搜索图片磁盘缓存", systemImage: "trash")
                     }
+                } header: {
+                    Text("本地插件引擎（已剔除酒馆源 · 共 \(parkStore.allSources.count) 站）")
+                } footer: {
+                    Text("默认仅执行随应用内置的插件脚本，禁用未签名远程脚本自动拉取；每个站点使用独立 Cookie 沙箱与 Keychain 存储。")
                 }
 
                 Section("站点开关、网页登录与 Cookie 导入") {
@@ -293,6 +344,17 @@ struct ParkSiteManagerSheet: View {
                 ParkSiteWebSheet(request: req) {
                     parkStore.reloadCurrentFeed()
                 }
+            }
+            .alert(
+                "确认手动热更新远程插件？",
+                isPresented: $showHotUpdateConfirmAlert
+            ) {
+                Button("确认拉取并校验", role: .destructive) {
+                    Task { await parkStore.hotUpdatePlugins(userConfirmed: true) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将从 GitHub 官方仓库拉取第三方未签名 JS 插件脚本，并执行白名单文件名、路径边界与 SHA-256 记录校验。你可随时还原并锁定为内置插件源。")
             }
             .alert(
                 "导入 \(cookieImportEntry?.name ?? "") Cookie",

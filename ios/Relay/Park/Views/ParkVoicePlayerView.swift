@@ -3,6 +3,28 @@ import MediaPlayer
 import Observation
 import SwiftUI
 
+private final class ParkVoiceRedirectGuardDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              (try? ParkNetworkSecurity.validatePublicURL(nextURL)) != nil else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
+private struct ParkRemoteCommandRegistration: @unchecked Sendable {
+    let command: MPRemoteCommand
+    let token: Any
+}
+
 @MainActor
 @Observable
 private final class ParkVoiceAudioEngine {
@@ -20,14 +42,28 @@ private final class ParkVoiceAudioEngine {
     private var endObserver: NSObjectProtocol?
     private var playlist: [ParkVoiceNode] = []
     private var onNextTrackCallback: ((ParkVoiceNode) -> Void)?
+    nonisolated(unsafe) private var remoteCommandRegistrations: [ParkRemoteCommandRegistration] = []
 
     init() {
         configureAudioSessionAndRemoteCommands()
     }
 
+    deinit {
+        let remaining = remoteCommandRegistrations
+        if !remaining.isEmpty {
+            Task { @MainActor in
+                for reg in remaining {
+                    reg.command.removeTarget(reg.token)
+                }
+            }
+        }
+    }
+
     private func configureAudioSessionAndRemoteCommands() {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothA2DP])
         try? AVAudioSession.sharedInstance().setActive(true)
+
+        guard remoteCommandRegistrations.isEmpty else { return }
 
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.isEnabled = true
@@ -35,22 +71,36 @@ private final class ParkVoiceAudioEngine {
         center.nextTrackCommand.isEnabled = true
         center.previousTrackCommand.isEnabled = true
 
-        center.playCommand.addTarget { [weak self] _ in
+        let playToken = center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.resume() }
             return .success
         }
-        center.pauseCommand.addTarget { [weak self] _ in
+        let pauseToken = center.pauseCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.pause() }
             return .success
         }
-        center.nextTrackCommand.addTarget { [weak self] _ in
+        let nextToken = center.nextTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.skipTrack(delta: 1) }
             return .success
         }
-        center.previousTrackCommand.addTarget { [weak self] _ in
+        let prevToken = center.previousTrackCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.skipTrack(delta: -1) }
             return .success
         }
+
+        remoteCommandRegistrations = [
+            ParkRemoteCommandRegistration(command: center.playCommand, token: playToken),
+            ParkRemoteCommandRegistration(command: center.pauseCommand, token: pauseToken),
+            ParkRemoteCommandRegistration(command: center.nextTrackCommand, token: nextToken),
+            ParkRemoteCommandRegistration(command: center.previousTrackCommand, token: prevToken),
+        ]
+    }
+
+    private func teardownRemoteCommands() {
+        for reg in remoteCommandRegistrations {
+            reg.command.removeTarget(reg.token)
+        }
+        remoteCommandRegistrations.removeAll()
     }
 
     func play(
@@ -63,6 +113,7 @@ private final class ParkVoiceAudioEngine {
         onSwitchTrack: @escaping (ParkVoiceNode) -> Void
     ) {
         cleanup()
+        configureAudioSessionAndRemoteCommands()
         currentTrack = track
         playlist = siblings.filter(\.isPlayable)
         cues = subtitleCues
@@ -133,6 +184,9 @@ private final class ParkVoiceAudioEngine {
         player.pause()
         isPlaying = false
         cleanup()
+        teardownRemoteCommands()
+        onNextTrackCallback = nil
+        player.replaceCurrentItem(with: nil)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
@@ -182,6 +236,17 @@ struct ParkVoicePlayerView: View {
     @State private var scriptPreviewText: String?
     @State private var scriptPreviewTitle: String = ""
     @State private var videoNodeLaunch: ParkVideoLaunchContext?
+    @State private var isScrubbing = false
+    @State private var scrubSeconds: Double = 0
+    @State private var audioLoadTask: Task<Void, Never>?
+
+    private static let textFetchSession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieAcceptPolicy = .never
+        cfg.timeoutIntervalForRequest = 18
+        return URLSession(configuration: cfg, delegate: ParkVoiceRedirectGuardDelegate(), delegateQueue: nil)
+    }()
 
     var body: some View {
         NavigationStack {
@@ -351,8 +416,10 @@ struct ParkVoicePlayerView: View {
                 }
             }
             .onDisappear {
-                // Stop when sheet dismissed unless user wants PiP; clean stop avoids orphan background tracks
+                audioLoadTask?.cancel()
+                audioLoadTask = nil
                 engine.stopAll()
+                parkStore.flushPendingLibrarySaves()
             }
         }
     }
@@ -376,18 +443,28 @@ struct ParkVoicePlayerView: View {
             }
 
             if engine.durationSeconds > 0 {
+                let displaySeconds = isScrubbing ? scrubSeconds : engine.currentSeconds
                 Slider(
                     value: Binding(
-                        get: { engine.currentSeconds },
-                        set: { engine.seek(to: $0) }
+                        get: { displaySeconds },
+                        set: { newValue in
+                            isScrubbing = true
+                            scrubSeconds = newValue
+                        }
                     ),
-                    in: 0...max(1, engine.durationSeconds)
+                    in: 0...max(1, engine.durationSeconds),
+                    onEditingChanged: { editing in
+                        if !editing {
+                            engine.seek(to: scrubSeconds)
+                            isScrubbing = false
+                        }
+                    }
                 )
                 .tint(ParkTheme.tint)
             }
 
             HStack(spacing: 28) {
-                Text(ParkWorkItem.formatDuration(Int(engine.currentSeconds)))
+                Text(ParkWorkItem.formatDuration(Int(isScrubbing ? scrubSeconds : engine.currentSeconds)))
                     .font(RelayFont.mono(11.5))
                     .foregroundStyle(Palette.textSecondary)
 
@@ -474,7 +551,8 @@ struct ParkVoicePlayerView: View {
             folderStack.append((node.id, node.name))
             Task { await loadFolder(id: node.id) }
         case "audio":
-            Task { await startAudioTrack(node: node) }
+            audioLoadTask?.cancel()
+            audioLoadTask = Task { await startAudioTrack(node: node) }
         case "video":
             engine.pause()
             videoNodeLaunch = ParkVideoLaunchContext(episodeId: node.id, title: node.name)
@@ -505,6 +583,7 @@ struct ParkVoicePlayerView: View {
                 )
             }
             guard let url = URL(string: streamURLString) else { return }
+            try ParkNetworkSecurity.validatePublicURL(url, sourceKey: workDetail.item.sourceKey)
             if let hp = ParkJSRuntime.shared.cachedManifest(for: workDetail.item.sourceKey)?.homepage {
                 if headers["Referer"] == nil { headers["Referer"] = hp }
             }
@@ -512,6 +591,7 @@ struct ParkVoicePlayerView: View {
 
             // Auto-discover matching sibling LRC / VTT / SRT subtitle
             let cues = await loadMatchingSubtitleCues(for: node)
+            guard !Task.isCancelled else { return }
             let currentSiblings = nodes
 
             engine.play(
@@ -522,7 +602,8 @@ struct ParkVoicePlayerView: View {
                 siblings: currentSiblings,
                 subtitleCues: cues
             ) { nextNode in
-                Task { await startAudioTrack(node: nextNode) }
+                audioLoadTask?.cancel()
+                audioLoadTask = Task { await startAudioTrack(node: nextNode) }
             }
 
             parkStore.recordProgress(
@@ -562,11 +643,12 @@ struct ParkVoicePlayerView: View {
                   workId: workDetail.item.workId,
                   nodeId: firstSubId
               ),
-              let subURL = URL(string: subURLStr) else {
+              let subURL = URL(string: subURLStr),
+              (try? ParkNetworkSecurity.validatePublicURL(subURL, sourceKey: workDetail.item.sourceKey)) != nil else {
             return []
         }
 
-        if let (data, _) = try? await URLSession.shared.data(from: subURL) {
+        if let (data, _) = try? await Self.textFetchSession.data(from: subURL) {
             let text = ParkNetwork.decodeHTTPText(data: data, response: nil)
             return ParkSubtitleParser.parse(text)
         }
@@ -580,7 +662,8 @@ struct ParkVoicePlayerView: View {
             nodeId: node.id
         ),
         let url = URL(string: urlStr),
-        let (data, _) = try? await URLSession.shared.data(from: url) else {
+        (try? ParkNetworkSecurity.validatePublicURL(url, sourceKey: workDetail.item.sourceKey)) != nil,
+        let (data, _) = try? await Self.textFetchSession.data(from: url) else {
             parkStore.onBanner?("读取台本失败", true)
             return
         }

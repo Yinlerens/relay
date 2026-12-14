@@ -93,8 +93,8 @@ struct ParkNovelReaderView: View {
             } else if let content = chapterContent {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        VStack(alignment: .leading, spacing: CGFloat(parkStore.novelLineSpacing + 8)) {
-                            Color.clear.frame(height: showControls ? 54 : 12).id("chapter-top")
+                        LazyVStack(alignment: .leading, spacing: CGFloat(parkStore.novelLineSpacing + 8)) {
+                            Color.clear.frame(height: 16).id("chapter-top")
 
                             Text(content.title.isEmpty ? currentChapter.title : content.title)
                                 .font(.system(
@@ -195,6 +195,9 @@ struct ParkNovelReaderView: View {
         }
         .task(id: currentChapter.id) {
             await loadCurrentChapter()
+        }
+        .onDisappear {
+            parkStore.flushPendingLibrarySaves()
         }
     }
 

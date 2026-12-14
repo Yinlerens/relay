@@ -277,6 +277,7 @@ struct ParkAccountSpec: Hashable, Sendable {
     var hint: String?
     var required: Bool
     var loginUrl: String?
+    var loginDomains: [String]
     var cookieUrl: String?
     var requiredCookies: [String]
     var fields: [ParkAccountField]
@@ -288,6 +289,7 @@ struct ParkAccountSpec: Hashable, Sendable {
         self.hint = ParkJSON.string(dict["hint"])
         self.required = (dict["required"] as? Bool) ?? false
         self.loginUrl = ParkJSON.string(dict["loginUrl"])
+        self.loginDomains = ((dict["loginDomains"] as? [Any]) ?? []).compactMap { ParkJSON.string($0) }
         self.cookieUrl = ParkJSON.string(dict["cookieUrl"])
         self.requiredCookies = ((dict["requiredCookies"] as? [Any]) ?? []).compactMap { ParkJSON.string($0) }
         self.fields = ((dict["fields"] as? [[String: Any]]) ?? []).compactMap { ParkAccountField(dict: $0) }
@@ -355,6 +357,9 @@ struct ParkSourceManifest: Identifiable, Sendable {
     var description: String?
     var homepage: String?
     var domains: [String]
+    var networkOrigin: String?
+    var chatDomains: [String]
+    var mediaReferrerDomains: [String]
     var linkPatterns: [String]
     var idPattern: String?
     var idExample: String?
@@ -374,6 +379,65 @@ struct ParkSourceManifest: Identifiable, Sendable {
     var reverseSearchCategory: String?
 
     var id: String { key }
+
+    /// All host/domain patterns this plugin is authorized to send native HTTP requests to.
+    var allowedRequestDomains: [String] {
+        var result: [String] = []
+        func appendNormalized(_ raw: String?) {
+            guard let raw else { return }
+            var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !cleaned.isEmpty else { return }
+            if cleaned.hasPrefix("*.") {
+                cleaned = String(cleaned.dropFirst(2))
+            }
+            if let colon = cleaned.firstIndex(of: ":"), !cleaned.contains("]") {
+                cleaned = String(cleaned[..<colon])
+            }
+            cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !cleaned.isEmpty, !result.contains(cleaned) else { return }
+            result.append(cleaned)
+        }
+        func appendURLHost(_ rawURL: String?) {
+            guard let rawURL, let url = URL(string: rawURL), let host = url.host else { return }
+            appendNormalized(host)
+        }
+
+        for d in domains { appendNormalized(d) }
+        appendURLHost(homepage)
+        appendURLHost(networkOrigin)
+        appendURLHost(account?.loginUrl)
+        appendURLHost(account?.cookieUrl)
+        for d in account?.loginDomains ?? [] { appendNormalized(d) }
+        for d in chatDomains { appendNormalized(d) }
+        for d in mediaReferrerDomains { appendNormalized(d) }
+        return result
+    }
+
+    /// Strict host/domain list authorized to share or import site cookies.
+    var allowedCookieDomains: [String] {
+        var result: [String] = []
+        func appendNormalized(_ raw: String?) {
+            guard let raw else { return }
+            let cleaned = raw
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "*."))
+            guard !cleaned.isEmpty, !result.contains(cleaned) else { return }
+            result.append(cleaned)
+        }
+        func appendURLHost(_ rawURL: String?) {
+            guard let rawURL, let url = URL(string: rawURL), let host = url.host else { return }
+            appendNormalized(host)
+        }
+
+        for d in domains { appendNormalized(d) }
+        appendURLHost(homepage)
+        appendURLHost(networkOrigin)
+        appendURLHost(account?.loginUrl)
+        appendURLHost(account?.cookieUrl)
+        for d in account?.loginDomains ?? [] { appendNormalized(d) }
+        return result
+    }
 
     var resolvedEntryFeedKey: String? {
         if let anon = anonymousDefaultFeed, feeds.contains(where: { $0.key == anon }) {
@@ -401,6 +465,9 @@ struct ParkSourceManifest: Identifiable, Sendable {
         self.description = ParkJSON.string(dict["description"])
         self.homepage = ParkJSON.string(dict["homepage"])
         self.domains = ((dict["domains"] as? [Any]) ?? []).compactMap { ParkJSON.string($0) }
+        self.networkOrigin = ParkJSON.string((dict["network"] as? [String: Any])?["origin"])
+        self.chatDomains = (((dict["chat"] as? [String: Any])?["domains"] as? [Any]) ?? []).compactMap { ParkJSON.string($0) }
+        self.mediaReferrerDomains = (((dict["media"] as? [String: Any])?["referrerDomains"] as? [Any]) ?? []).compactMap { ParkJSON.string($0) }
         self.linkPatterns = ((dict["linkPatterns"] as? [Any]) ?? []).compactMap { ParkJSON.string($0) }
         self.idPattern = ParkJSON.string(dict["idPattern"])
         self.idExample = ParkJSON.string(dict["idExample"])
@@ -422,7 +489,10 @@ struct ParkSourceManifest: Identifiable, Sendable {
             self.imageDecrypt = nil
         }
         self.account = ParkAccountSpec(dict: dict["account"] as? [String: Any])
-        self.capabilities = ParkCapabilities(dict: dict["capabilities"] as? [String: Any])
+        let capDict = dict["capabilities"] as? [String: Any]
+        var parsedCapabilities = ParkCapabilities(dict: capDict)
+        parsedCapabilities.feed = (capDict?["feed"] as? Bool) ?? !self.feeds.isEmpty
+        self.capabilities = parsedCapabilities
         self.metadataOnly = (dict["metadataOnly"] as? Bool) ?? false
         self.reverseSearchCategory = ParkJSON.string(dict["reverseSearchCategory"])
     }

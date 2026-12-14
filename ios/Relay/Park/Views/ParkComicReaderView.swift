@@ -1,3 +1,4 @@
+import Photos
 import SwiftUI
 import UIKit
 
@@ -94,6 +95,9 @@ struct ParkComicReaderView: View {
         .task(id: currentChapter.id) {
             await loadPages()
         }
+        .onDisappear {
+            parkStore.flushPendingLibrarySaves()
+        }
     }
 
     // MARK: - Vertical Webtoon Continuous Scroll
@@ -107,6 +111,7 @@ struct ParkComicReaderView: View {
                             workItem: workItem,
                             chapterId: currentChapter.id,
                             page: page,
+                            currentPageIndex: currentPageIndex,
                             fitScreen: false
                         )
                         .id(page.index)
@@ -149,6 +154,7 @@ struct ParkComicReaderView: View {
                     workItem: workItem,
                     chapterId: currentChapter.id,
                     page: page,
+                    currentPageIndex: currentPageIndex,
                     fitScreen: true
                 )
                 .tag(page.index)
@@ -286,13 +292,31 @@ private struct ParkComicSinglePageCell: View {
     let workItem: ParkWorkItem
     let chapterId: String
     let page: ParkComicPage
+    let currentPageIndex: Int
     let fitScreen: Bool
 
     @Environment(ParkStore.self) private var parkStore
     @State private var uiImage: UIImage?
+    @State private var rememberedAspectRatio: CGFloat?
     @State private var failed = false
     @State private var retryCount = 0
     @State private var zoomScale: CGFloat = 1.0
+
+    /// Keep only a narrow window of pages decoded in view state so long chapters never OOM;
+    /// evicted pages reload instantly from bounded `SharedImageDiskCache` when scrolled back into view.
+    private var isWithinRenderWindow: Bool {
+        abs(page.index - currentPageIndex) <= 3
+    }
+
+    private var effectiveAspectRatio: CGFloat? {
+        if let rememberedAspectRatio, rememberedAspectRatio > 0.05 {
+            return rememberedAspectRatio
+        }
+        if let w = page.width, let h = page.height, w > 0, h > 0 {
+            return CGFloat(w) / CGFloat(h)
+        }
+        return nil
+    }
 
     var body: some View {
         ZStack {
@@ -314,9 +338,8 @@ private struct ParkComicSinglePageCell: View {
                     )
                     .contextMenu {
                         Button {
-                            UIImageWriteToSavedPhotosAlbum(uiImage, nil, nil, nil)
-                            Haptics.notify(.success)
-                            parkStore.onBanner?("已保存第 \(page.index + 1) 页到系统相册", false)
+                            let imgToSave = uiImage
+                            Task { await savePageToPhotoLibrary(imgToSave) }
                         } label: {
                             Label("保存原图到相册", systemImage: "square.and.arrow.down")
                         }
@@ -338,23 +361,69 @@ private struct ParkComicSinglePageCell: View {
                 .frame(maxWidth: .infinity)
                 .frame(height: 320)
             } else {
-                VStack(spacing: 8) {
-                    ProgressView().tint(.white)
-                    Text("\(page.index + 1)")
-                        .font(RelayFont.mono(12))
-                        .foregroundStyle(.white.opacity(0.45))
-                }
-                .frame(maxWidth: .infinity)
-                .frame(height: 340)
+                placeholderView
             }
         }
-        .task(id: "\(page.index)-\(retryCount)") {
+        .task(id: "\(page.index)-\(retryCount)-\(isWithinRenderWindow)") {
+            guard isWithinRenderWindow else {
+                uiImage = nil
+                zoomScale = 1.0
+                return
+            }
             await fetchAndDecodePage()
+        }
+        .onChange(of: isWithinRenderWindow) { _, inWindow in
+            if !inWindow {
+                uiImage = nil
+                zoomScale = 1.0
+            }
+        }
+        .onDisappear {
+            uiImage = nil
+            zoomScale = 1.0
+        }
+    }
+
+    @ViewBuilder
+    private var placeholderView: some View {
+        let spinner = VStack(spacing: 8) {
+            ProgressView().tint(.white)
+            Text("\(page.index + 1)")
+                .font(RelayFont.mono(12))
+                .foregroundStyle(.white.opacity(0.45))
+        }
+        if !fitScreen, let ratio = effectiveAspectRatio {
+            Color.black
+                .aspectRatio(ratio, contentMode: .fit)
+                .frame(maxWidth: .infinity)
+                .overlay(spinner)
+        } else {
+            spinner
+                .frame(maxWidth: .infinity)
+                .frame(height: 340)
         }
     }
 
     private func fetchAndDecodePage() async {
         failed = false
+        let decryptSpec = parkStore.imageDecrypt(for: workItem.sourceKey)
+
+        // Fast synchronous L1 cache hit for direct URL pages to avoid spinner flash on scroll-back.
+        if retryCount == 0,
+           let directURL = page.url, !directURL.isEmpty,
+           let cached = ParkImageLoader.shared.cachedImage(
+               urlString: directURL,
+               sourceKey: workItem.sourceKey,
+               decrypt: decryptSpec,
+               unscrambleSegments: page.unscrambleSegments
+           ) {
+            if cached.size.height > 0 {
+                rememberedAspectRatio = cached.size.width / cached.size.height
+            }
+            uiImage = cached
+            return
+        }
+
         do {
             var targetURL = page.url ?? ""
             var mergedHeaders = parkStore.imageHeaders(for: workItem.sourceKey)
@@ -383,16 +452,38 @@ private struct ParkComicSinglePageCell: View {
                 fallbacks: page.fallbacks,
                 sourceKey: workItem.sourceKey,
                 headers: mergedHeaders,
-                decrypt: parkStore.imageDecrypt(for: workItem.sourceKey),
+                decrypt: decryptSpec,
                 unscrambleSegments: page.unscrambleSegments
             )
-            if !Task.isCancelled {
+            if !Task.isCancelled && isWithinRenderWindow {
+                if loaded.size.height > 0 {
+                    rememberedAspectRatio = loaded.size.width / loaded.size.height
+                }
                 uiImage = loaded
             }
         } catch {
             if !Task.isCancelled {
                 failed = true
             }
+        }
+    }
+
+    private func savePageToPhotoLibrary(_ image: UIImage) async {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard status == .authorized || status == .limited else {
+            Haptics.notify(.error)
+            parkStore.onBanner?("未获得相册写入权限，请在系统设置中允许 Relay 添加照片", true)
+            return
+        }
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAsset(from: image)
+            }
+            Haptics.notify(.success)
+            parkStore.onBanner?("已保存第 \(page.index + 1) 页到系统相册", false)
+        } catch {
+            Haptics.notify(.error)
+            parkStore.onBanner?("保存第 \(page.index + 1) 页失败：\(error.localizedDescription)", true)
         }
     }
 }

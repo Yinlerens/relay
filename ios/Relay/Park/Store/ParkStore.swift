@@ -4,6 +4,18 @@ import Observation
 import SwiftUI
 import UIKit
 
+struct ParkEncodedImagePayload: Sendable {
+    var data: Data
+    var mimeType: String
+}
+
+private actor ParkLibraryFileWriter {
+    func write(_ records: [ParkSavedRecord], to url: URL) {
+        guard let data = try? JSONEncoder().encode(records) else { return }
+        try? ParkStorageProtection.writeProtected(data, to: url)
+    }
+}
+
 enum ParkSearchScopeMode: String, CaseIterable, Identifiable, Sendable {
     case category = "本栏聚合"
     case currentSite = "当前站点"
@@ -81,6 +93,7 @@ final class ParkStore {
     var searchResults: [ParkWorkItem] = []
     var searchSiteErrors: [ParkPluginError] = []
     var searchProgressText: String = ""
+    var searchGeneration: Int = 0
 
     // MARK: - Library (Favorites & History)
     var favorites: [ParkSavedRecord] = []
@@ -93,8 +106,11 @@ final class ParkStore {
     var onBanner: ((String, Bool) -> Void)?
 
     @ObservationIgnored private let storageRoot: URL
+    @ObservationIgnored private let libraryWriter = ParkLibraryFileWriter()
     @ObservationIgnored private var feedTask: Task<Void, Never>?
     @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingHistorySaveTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingFavoritesSaveTask: Task<Void, Never>?
 
     init() {
         let defaults = UserDefaults.standard
@@ -119,7 +135,8 @@ final class ParkStore {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         self.storageRoot = base.appendingPathComponent("RelayPark", isDirectory: true)
-        try? FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
+        ParkStorageProtection.ensureProtectedDirectory(storageRoot)
+        ParkImageLoader.registerWithCacheCoordinator()
 
         self.allSources = ParkJSRuntime.shared.loadCatalogIndex()
         self.favorites = Self.loadRecords(from: storageRoot.appendingPathComponent("favorites.json"))
@@ -145,8 +162,11 @@ final class ParkStore {
     }
 
     func handleScenePhase(_ phase: ScenePhase) {
-        if phase == .background && faceIdLockEnabled {
-            isUnlocked = false
+        if phase == .background {
+            flushPendingLibrarySaves()
+            if faceIdLockEnabled {
+                isUnlocked = false
+            }
         }
     }
 
@@ -433,6 +453,7 @@ final class ParkStore {
         }
 
         searchTask?.cancel()
+        searchGeneration &+= 1
         hasActiveSearch = true
         isSearching = true
         searchResults = []
@@ -821,10 +842,18 @@ final class ParkStore {
     }
 
     func performReverseImageSearch(image: UIImage, selectedKeys: Set<String>) async -> ([ParkReverseMatch], [ParkPluginError]) {
-        guard let pngData = Self.encodeImageUnderLimit(image: image, maxBytes: 1_750_000) else {
+        let encodedPayload: (base64: String, mimeType: String)? = await Task.detached(priority: .userInitiated) {
+            guard let encoded = Self.encodeImageUnderLimit(image: image, maxBytes: 1_750_000) else {
+                return nil
+            }
+            return (encoded.data.base64EncodedString(), encoded.mimeType)
+        }.value
+
+        guard let encodedPayload else {
             return ([], [ParkPluginError(code: "PARSE", message: "图片压缩编码失败")])
         }
-        let b64 = pngData.base64EncodedString()
+        let b64 = encodedPayload.base64
+        let mimeType = encodedPayload.mimeType
 
         let services = enabledSources.filter { selectedKeys.contains($0.key) }
         var matches: [ParkReverseMatch] = []
@@ -836,7 +865,7 @@ final class ParkStore {
                     do {
                         let mf = try await ParkJSRuntime.shared.manifest(for: svc)
                         guard mf.capabilities.reverseSearch else { return (svc, .success([])) }
-                        let payload: [String: Any] = ["base64": b64, "mimeType": "image/png"]
+                        let payload: [String: Any] = ["base64": b64, "mimeType": mimeType]
                         let raw = try await ParkJSRuntime.shared.invoke(entry: svc, method: "reverseSearch", args: [payload])
                         let rawList: [[String: Any]]
                         if let arr = raw as? [[String: Any]] {
@@ -875,23 +904,35 @@ final class ParkStore {
         return (matches, errors)
     }
 
-    private static func encodeImageUnderLimit(image: UIImage, maxBytes: Int) -> Data? {
+    nonisolated static func encodeImageUnderLimit(image: UIImage, maxBytes: Int) -> ParkEncodedImagePayload? {
+        guard maxBytes > 0 else { return nil }
         var maxDim: CGFloat = 1280
+        var lastResized = image
         while maxDim >= 360 {
             let size = image.size
-            let ratio = min(1.0, maxDim / max(size.width, size.height))
+            let maxSide = max(1, max(size.width, size.height))
+            let ratio = min(1.0, maxDim / maxSide)
             let targetSize = CGSize(width: max(1, floor(size.width * ratio)), height: max(1, floor(size.height * ratio)))
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1.0
             let resized = UIGraphicsImageRenderer(size: targetSize, format: format).image { _ in
                 image.draw(in: CGRect(origin: .zero, size: targetSize))
             }
+            lastResized = resized
             if let png = resized.pngData(), png.count <= maxBytes {
-                return png
+                return ParkEncodedImagePayload(data: png, mimeType: "image/png")
             }
             maxDim *= 0.72
         }
-        return image.jpegData(compressionQuality: 0.72)
+        for quality in [CGFloat(0.72), 0.55, 0.40] {
+            if let jpeg = lastResized.jpegData(compressionQuality: quality), jpeg.count <= maxBytes {
+                return ParkEncodedImagePayload(data: jpeg, mimeType: "image/jpeg")
+            }
+        }
+        if let fallbackJpeg = lastResized.jpegData(compressionQuality: 0.35) ?? image.jpegData(compressionQuality: 0.5) {
+            return ParkEncodedImagePayload(data: fallbackJpeg, mimeType: "image/jpeg")
+        }
+        return nil
     }
 
     // MARK: - Favorites & History Persistence
@@ -918,7 +959,7 @@ final class ParkStore {
             favorites.insert(rec, at: 0)
             onBanner?("已加入书架收藏", false)
         }
-        Self.saveRecords(favorites, to: storageRoot.appendingPathComponent("favorites.json"))
+        persistFavoritesImmediately()
     }
 
     func recordProgress(
@@ -942,14 +983,14 @@ final class ParkStore {
         if history.count > 300 {
             history = Array(history.prefix(300))
         }
-        Self.saveRecords(history, to: storageRoot.appendingPathComponent("history.json"))
+        scheduleHistorySave()
 
         if let favIdx = favorites.firstIndex(where: { $0.id == item.id }) {
             favorites[favIdx].lastChapterId = chapterId
             favorites[favIdx].lastChapterTitle = chapterTitle
             favorites[favIdx].progressValue = progressValue
             favorites[favIdx].progressLabel = progressLabel
-            Self.saveRecords(favorites, to: storageRoot.appendingPathComponent("favorites.json"))
+            scheduleFavoritesSave()
         }
     }
 
@@ -959,20 +1000,85 @@ final class ParkStore {
 
     func clearHistory() {
         history.removeAll()
-        Self.saveRecords(history, to: storageRoot.appendingPathComponent("history.json"))
+        persistHistoryImmediately()
     }
 
-    func hotUpdatePlugins() async {
+    /// Cancels any pending debounce timers and persists latest `history` / `favorites` snapshots off the main thread.
+    func flushPendingLibrarySaves() {
+        if pendingHistorySaveTask != nil {
+            persistHistoryImmediately()
+        }
+        if pendingFavoritesSaveTask != nil {
+            persistFavoritesImmediately()
+        }
+    }
+
+    func hotUpdatePlugins(userConfirmed: Bool = false) async {
         guard !isUpdatingPlugins else { return }
         isUpdatingPlugins = true
         defer { isUpdatingPlugins = false }
         do {
-            let count = try await ParkJSRuntime.shared.hotUpdateSourcesFromGitHub()
+            let count = try await ParkJSRuntime.shared.hotUpdateSourcesFromGitHub(userConfirmed: userConfirmed)
             allSources = ParkJSRuntime.shared.loadCatalogIndex()
-            onBanner?(count > 0 ? "已热更新 \(count) 个站点插件（酒馆源已自动剔除）" : "全部 99 个站点插件已是最新版本", false)
+            onBanner?(count > 0 ? "已热更新 \(count) 个站点插件（酒馆源已自动剔除）" : "全部站点插件已是最新版本", false)
             if count > 0 { reloadCurrentFeed() }
         } catch {
             onBanner?("插件热更新失败：\(error.localizedDescription)", true)
+        }
+    }
+
+    func resetToBundledPlugins() {
+        ParkJSRuntime.shared.resetHotUpdatedSources()
+        allSources = ParkJSRuntime.shared.loadCatalogIndex()
+        onBanner?("已还原并锁定内置安全插件源", false)
+        reloadCurrentFeed()
+    }
+
+    private func scheduleHistorySave() {
+        pendingHistorySaveTask?.cancel()
+        let snapshot = history
+        let targetURL = storageRoot.appendingPathComponent("history.json")
+        let writer = libraryWriter
+        pendingHistorySaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            self?.pendingHistorySaveTask = nil
+            await writer.write(snapshot, to: targetURL)
+        }
+    }
+
+    private func scheduleFavoritesSave() {
+        pendingFavoritesSaveTask?.cancel()
+        let snapshot = favorites
+        let targetURL = storageRoot.appendingPathComponent("favorites.json")
+        let writer = libraryWriter
+        pendingFavoritesSaveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(600))
+            guard !Task.isCancelled else { return }
+            self?.pendingFavoritesSaveTask = nil
+            await writer.write(snapshot, to: targetURL)
+        }
+    }
+
+    private func persistHistoryImmediately() {
+        pendingHistorySaveTask?.cancel()
+        pendingHistorySaveTask = nil
+        let snapshot = history
+        let targetURL = storageRoot.appendingPathComponent("history.json")
+        let writer = libraryWriter
+        Task.detached(priority: .utility) {
+            await writer.write(snapshot, to: targetURL)
+        }
+    }
+
+    private func persistFavoritesImmediately() {
+        pendingFavoritesSaveTask?.cancel()
+        pendingFavoritesSaveTask = nil
+        let snapshot = favorites
+        let targetURL = storageRoot.appendingPathComponent("favorites.json")
+        let writer = libraryWriter
+        Task.detached(priority: .utility) {
+            await writer.write(snapshot, to: targetURL)
         }
     }
 
@@ -982,11 +1088,5 @@ final class ParkStore {
             return []
         }
         return arr
-    }
-
-    private static func saveRecords(_ records: [ParkSavedRecord], to url: URL) {
-        if let data = try? JSONEncoder().encode(records) {
-            try? data.write(to: url, options: .atomic)
-        }
     }
 }
