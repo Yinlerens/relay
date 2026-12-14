@@ -5,10 +5,23 @@ struct WuwaRootView: View {
     @Binding var showSettings: Bool
     var gameSelection: Binding<GameModule>? = nil
 
+    private enum ActiveSheet: Identifiable {
+        case account
+        case login
+        case gachaImport
+
+        var id: Int {
+            switch self {
+            case .account: return 0
+            case .login: return 1
+            case .gachaImport: return 2
+            }
+        }
+    }
+
     @State private var path = NavigationPath()
-    @State private var showAccountSheet = false
-    @State private var showLoginSheet = false
-    @State private var showGachaImport = false
+    @State private var activeSheet: ActiveSheet? = nil
+    @State private var pendingSheet: ActiveSheet? = nil
 
     var body: some View {
         NavigationStack(path: $path) {
@@ -20,13 +33,13 @@ struct WuwaRootView: View {
 
                 switch wuwa.section {
                 case .roles:
-                    WuwaRolesView(onRequestLogin: { showLoginSheet = true })
+                    WuwaRolesView(onRequestLogin: { activeSheet = .login })
                 case .gacha:
-                    WuwaGachaView(onOpenImport: { showGachaImport = true })
+                    WuwaGachaView(onOpenImport: { activeSheet = .gachaImport })
                 case .calc:
                     WuwaCalcLabView(
                         onOpenResonator: { roleId in path.append(WuwaRoute.resonator(roleId)) },
-                        onRequestLogin: { showLoginSheet = true }
+                        onRequestLogin: { activeSheet = .login }
                     )
                 }
             }
@@ -53,7 +66,7 @@ struct WuwaRootView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     if wuwa.section == .gacha {
                         Button {
-                            showGachaImport = true
+                            activeSheet = .gachaImport
                             Haptics.tap()
                         } label: {
                             Image(systemName: "square.and.arrow.down")
@@ -77,7 +90,7 @@ struct WuwaRootView: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        showAccountSheet = true
+                        activeSheet = .account
                         Haptics.tap()
                     } label: {
                         Image(systemName: wuwa.session == nil ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle")
@@ -96,23 +109,29 @@ struct WuwaRootView: View {
         .task {
             await wuwa.bootstrapIfNeeded()
         }
-        .sheet(isPresented: $showAccountSheet) {
-            WuwaAccountSheet(
-                onOpenLogin: {
-                    showAccountSheet = false
-                    showLoginSheet = true
-                },
-                onOpenGachaImport: {
-                    showAccountSheet = false
-                    showGachaImport = true
-                }
-            )
-        }
-        .sheet(isPresented: $showLoginSheet) {
-            WuwaLoginSheet()
-        }
-        .sheet(isPresented: $showGachaImport) {
-            WuwaGachaImportSheet()
+        .sheet(item: $activeSheet, onDismiss: {
+            if let next = pendingSheet {
+                pendingSheet = nil
+                activeSheet = next
+            }
+        }) { sheet in
+            switch sheet {
+            case .account:
+                WuwaAccountSheet(
+                    onOpenLogin: {
+                        pendingSheet = .login
+                        activeSheet = nil
+                    },
+                    onOpenGachaImport: {
+                        pendingSheet = .gachaImport
+                        activeSheet = nil
+                    }
+                )
+            case .login:
+                WuwaLoginSheet()
+            case .gachaImport:
+                WuwaGachaImportSheet()
+            }
         }
     }
 

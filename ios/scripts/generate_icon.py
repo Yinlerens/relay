@@ -1,16 +1,43 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = [
+#   "Pillow>=10.0.0",
+#   "numpy>=1.24.0",
+# ]
+# ///
 """Generate Relay's 1024x1024 App Icon (obsidian layered-glass geometric monogram).
 
-Usage:  python ios/scripts/generate_icon.py
-Requires Pillow + numpy. Renders at 2x and downsamples with Lanczos for clean edges.
+Dependencies:
+  - Python >= 3.10
+  - Pillow >= 10.0.0
+  - numpy >= 1.24.0
+
+Usage:
+  uv run ios/scripts/generate_icon.py
+  # or:
+  pip install "Pillow>=10.0.0" "numpy>=1.24.0" && python ios/scripts/generate_icon.py
+
+Renders at 2x (2048x2048) and downsamples with Lanczos for clean edges.
 Output is RGB (no alpha) as required by App Store / Xcode.
 """
 from __future__ import annotations
 
 import math
 import os
+import sys
 
-import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+try:
+    import numpy as np
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+except ImportError as exc:
+    sys.stderr.write(
+        f"Missing required dependency ({exc.name}). Install with:\n"
+        f'  pip install "Pillow>=10.0.0" "numpy>=1.24.0"\n'
+        f"Or run with uv:\n"
+        f"  uv run ios/scripts/generate_icon.py\n"
+    )
+    raise SystemExit(1) from exc
 
 S = 2048  # supersampled canvas
 OUT = os.path.join(

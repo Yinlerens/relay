@@ -1,9 +1,129 @@
 import Foundation
 import Observation
 
+/// Abstraction over `WuwaJSEngine` Calc Lab operations so `WuwaStore` can run live JavaScriptCore
+/// evaluations in production and deterministic cancellation/generation tests in `WuwaEngineTests`.
+struct WuwaCalcLabEvaluator: Sendable {
+    var evaluateTeam: @Sendable (
+        String,
+        [String: WuwaResonatorDetail],
+        WuwaCalcOptions,
+        [String: WuwaSlotSandboxOverride]
+    ) async throws -> WuwaTeamEvalBundle
+    var listCompatibleWeapons: @Sendable (Int) async throws -> [WuwaCompatibleWeapon]
+    var evaluateMultiGold: @Sendable (
+        String,
+        [String: WuwaResonatorDetail],
+        Int,
+        WuwaCalcOptions,
+        [String: WuwaSlotSandboxOverride]
+    ) async throws -> WuwaMultiGoldBundle
+    var evaluateSandboxLadders: @Sendable (
+        String,
+        [String: WuwaResonatorDetail],
+        Int,
+        WuwaCalcOptions,
+        [String: WuwaSlotSandboxOverride]
+    ) async throws -> WuwaSandboxLadders
+    var evaluateSensitivity: @Sendable (
+        String,
+        [String: WuwaResonatorDetail],
+        Int,
+        WuwaCalcOptions,
+        [String: WuwaSlotSandboxOverride]
+    ) async throws -> WuwaSensitivityBundle
+    var evaluateGraduation: @Sendable (
+        String,
+        [String: WuwaResonatorDetail],
+        Int,
+        WuwaCalcOptions,
+        [String: WuwaSlotSandboxOverride]
+    ) async throws -> WuwaGraduationReport?
+    var evaluateErCheckup: @Sendable (
+        String,
+        [String: WuwaResonatorDetail],
+        WuwaCalcOptions,
+        [String: WuwaSlotSandboxOverride]
+    ) async throws -> [WuwaMemberErCheckup]
+    var evaluateTeamHistory: @Sendable (
+        String,
+        [String: WuwaResonatorDetail],
+        [String: [WuwaResonatorHistoryEntry]],
+        WuwaCalcOptions
+    ) async throws -> WuwaTeamDamageHistorySummary?
+
+    static let live = WuwaCalcLabEvaluator(
+        evaluateTeam: {
+            try await WuwaJSEngine.shared.evaluateTeam(
+                presetId: $0,
+                detailsByRoleId: $1,
+                options: $2,
+                overrides: $3
+            )
+        },
+        listCompatibleWeapons: {
+            try await WuwaJSEngine.shared.listCompatibleWeapons(weaponTypeId: $0)
+        },
+        evaluateMultiGold: {
+            try await WuwaJSEngine.shared.evaluateMultiGold(
+                presetId: $0,
+                detailsByRoleId: $1,
+                budgetGold: $2,
+                options: $3,
+                overrides: $4
+            )
+        },
+        evaluateSandboxLadders: {
+            try await WuwaJSEngine.shared.evaluateSandboxLadders(
+                presetId: $0,
+                detailsByRoleId: $1,
+                slotIndex: $2,
+                options: $3,
+                overrides: $4
+            )
+        },
+        evaluateSensitivity: {
+            try await WuwaJSEngine.shared.evaluateSensitivity(
+                presetId: $0,
+                detailsByRoleId: $1,
+                slotIndex: $2,
+                options: $3,
+                overrides: $4
+            )
+        },
+        evaluateGraduation: {
+            try await WuwaJSEngine.shared.evaluateGraduation(
+                presetId: $0,
+                detailsByRoleId: $1,
+                slotIndex: $2,
+                options: $3,
+                overrides: $4
+            )
+        },
+        evaluateErCheckup: {
+            try await WuwaJSEngine.shared.evaluateErCheckup(
+                presetId: $0,
+                detailsByRoleId: $1,
+                options: $2,
+                overrides: $3
+            )
+        },
+        evaluateTeamHistory: {
+            try await WuwaJSEngine.shared.evaluateTeamHistory(
+                presetId: $0,
+                detailsByRoleId: $1,
+                historiesByRoleId: $2,
+                options: $3
+            )
+        }
+    )
+}
+
 @MainActor
 @Observable
 final class WuwaStore {
+    typealias ResonatorDetailFetcher = @Sendable (WuwaSecureSession, WuwaCommunityRole, Int) async throws -> WuwaResonatorDetail
+
     // MARK: - Navigation & Chrome
     var section: WuwaSection = .roles
     var hasBootstrapped = false
@@ -11,6 +131,12 @@ final class WuwaStore {
     var lastCloudSyncText: String? = nil
     @ObservationIgnored var onBanner: ((String, Bool) -> Void)? = nil
     @ObservationIgnored var relayAPIProvider: (@MainActor () -> RelayAPI?)? = nil
+    @ObservationIgnored var historyPushHandler: (@MainActor ([WuwaResonatorHistoryEntry]) async -> Void)? = nil
+
+    @ObservationIgnored private let storage: WuwaStorage
+    @ObservationIgnored private let calcEvaluator: WuwaCalcLabEvaluator
+    @ObservationIgnored private let fetchResonatorDetail: ResonatorDetailFetcher
+    @ObservationIgnored private let calcDebounce: Duration
 
     // MARK: - Account & Community
     var session: WuwaSecureSession? = nil
@@ -54,9 +180,24 @@ final class WuwaStore {
     var isEvaluatingLabExtras = false
 
     @ObservationIgnored private var calcTask: Task<Void, Never>? = nil
+    @ObservationIgnored private(set) var calcGeneration: UInt64 = 0
 
-    init() {
-        loadKeychainSession()
+    init(
+        storage: WuwaStorage = .shared,
+        calcEvaluator: WuwaCalcLabEvaluator = .live,
+        fetchResonatorDetail: @escaping ResonatorDetailFetcher = { session, role, resonatorId in
+            try await WuwaKuroAPI.fetchResonatorDetail(session: session, role: role, resonatorId: resonatorId)
+        },
+        calcDebounce: Duration = .milliseconds(40),
+        loadPersistedSession: Bool = true
+    ) {
+        self.storage = storage
+        self.calcEvaluator = calcEvaluator
+        self.fetchResonatorDetail = fetchResonatorDetail
+        self.calcDebounce = calcDebounce
+        if loadPersistedSession {
+            loadKeychainSession()
+        }
     }
 
     var activeGameRole: WuwaCommunityRole? {
@@ -71,18 +212,18 @@ final class WuwaStore {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
 
-        if let saved = await WuwaStorage.shared.loadSnapshot() {
+        if let saved = await storage.loadSnapshot() {
             snapshot = saved
         }
         snapshot.loggedIn = (session != nil)
 
         if let roleId = activeGameRole?.roleId {
-            detailsByRoleId = await WuwaStorage.shared.loadAllDetails(gameRoleId: roleId)
-            historyByRoleId = await WuwaStorage.shared.loadAllHistories(gameRoleId: roleId)
+            detailsByRoleId = await storage.loadAllDetails(gameRoleId: roleId)
+            historyByRoleId = await storage.loadAllHistories(gameRoleId: roleId)
             await recomputeAllScoresAndTimelines()
         }
 
-        pulls = await WuwaStorage.shared.loadPulls()
+        pulls = await storage.loadPulls()
         await recomputeGachaPools()
         await recomputeGachaPlan()
 
@@ -140,7 +281,7 @@ final class WuwaStore {
             let remote = try await api.fetchWuwaSync(gameRoleId: nil)
 
             let prevPullsCount = pulls.count
-            let pullMerge = await WuwaStorage.shared.mergePulls(remote.pulls)
+            let pullMerge = await storage.mergePulls(remote.pulls)
             pulls = pullMerge.all
             await recomputeGachaPools()
             if prevPullsCount == 0 || pullMerge.added > 0 {
@@ -155,14 +296,14 @@ final class WuwaStore {
             }
             var totalHistAdded = 0
             for (gid, items) in grouped {
-                let histMerge = await WuwaStorage.shared.mergeHistories(gameRoleId: gid, incoming: items)
+                let histMerge = await storage.mergeHistories(gameRoleId: gid, incoming: items)
                 totalHistAdded += histMerge.added
             }
 
             let targetRoleId = activeGameRole?.roleId ?? (grouped.count == 1 ? grouped.keys.first : nil)
             if let gid = targetRoleId {
-                detailsByRoleId = await WuwaStorage.shared.loadAllDetails(gameRoleId: gid)
-                historyByRoleId = await WuwaStorage.shared.loadAllHistories(gameRoleId: gid)
+                detailsByRoleId = await storage.loadAllDetails(gameRoleId: gid)
+                historyByRoleId = await storage.loadAllHistories(gameRoleId: gid)
                 await recomputeAllScoresAndTimelines()
                 pickBestInitialPresetIfUnset()
                 await recomputeCalcLab()
@@ -197,7 +338,7 @@ final class WuwaStore {
             lastCloudSyncText = "抽卡 \(pulls.count) · 声骸 \(historyByRoleId.values.reduce(0) { $0 + $1.count })"
             if showToast {
                 onBanner?(
-                    "已从 Relay 同步（抽卡 \(pulls.count) 条，声骸快照 \(remote.histories.count) 条）",
+                    "已从 Relay 同步（抽卡 \(pulls.count) 条，声骸快照 \(remote.histories.count) 条，新增 \(totalHistAdded) 条）",
                     false
                 )
             }
@@ -208,11 +349,19 @@ final class WuwaStore {
         }
     }
 
-    private func pushLocalHistoriesToRelay(gameRoleId: String) async {
-        guard let api = relayAPIProvider?() else { return }
-        let entries = await WuwaStorage.shared.loadAllHistoriesList(gameRoleId: gameRoleId)
+    private func pushHistoriesToRelay(_ entries: [WuwaResonatorHistoryEntry]) async {
         guard !entries.isEmpty else { return }
+        if let handler = historyPushHandler {
+            await handler(entries)
+            return
+        }
+        guard let api = relayAPIProvider?() else { return }
         _ = try? await api.pushWuwaSync(pulls: nil, histories: entries)
+    }
+
+    private func pushLocalHistoriesToRelay(gameRoleId: String) async {
+        let entries = await storage.loadAllHistoriesList(gameRoleId: gameRoleId)
+        await pushHistoriesToRelay(entries)
     }
 
     private func pushPullsToRelay(_ records: [WuwaPullRecord]) async {
@@ -301,7 +450,7 @@ final class WuwaStore {
             let fetched = try await WuwaKuroAPI.fetchSnapshot(session: candidate)
             saveKeychainSession(fetched.resolvedSession)
             snapshot = fetched.snapshot
-            await WuwaStorage.shared.saveSnapshot(fetched.snapshot)
+            await storage.saveSnapshot(fetched.snapshot)
             await hydrateAllResonatorDetails()
             await syncFromRelayServer(showToast: false)
             onBanner?("已绑定库街区账号", false)
@@ -313,6 +462,12 @@ final class WuwaStore {
     }
 
     func logout() async {
+        calcTask?.cancel()
+        calcTask = nil
+        calcGeneration &+= 1
+        isEvaluatingCalc = false
+        isEvaluatingLabExtras = false
+
         KeychainStore.delete(.kuroSession)
         session = nil
         snapshot = .signedOut
@@ -328,7 +483,7 @@ final class WuwaStore {
         graduationReport = nil
         erCheckup = []
         teamHistory = nil
-        await WuwaStorage.shared.clearCommunityData()
+        await storage.clearCommunityData()
         onBanner?("已退出库街区账号", false)
     }
 
@@ -342,10 +497,10 @@ final class WuwaStore {
             let fetched = try await WuwaKuroAPI.fetchSnapshot(session: session, requestedRoleId: roleId ?? snapshot.selectedRoleId)
             saveKeychainSession(fetched.resolvedSession)
             snapshot = fetched.snapshot
-            await WuwaStorage.shared.saveSnapshot(fetched.snapshot)
+            await storage.saveSnapshot(fetched.snapshot)
             if let gid = activeGameRole?.roleId {
-                detailsByRoleId = await WuwaStorage.shared.loadAllDetails(gameRoleId: gid)
-                historyByRoleId = await WuwaStorage.shared.loadAllHistories(gameRoleId: gid)
+                detailsByRoleId = await storage.loadAllDetails(gameRoleId: gid)
+                historyByRoleId = await storage.loadAllHistories(gameRoleId: gid)
             }
             if forceDetails {
                 await hydrateAllResonatorDetails()
@@ -365,19 +520,25 @@ final class WuwaStore {
         let ids = snapshot.resonators.map(\.roleId)
         do {
             let details = try await WuwaKuroAPI.fetchResonatorDetails(session: session, role: role, resonatorIds: ids)
+            var addedEntries: [WuwaResonatorHistoryEntry] = []
             for detail in details {
                 detailsByRoleId[detail.role.roleId] = detail
-                let hist = await WuwaStorage.shared.saveDetail(gameRoleId: role.roleId, detail: detail)
-                historyByRoleId[detail.role.roleId] = hist
+                let saved = await storage.saveDetailWithDelta(gameRoleId: role.roleId, detail: detail)
+                historyByRoleId[detail.role.roleId] = saved.history
+                if !saved.added.isEmpty {
+                    addedEntries.append(contentsOf: saved.added)
+                }
             }
             await recomputeAllScoresAndTimelines()
             pickBestInitialPresetIfUnset()
             await recomputeCalcLab()
-            await pushLocalHistoriesToRelay(gameRoleId: role.roleId)
+            if !addedEntries.isEmpty {
+                await pushHistoriesToRelay(addedEntries)
+            }
         } catch {
             if let gid = activeGameRole?.roleId {
-                detailsByRoleId = await WuwaStorage.shared.loadAllDetails(gameRoleId: gid)
-                historyByRoleId = await WuwaStorage.shared.loadAllHistories(gameRoleId: gid)
+                detailsByRoleId = await storage.loadAllDetails(gameRoleId: gid)
+                historyByRoleId = await storage.loadAllHistories(gameRoleId: gid)
                 await recomputeAllScoresAndTimelines()
                 await recomputeCalcLab()
             }
@@ -400,17 +561,19 @@ final class WuwaStore {
         defer { loadingDetailIds.remove(resonatorId) }
 
         do {
-            let detail = try await WuwaKuroAPI.fetchResonatorDetail(session: session, role: role, resonatorId: resonatorId)
+            let detail = try await fetchResonatorDetail(session, role, resonatorId)
             detailsByRoleId[resonatorId] = detail
-            let hist = await WuwaStorage.shared.saveDetail(gameRoleId: role.roleId, detail: detail)
-            historyByRoleId[resonatorId] = hist
+            let saved = await storage.saveDetailWithDelta(gameRoleId: role.roleId, detail: detail)
+            historyByRoleId[resonatorId] = saved.history
             await computeScoreAndTimeline(for: resonatorId)
             await recomputeCalcLab()
-            await pushLocalHistoriesToRelay(gameRoleId: role.roleId)
+            if !saved.added.isEmpty {
+                await pushHistoriesToRelay(saved.added)
+            }
         } catch {
-            if let cached = await WuwaStorage.shared.loadDetail(gameRoleId: role.roleId, resonatorId: resonatorId) {
+            if let cached = await storage.loadDetail(gameRoleId: role.roleId, resonatorId: resonatorId) {
                 detailsByRoleId[resonatorId] = cached
-                historyByRoleId[resonatorId] = await WuwaStorage.shared.loadHistory(gameRoleId: role.roleId, resonatorId: resonatorId)
+                historyByRoleId[resonatorId] = await storage.loadHistory(gameRoleId: role.roleId, resonatorId: resonatorId)
                 await computeScoreAndTimeline(for: resonatorId)
             } else {
                 detailErrors[resonatorId] = error.localizedDescription
@@ -445,7 +608,7 @@ final class WuwaStore {
         defer { isImportingGacha = false }
         do {
             let res = try await WuwaKuroAPI.fetchConvenePulls(from: rawURL)
-            let merged = await WuwaStorage.shared.mergePulls(res.records)
+            let merged = await storage.mergePulls(res.records)
             pulls = merged.all
             await recomputeGachaPools()
             syncPlannerFromCurrentPools()
@@ -463,10 +626,10 @@ final class WuwaStore {
         defer { isImportingGacha = false }
         do {
             let gid = activeGameRole?.roleId
-            let merged = try await WuwaStorage.shared.importBackupData(data, gameRoleId: gid)
+            let merged = try await storage.importBackupData(data, gameRoleId: gid)
             pulls = merged.all
             if let gid {
-                historyByRoleId = await WuwaStorage.shared.loadAllHistories(gameRoleId: gid)
+                historyByRoleId = await storage.loadAllHistories(gameRoleId: gid)
                 await recomputeAllScoresAndTimelines()
             }
             await recomputeGachaPools()
@@ -482,7 +645,7 @@ final class WuwaStore {
     }
 
     func exportBackupData() async throws -> Data {
-        try await WuwaStorage.shared.exportBackupData(gameRoleId: activeGameRole?.roleId)
+        try await storage.exportBackupData(gameRoleId: activeGameRole?.roleId)
     }
 
     func recomputeGachaPools() async {
@@ -585,59 +748,61 @@ final class WuwaStore {
 
     func scheduleCalcRecompute() {
         calcTask?.cancel()
+        calcGeneration &+= 1
+        let scheduledGen = calcGeneration
+        let debounce = calcDebounce
         calcTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(40))
+            if debounce > .zero {
+                do {
+                    try await Task.sleep(for: debounce)
+                } catch {
+                    return
+                }
+            }
             guard !Task.isCancelled else { return }
-            await self?.recomputeCalcLab()
+            await self?.recomputeCalcLab(expectedGeneration: scheduledGen)
         }
     }
 
-    func recomputeCalcLab() async {
+    private func isCurrentCalcGeneration(_ gen: UInt64) -> Bool {
+        !Task.isCancelled && calcGeneration == gen
+    }
+
+    func recomputeCalcLab(expectedGeneration: UInt64? = nil) async {
+        let gen: UInt64
+        if let expectedGeneration {
+            guard isCurrentCalcGeneration(expectedGeneration) else { return }
+            gen = expectedGeneration
+        } else {
+            calcTask?.cancel()
+            calcTask = nil
+            calcGeneration &+= 1
+            gen = calcGeneration
+        }
+
         guard let preset = presets.first(where: { $0.id == selectedPresetId }) else {
-            evalBundle = nil
+            if isCurrentCalcGeneration(gen) {
+                evalBundle = nil
+            }
             return
         }
+
         var stringDetails: [String: WuwaResonatorDetail] = [:]
         for slot in preset.slots {
             guard let detail = detailsByRoleId[slot.roleId] else {
-                evalBundle = nil
-                multiGoldBundle = nil
-                sandboxLadders = nil
-                sensitivityBundle = nil
-                graduationReport = nil
-                erCheckup = []
-                teamHistory = nil
+                if isCurrentCalcGeneration(gen) {
+                    evalBundle = nil
+                    multiGoldBundle = nil
+                    sandboxLadders = nil
+                    sensitivityBundle = nil
+                    graduationReport = nil
+                    erCheckup = []
+                    teamHistory = nil
+                }
                 return
             }
             stringDetails[String(slot.roleId)] = detail
         }
-
-        isEvaluatingCalc = true
-        defer { isEvaluatingCalc = false }
-
-        do {
-            let bundle = try await WuwaJSEngine.shared.evaluateTeam(
-                presetId: preset.id,
-                detailsByRoleId: stringDetails,
-                options: calcOptions,
-                overrides: sandboxOverrides
-            )
-            evalBundle = bundle
-        } catch {
-            evalBundle = nil
-        }
-
-        // Load compatible weapons for current sandbox slot
-        if let slotRoleId = preset.slots[safe: selectedLabSlot]?.roleId,
-           let wTypeId = detailsByRoleId[slotRoleId]?.role.weaponTypeId,
-           compatibleWeaponsByType[wTypeId] == nil {
-            if let weapons = try? await WuwaJSEngine.shared.listCompatibleWeapons(weaponTypeId: wTypeId) {
-                compatibleWeaponsByType[wTypeId] = weapons
-            }
-        }
-
-        isEvaluatingLabExtras = true
-        defer { isEvaluatingLabExtras = false }
 
         let budget = multiGoldBudget
         let slot = selectedLabSlot
@@ -652,53 +817,70 @@ final class WuwaStore {
             }
         }
 
-        async let goldRes = try? WuwaJSEngine.shared.evaluateMultiGold(
-            presetId: pid,
-            detailsByRoleId: stringDetails,
-            budgetGold: budget,
-            options: opts,
-            overrides: overrides
-        )
-        async let ladderRes = try? WuwaJSEngine.shared.evaluateSandboxLadders(
-            presetId: pid,
-            detailsByRoleId: stringDetails,
-            slotIndex: slot,
-            options: opts,
-            overrides: overrides
-        )
-        async let sensRes = try? WuwaJSEngine.shared.evaluateSensitivity(
-            presetId: pid,
-            detailsByRoleId: stringDetails,
-            slotIndex: slot,
-            options: opts,
-            overrides: overrides
-        )
-        async let gradRes = try? WuwaJSEngine.shared.evaluateGraduation(
-            presetId: pid,
-            detailsByRoleId: stringDetails,
-            slotIndex: slot,
-            options: opts,
-            overrides: overrides
-        )
-        async let erRes = try? WuwaJSEngine.shared.evaluateErCheckup(
-            presetId: pid,
-            detailsByRoleId: stringDetails,
-            options: opts,
-            overrides: overrides
-        )
-        async let histRes = try? WuwaJSEngine.shared.evaluateTeamHistory(
-            presetId: pid,
-            detailsByRoleId: stringDetails,
-            historiesByRoleId: stringHistories,
-            options: opts
-        )
+        isEvaluatingCalc = true
+        defer {
+            if calcGeneration == gen {
+                isEvaluatingCalc = false
+                isEvaluatingLabExtras = false
+            }
+        }
 
-        multiGoldBundle = await goldRes
-        sandboxLadders = await ladderRes
-        sensitivityBundle = await sensRes
-        graduationReport = await gradRes
-        erCheckup = (await erRes) ?? []
-        teamHistory = await histRes
+        do {
+            let bundle = try await calcEvaluator.evaluateTeam(pid, stringDetails, opts, overrides)
+            guard isCurrentCalcGeneration(gen) else { return }
+            evalBundle = bundle
+        } catch is CancellationError {
+            return
+        } catch {
+            guard isCurrentCalcGeneration(gen) else { return }
+            evalBundle = nil
+            return
+        }
+
+        if calcGeneration == gen {
+            isEvaluatingCalc = false
+        }
+
+        // Load compatible weapons for current sandbox slot
+        if isCurrentCalcGeneration(gen),
+           let slotRoleId = preset.slots[safe: slot]?.roleId,
+           let wTypeId = detailsByRoleId[slotRoleId]?.role.weaponTypeId,
+           compatibleWeaponsByType[wTypeId] == nil {
+            if let weapons = try? await calcEvaluator.listCompatibleWeapons(wTypeId),
+               isCurrentCalcGeneration(gen) {
+                compatibleWeaponsByType[wTypeId] = weapons
+            }
+        }
+
+        guard isCurrentCalcGeneration(gen) else { return }
+        isEvaluatingLabExtras = true
+
+        // Run secondary panels sequentially against the single-context JS actor with generation +
+        // cancellation checks between each stage so rapid slider/chain edits preempt immediately
+        // instead of queuing 6 un-cancellable child tasks and overwriting newer UI state.
+        let goldRes = try? await calcEvaluator.evaluateMultiGold(pid, stringDetails, budget, opts, overrides)
+        guard isCurrentCalcGeneration(gen) else { return }
+        multiGoldBundle = goldRes
+
+        let ladderRes = try? await calcEvaluator.evaluateSandboxLadders(pid, stringDetails, slot, opts, overrides)
+        guard isCurrentCalcGeneration(gen) else { return }
+        sandboxLadders = ladderRes
+
+        let sensRes = try? await calcEvaluator.evaluateSensitivity(pid, stringDetails, slot, opts, overrides)
+        guard isCurrentCalcGeneration(gen) else { return }
+        sensitivityBundle = sensRes
+
+        let gradRes = try? await calcEvaluator.evaluateGraduation(pid, stringDetails, slot, opts, overrides)
+        guard isCurrentCalcGeneration(gen) else { return }
+        graduationReport = gradRes
+
+        let erRes = try? await calcEvaluator.evaluateErCheckup(pid, stringDetails, opts, overrides)
+        guard isCurrentCalcGeneration(gen) else { return }
+        erCheckup = erRes ?? []
+
+        let histRes = try? await calcEvaluator.evaluateTeamHistory(pid, stringDetails, stringHistories, opts)
+        guard isCurrentCalcGeneration(gen) else { return }
+        teamHistory = histRes
     }
 }
 

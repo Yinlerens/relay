@@ -1,10 +1,10 @@
-import CryptoKit
 import Foundation
 
 /// Persistent local store in `Application Support/RelayWuwa/` for snapshots, resonator details,
 /// echo history timelines (SHA-256 fingerprinted), and Convene pull history + backup JSON compatibility.
 actor WuwaStorage {
     static let shared = WuwaStorage()
+    static let historyLimit = 50
 
     private let fm = FileManager.default
     private let rootDir: URL
@@ -64,22 +64,35 @@ actor WuwaStorage {
         detail: WuwaResonatorDetail,
         recordedAt: String? = nil
     ) -> [WuwaResonatorHistoryEntry] {
+        saveDetailWithDelta(gameRoleId: gameRoleId, detail: detail, recordedAt: recordedAt).history
+    }
+
+    /// Saves the latest resonator detail and appends newly changed echo history snapshot(s),
+    /// returning both the updated full timeline and only the newly added entries for incremental cloud sync.
+    func saveDetailWithDelta(
+        gameRoleId: String,
+        detail: WuwaResonatorDetail,
+        recordedAt: String? = nil
+    ) -> (history: [WuwaResonatorHistoryEntry], added: [WuwaResonatorHistoryEntry]) {
         let resonatorId = detail.role.roleId
-        let timestamp = recordedAt ?? ISO8601DateFormatter().string(from: Date())
+        let timestamp = recordedAt ?? SharedDateFormatters.iso8601String()
         let detailFile = detailURL(gameRoleId: gameRoleId, resonatorId: resonatorId)
 
         var history = loadHistory(gameRoleId: gameRoleId, resonatorId: resonatorId)
         let newFingerprint = Self.computeFingerprint(for: detail)
+        var added: [WuwaResonatorHistoryEntry] = []
 
         if history.isEmpty, let oldDetail = readJSON(WuwaResonatorDetail.self, from: detailFile) {
             let oldFp = Self.computeFingerprint(for: oldDetail)
-            history.insert(makeHistoryEntry(
+            let baselineEntry = makeHistoryEntry(
                 id: nextHistoryId(from: history),
                 gameRoleId: gameRoleId,
                 detail: oldDetail,
                 fingerprint: oldFp,
                 recordedAt: timestamp
-            ), at: 0)
+            )
+            history.insert(baselineEntry, at: 0)
+            added.append(baselineEntry)
         }
 
         if history.first?.fingerprint != newFingerprint {
@@ -91,14 +104,18 @@ actor WuwaStorage {
                 recordedAt: timestamp
             )
             history.insert(entry, at: 0)
-            if history.count > 50 {
-                history = Array(history.prefix(50))
+            added.append(entry)
+        }
+
+        if !added.isEmpty {
+            if history.count > Self.historyLimit {
+                history = Array(history.prefix(Self.historyLimit))
             }
             writeJSON(history, to: historyURL(gameRoleId: gameRoleId, resonatorId: resonatorId))
         }
 
         writeJSON(detail, to: detailFile)
-        return history
+        return (history, added)
     }
 
     // MARK: - Echo History
@@ -129,14 +146,19 @@ actor WuwaStorage {
     }
 
     /// Merges incoming history snapshots (e.g. from PC `waveshelf.db` via Relay server) into local storage:
-    /// sorts ascending by ISO timestamp (supporting 9-digit Rust nanoseconds), folds adjacent identical fingerprints
-    /// keeping the earlier timestamp & richest detail, keeps newest-first capped at 50 entries per resonator,
-    /// and backfills missing detail caches for offline viewing / Calc Lab.
+    /// delegates timestamp ordering & adjacent fingerprint folding to `SharedHistoryFingerprint.foldAdjacentHistory`,
+    /// keeps newest-first capped at 50 entries per resonator, accurately counts newly added unfolded entries even
+    /// when capped at 50, and backfills missing detail caches for offline viewing / Calc Lab.
     @discardableResult
     func mergeHistories(
         gameRoleId: String,
         incoming: [WuwaResonatorHistoryEntry]
     ) -> (byRoleId: [Int: [WuwaResonatorHistoryEntry]], added: Int) {
+        struct TaggedHistoryEntry {
+            var entry: WuwaResonatorHistoryEntry
+            var hadExisting: Bool
+        }
+
         var existingByRole = loadAllHistories(gameRoleId: gameRoleId)
         guard !incoming.isEmpty else {
             return (existingByRole, 0)
@@ -153,38 +175,45 @@ actor WuwaStorage {
         var netAdded = 0
         for (resonatorId, newEntries) in incomingByRole {
             let prevList = existingByRole[resonatorId] ?? []
-            let combined = (prevList + newEntries).sorted { lhs, rhs in
-                Self.compareRecordedAtAsc(lhs.recordedAt, rhs.recordedAt)
-            }
+            let taggedExisting = prevList.map { TaggedHistoryEntry(entry: $0, hadExisting: true) }
+            let taggedIncoming = newEntries.map { TaggedHistoryEntry(entry: $0, hadExisting: false) }
 
-            var folded: [WuwaResonatorHistoryEntry] = []
-            for item in combined {
-                if var last = folded.last, last.fingerprint == item.fingerprint {
-                    if last.detail == nil, item.detail != nil { last.detail = item.detail }
-                    if last.attributes.isEmpty, !item.attributes.isEmpty { last.attributes = item.attributes }
-                    if last.echoes.isEmpty, !item.echoes.isEmpty { last.echoes = item.echoes }
-                    if last.weaponName.isEmpty, !item.weaponName.isEmpty { last.weaponName = item.weaponName }
-                    if last.weaponLevel == 0, item.weaponLevel > 0 { last.weaponLevel = item.weaponLevel }
-                    if last.weaponResonanceLevel == 0, item.weaponResonanceLevel > 0 {
-                        last.weaponResonanceLevel = item.weaponResonanceLevel
+            let folded = SharedHistoryFingerprint.foldAdjacentHistory(
+                existing: taggedExisting,
+                incoming: taggedIncoming,
+                limit: Self.historyLimit,
+                recordedAt: { $0.entry.recordedAt },
+                fingerprint: { $0.entry.fingerprint },
+                mergeDuplicate: { earlier, later in
+                    earlier.hadExisting = earlier.hadExisting || later.hadExisting
+                    if earlier.entry.detail == nil, later.entry.detail != nil {
+                        earlier.entry.detail = later.entry.detail
                     }
-                    folded[folded.count - 1] = last
-                } else {
-                    folded.append(item)
+                    if earlier.entry.attributes.isEmpty, !later.entry.attributes.isEmpty {
+                        earlier.entry.attributes = later.entry.attributes
+                    }
+                    if earlier.entry.echoes.isEmpty, !later.entry.echoes.isEmpty {
+                        earlier.entry.echoes = later.entry.echoes
+                    }
+                    if earlier.entry.weaponName.isEmpty, !later.entry.weaponName.isEmpty {
+                        earlier.entry.weaponName = later.entry.weaponName
+                    }
+                    if earlier.entry.weaponLevel == 0, later.entry.weaponLevel > 0 {
+                        earlier.entry.weaponLevel = later.entry.weaponLevel
+                    }
+                    if earlier.entry.weaponResonanceLevel == 0, later.entry.weaponResonanceLevel > 0 {
+                        earlier.entry.weaponResonanceLevel = later.entry.weaponResonanceLevel
+                    }
+                },
+                assignSequentialId: { tagged, seqId in
+                    tagged.entry.id = seqId
                 }
-            }
+            )
 
-            let capped = Array(folded.suffix(50))
-            // Assign monotonic IDs 1...N ascending in chronological order, then reverse so newest is first.
-            var newestFirst: [WuwaResonatorHistoryEntry] = []
-            newestFirst.reserveCapacity(capped.count)
-            for (idx, var entry) in capped.enumerated() {
-                entry.id = idx + 1
-                newestFirst.append(entry)
-            }
-            newestFirst.reverse()
+            let newestFirst = folded.newestFirst.map(\.entry)
+            let roleAdded = folded.newestFirst.reduce(0) { $0 + ($1.hadExisting ? 0 : 1) }
+            netAdded += roleAdded
 
-            netAdded += max(0, newestFirst.count - prevList.count)
             existingByRole[resonatorId] = newestFirst
             writeJSON(newestFirst, to: historyURL(gameRoleId: gameRoleId, resonatorId: resonatorId))
 
@@ -199,37 +228,7 @@ actor WuwaStorage {
     }
 
     nonisolated static func parseISO8601Timestamp(_ raw: String) -> TimeInterval? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != "current" else { return nil }
-        let withT = trimmed.contains("T") ? trimmed : trimmed.replacingOccurrences(of: " ", with: "T")
-        // Collapse >3 fractional digits (e.g. Rust Chrono's 9-digit nanoseconds) to milliseconds.
-        let normalized = withT.replacingOccurrences(
-            of: #"(\.\d{3})\d+"#,
-            with: "$1",
-            options: .regularExpression
-        )
-        let fracFormatter = ISO8601DateFormatter()
-        fracFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = fracFormatter.date(from: normalized) {
-            return d.timeIntervalSince1970
-        }
-        let plainFormatter = ISO8601DateFormatter()
-        plainFormatter.formatOptions = [.withInternetDateTime]
-        if let d = plainFormatter.date(from: normalized) {
-            return d.timeIntervalSince1970
-        }
-        let spaceFmt = DateFormatter()
-        spaceFmt.locale = Locale(identifier: "en_US_POSIX")
-        spaceFmt.timeZone = TimeZone(secondsFromGMT: 8 * 3600)
-        spaceFmt.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
-        return spaceFmt.date(from: normalized)?.timeIntervalSince1970
-    }
-
-    nonisolated private static func compareRecordedAtAsc(_ lhs: String, _ rhs: String) -> Bool {
-        if let t1 = parseISO8601Timestamp(lhs), let t2 = parseISO8601Timestamp(rhs), t1 != t2 {
-            return t1 < t2
-        }
-        return lhs < rhs
+        SharedDateFormatters.parseISO8601Timestamp(raw)
     }
 
     nonisolated static func computeFingerprint(for detail: WuwaResonatorDetail) -> String {
@@ -240,12 +239,16 @@ actor WuwaStorage {
             weaponPart = "0:0:0"
         }
         let echoParts = detail.echoes.map { echo in
-            let mains = echo.mainProps.map { "\($0.name.trimmingCharacters(in: .whitespaces))=\($0.value.trimmingCharacters(in: .whitespaces))" }.joined(separator: ",")
-            let subs = echo.subProps.map { "\($0.name.trimmingCharacters(in: .whitespaces))=\($0.value.trimmingCharacters(in: .whitespaces))" }.joined(separator: ",")
+            let mains = SharedHistoryFingerprint.canonicalKeyValueList(
+                echo.mainProps.map { ($0.name, $0.value) }
+            )
+            let subs = SharedHistoryFingerprint.canonicalKeyValueList(
+                echo.subProps.map { ($0.name, $0.value) }
+            )
             return "\(echo.phantomId):\(echo.cost):\(echo.level):[\(mains)]:[\(subs)]"
         }.joined(separator: ";")
         let material = "lv=\(detail.role.level)|ch=\(detail.role.chainLevel)|wp=\(weaponPart)|ec=\(echoParts)"
-        return SHA256.hash(data: Data(material.utf8)).map { String(format: "%02x", $0) }.joined()
+        return SharedHistoryFingerprint.sha256Hex(material)
     }
 
     private func makeHistoryEntry(
@@ -306,7 +309,7 @@ actor WuwaStorage {
         let histories = gameRoleId.map { loadAllHistoriesList(gameRoleId: $0) }
         let bundle = WuwaBackupBundle(
             schemaVersion: 1,
-            exportedAt: ISO8601DateFormatter().string(from: Date()),
+            exportedAt: SharedDateFormatters.iso8601String(),
             pulls: loadPulls(),
             settings: [:],
             catalogStates: [],
@@ -356,8 +359,7 @@ actor WuwaStorage {
     }
 
     private func safeComponent(_ raw: String) -> String {
-        let cleaned = raw.filter { $0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" }
-        return cleaned.isEmpty ? "default" : cleaned
+        SharedHistoryFingerprint.safePathComponent(raw)
     }
 
     private func readJSON<T: Decodable>(_ type: T.Type, from url: URL) -> T? {

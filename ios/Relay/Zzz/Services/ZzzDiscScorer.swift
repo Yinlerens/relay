@@ -130,12 +130,7 @@ enum ZzzDiscScorer {
             var subItems: [ZzzScoredSubProperty] = []
 
             for sub in disc.subProperties {
-                let isValid: Bool
-                if source == .official && effectiveIds.isEmpty {
-                    isValid = sub.valid
-                } else {
-                    isValid = sub.valid || effectiveIds.contains(sub.propertyId)
-                }
+                let isValid = sub.valid || effectiveIds.contains(sub.propertyId)
                 if isValid {
                     discHits += max(1, sub.level)
                     discUpgrades += max(0, sub.add)
@@ -146,7 +141,10 @@ enum ZzzDiscScorer {
             }
 
             computedTotalHits += discHits
-            let isAllHit = !disc.subProperties.isEmpty && invalidUpgrades == 0 && (disc.invalidPropertyCnt == 0)
+            let isAllHit = discHits > 0
+                && !disc.subProperties.isEmpty
+                && invalidUpgrades == 0
+                && (disc.invalidPropertyCnt == 0)
             scoredDiscs.append(
                 ZzzDiscScoreItem(
                     disc: disc,
@@ -154,7 +152,7 @@ enum ZzzDiscScorer {
                     validHits: discHits,
                     validUpgrades: discUpgrades,
                     grade: discGrade(validHits: discHits),
-                    allHit: disc.allHit || isAllHit
+                    allHit: discHits > 0 && (disc.allHit || isAllHit)
                 )
             )
         }
@@ -184,7 +182,7 @@ enum ZzzDiscScorer {
             if let existing = counts[suit.suitId] {
                 counts[suit.suitId] = (existing.suit, existing.count + 1)
             } else {
-                counts[suit.suitId] = (suit, max(1, suit.own > 0 ? 1 : 1))
+                counts[suit.suitId] = (suit, 1)
             }
         }
         return counts.values
@@ -205,6 +203,11 @@ enum ZzzDiscScorer {
                 if $0.pieces != $1.pieces { return $0.pieces > $1.pieces }
                 return $0.suitId < $1.suitId
             }
+    }
+
+    /// Safely indexes discs by slot, keeping the latest disc if malformed upstream data repeats a slot.
+    static func indexDiscsBySlot(_ discs: [ZzzDriveDisc]) -> [Int: ZzzDriveDisc] {
+        Dictionary(discs.map { ($0.slot, $0) }, uniquingKeysWith: { _, latest in latest })
     }
 
     // MARK: - Timeline Builder
@@ -303,12 +306,15 @@ enum ZzzDiscScorer {
         return out
     }
 
-    private static func diffDiscSlots(current: [ZzzDriveDisc], previous: [ZzzDriveDisc]) -> [Int] {
-        let curBySlot = Dictionary(uniqueKeysWithValues: current.map { ($0.slot, $0) })
-        let prevBySlot = Dictionary(uniqueKeysWithValues: previous.map { ($0.slot, $0) })
+    static func diffDiscSlots(current: [ZzzDriveDisc], previous: [ZzzDriveDisc]) -> [Int] {
+        let curGrouped = Dictionary(grouping: current, by: \.slot)
+        let prevGrouped = Dictionary(grouping: previous, by: \.slot)
+        let allSlots = Set(1...6).union(curGrouped.keys).union(prevGrouped.keys).sorted()
         var changed: [Int] = []
-        for slot in 1...6 {
-            if curBySlot[slot] != prevBySlot[slot] {
+        for slot in allSlots {
+            let curBucket = (curGrouped[slot] ?? []).sorted { $0.id < $1.id }
+            let prevBucket = (prevGrouped[slot] ?? []).sorted { $0.id < $1.id }
+            if curBucket != prevBucket {
                 changed.append(slot)
             }
         }
@@ -364,11 +370,13 @@ enum ZzzDiscScorer {
     }
 
     static func formatRecordedAt(_ raw: String) -> String {
-        if let ts = ZzzStorage.parseISO8601Timestamp(raw) {
-            let fmt = DateFormatter()
-            fmt.locale = Locale(identifier: "zh_CN")
-            fmt.dateFormat = "MM-dd HH:mm"
-            return fmt.string(from: Date(timeIntervalSince1970: ts))
+        if let date = SharedDateFormatters.parseISO8601Date(raw) {
+            return SharedDateFormatters.formatDate(
+                date,
+                format: "MM-dd HH:mm",
+                timeZone: .current,
+                localeIdentifier: "zh_CN"
+            )
         }
         return raw
     }

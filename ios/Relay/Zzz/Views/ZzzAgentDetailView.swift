@@ -684,7 +684,7 @@ struct ZzzAgentDetailView: View {
 
             if let entry, !entry.discs.isEmpty {
                 let sortedDiscs = entry.discs.sorted { ($0.slot, $0.id) < ($1.slot, $1.id) }
-                let prevBySlot = Dictionary(uniqueKeysWithValues: (prevEntry?.discs ?? []).map { ($0.slot, $0) })
+                let prevBySlot = ZzzDiscScorer.indexDiscsBySlot(prevEntry?.discs ?? [])
                 let changedCount = prevEntry == nil ? 0 : sortedDiscs.reduce(0) { acc, d in
                     acc + (prevBySlot[d.slot] != d ? 1 : 0)
                 }

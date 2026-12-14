@@ -365,4 +365,305 @@ final class WuwaEngineTests: XCTestCase {
         XCTAssertNotNil(timeline[0].scoreDelta)
         XCTAssertGreaterThan(timeline[1].score, timeline[2].score)
     }
+
+    func testStorageMergeHistoriesCountsNetAddedAccuratelyAtFiftyEntryCap() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wuwa-cap-merge-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let storage = WuwaStorage(directory: tmpDir)
+
+        let baseTime = Date(timeIntervalSince1970: 1_760_000_000)
+        let seedEntries: [WuwaResonatorHistoryEntry] = (1...50).map { i in
+            WuwaResonatorHistoryEntry(
+                id: i,
+                gameRoleId: "100385406",
+                resonatorId: 1210,
+                fingerprint: "wuwa-fp-\(i)",
+                recordedAt: SharedDateFormatters.iso8601String(from: baseTime.addingTimeInterval(Double(i * 60))),
+                level: 90,
+                chainLevel: 3,
+                weaponName: "永远的启明星",
+                weaponLevel: 90,
+                weaponResonanceLevel: 1,
+                attributes: [],
+                echoes: [],
+                detail: nil
+            )
+        }
+        let seeded = await storage.mergeHistories(gameRoleId: "100385406", incoming: seedEntries)
+        XCTAssertEqual(seeded.byRoleId[1210]?.count, 50)
+        XCTAssertEqual(seeded.added, 50)
+
+        // Incoming adds 3 new distinct builds + 1 adjacent duplicate of #53 -> netAdded must be 3 despite 50-entry cap.
+        let incoming: [WuwaResonatorHistoryEntry] = [
+            WuwaResonatorHistoryEntry(
+                id: 901, gameRoleId: "100385406", resonatorId: 1210, fingerprint: "wuwa-fp-51",
+                recordedAt: SharedDateFormatters.iso8601String(from: baseTime.addingTimeInterval(Double(51 * 60))),
+                level: 90, chainLevel: 3, weaponName: "永远的启明星", weaponLevel: 90, weaponResonanceLevel: 1,
+                attributes: [], echoes: [], detail: nil
+            ),
+            WuwaResonatorHistoryEntry(
+                id: 902, gameRoleId: "100385406", resonatorId: 1210, fingerprint: "wuwa-fp-52",
+                recordedAt: SharedDateFormatters.iso8601String(from: baseTime.addingTimeInterval(Double(52 * 60))),
+                level: 90, chainLevel: 3, weaponName: "永远的启明星", weaponLevel: 90, weaponResonanceLevel: 1,
+                attributes: [], echoes: [], detail: nil
+            ),
+            WuwaResonatorHistoryEntry(
+                id: 903, gameRoleId: "100385406", resonatorId: 1210, fingerprint: "wuwa-fp-53",
+                recordedAt: SharedDateFormatters.iso8601String(from: baseTime.addingTimeInterval(Double(53 * 60))),
+                level: 90, chainLevel: 3, weaponName: "永远的启明星", weaponLevel: 90, weaponResonanceLevel: 1,
+                attributes: [], echoes: [], detail: nil
+            ),
+            WuwaResonatorHistoryEntry(
+                id: 904, gameRoleId: "100385406", resonatorId: 1210, fingerprint: "wuwa-fp-53",
+                recordedAt: SharedDateFormatters.iso8601String(from: baseTime.addingTimeInterval(Double(54 * 60))),
+                level: 90, chainLevel: 3, weaponName: "永远的启明星", weaponLevel: 90, weaponResonanceLevel: 1,
+                attributes: [], echoes: [], detail: nil
+            ),
+        ]
+
+        let merged = await storage.mergeHistories(gameRoleId: "100385406", incoming: incoming)
+        XCTAssertEqual(merged.byRoleId[1210]?.count, 50)
+        XCTAssertEqual(merged.added, 3)
+        XCTAssertEqual(merged.byRoleId[1210]?.first?.fingerprint, "wuwa-fp-53")
+
+        // Duplicate merge of the newest fingerprint must report netAdded == 0.
+        let dupMerged = await storage.mergeHistories(gameRoleId: "100385406", incoming: [incoming[3]])
+        XCTAssertEqual(dupMerged.byRoleId[1210]?.count, 50)
+        XCTAssertEqual(dupMerged.added, 0)
+    }
+
+    @MainActor
+    func testRecomputeCalcLabGenerationPreventsStaleOverwriteAndSkipsSecondaryCalls() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wuwa-calc-race-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let storage = WuwaStorage(directory: tmpDir)
+
+        let details = makeAimisiTeamDetails()
+        let aimisi = try XCTUnwrap(details["1210"])
+
+        let preset = WuwaTeamPresetSummary(
+            id: "test-solo",
+            teamGroup: "test",
+            variantLabel: nil,
+            name: "测试队伍",
+            subtitle: "",
+            cycleSeconds: 25,
+            loopCycleSeconds: 25,
+            slots: [
+                WuwaSlotSpec(
+                    roleId: 1210,
+                    name: "爱弥斯",
+                    roleLabel: "主C",
+                    forceModal: nil,
+                    forceSonata5pc: nil,
+                    minEnergyRegen: nil
+                ),
+            ],
+            notes: [],
+            stepCount: 1
+        )
+
+        let slowGate = WuwaSlowCalcGate()
+        let extraChains = WuwaTestRecorder<Int>()
+
+        let mockEvaluator = WuwaCalcLabEvaluator(
+            evaluateTeam: { _, _, _, overrides in
+                let chain = overrides["0"]?.chain ?? 0
+                if chain == 1 {
+                    await slowGate.markEnteredAndWaitForRelease()
+                    return Self.makeTestEvalBundle(preset: preset, dpr: 111_000)
+                }
+                return Self.makeTestEvalBundle(preset: preset, dpr: 666_000)
+            },
+            listCompatibleWeapons: { _ in [] },
+            evaluateMultiGold: { _, _, _, _, overrides in
+                let chain = overrides["0"]?.chain ?? 0
+                await extraChains.append(chain)
+                return WuwaMultiGoldBundle(multi: nil, nextSingle: nil)
+            },
+            evaluateSandboxLadders: { _, _, _, _, _ in
+                WuwaSandboxLadders(chainLadder: [], weaponRankLadder: [])
+            },
+            evaluateSensitivity: { _, _, _, _, _ in
+                WuwaSensitivityBundle(substats: [], mainStats: [], weakestEchoes: [])
+            },
+            evaluateGraduation: { _, _, _, _, _ in nil },
+            evaluateErCheckup: { _, _, _, _ in [] },
+            evaluateTeamHistory: { _, _, _, _ in nil }
+        )
+
+        let store = WuwaStore(
+            storage: storage,
+            calcEvaluator: mockEvaluator,
+            calcDebounce: .zero,
+            loadPersistedSession: false
+        )
+        store.presets = [preset]
+        store.selectedPresetId = preset.id
+        store.detailsByRoleId = [1210: aimisi]
+
+        // Launch slow older computation (chain = 1, DPR = 111_000)
+        store.sandboxOverrides = ["0": WuwaSlotSandboxOverride(chain: 1)]
+        let slowTask = Task { @MainActor in
+            await store.recomputeCalcLab()
+        }
+        await slowGate.waitUntilEntered()
+
+        // Start newer faster computation (chain = 6, DPR = 666_000) while chain = 1 is still suspended
+        store.sandboxOverrides = ["0": WuwaSlotSandboxOverride(chain: 6)]
+        await store.recomputeCalcLab()
+        XCTAssertEqual(store.evalBundle?.result?.totalDpr, 666_000)
+
+        // Release stale computation and confirm it cannot overwrite newer UI state or invoke extra stages
+        await slowGate.release()
+        await slowTask.value
+
+        XCTAssertEqual(store.evalBundle?.result?.totalDpr, 666_000)
+        XCTAssertFalse(store.isEvaluatingCalc)
+        XCTAssertFalse(store.isEvaluatingLabExtras)
+
+        let ranExtrasFor = await extraChains.all()
+        XCTAssertEqual(ranExtrasFor, [6])
+    }
+
+    private static func makeTestEvalBundle(preset: WuwaTeamPresetSummary, dpr: Double) -> WuwaTeamEvalBundle {
+        let result = WuwaTeamCalcResult(
+            preset: preset,
+            mode: "loop",
+            cycleSeconds: 25,
+            enemyLevel: 100,
+            enemyBaseRes: 0.1,
+            stageCritDmg: 0,
+            stageDmgBonus: 0,
+            stageElement: "all",
+            members: [],
+            totalDpr: dpr,
+            teamDps: dpr / 25,
+            contributions: [],
+            steps: []
+        )
+        return WuwaTeamEvalBundle(baseResult: result, result: result)
+    }
+
+    @MainActor
+    func testLoadResonatorDetailPushesOnlyNewlyAddedEntries() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wuwa-incremental-push-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let storage = WuwaStorage(directory: tmpDir)
+
+        let details = makeAimisiTeamDetails()
+        let moning = try XCTUnwrap(details["1209"])
+        let baseAimisi = try XCTUnwrap(details["1210"])
+        var upgradedAimisi = baseAimisi
+        upgradedAimisi.echoes[0].subProps.append(prop("暴击伤害", "15.0%"))
+
+        // Pre-seed history for another resonator (1209) and baseline for 1210
+        _ = await storage.saveDetail(gameRoleId: "100385406", detail: moning, recordedAt: "2026-11-20T08:00:00Z")
+        _ = await storage.saveDetail(gameRoleId: "100385406", detail: baseAimisi, recordedAt: "2026-11-20T09:00:00Z")
+
+        let responseBox = WuwaDetailResponseBox(detail: baseAimisi)
+        let store = WuwaStore(
+            storage: storage,
+            calcEvaluator: .live,
+            fetchResonatorDetail: { _, _, _ in
+                await responseBox.current()
+            },
+            calcDebounce: .zero,
+            loadPersistedSession: false
+        )
+        store.session = WuwaSecureSession(
+            token: "tok",
+            deviceId: "dev",
+            mobileMasked: "138****0000",
+            userId: "1",
+            userName: "tester",
+            signature: ""
+        )
+        store.snapshot = WuwaCommunitySnapshot(
+            loggedIn: true,
+            profile: nil,
+            roles: [
+                WuwaCommunityRole(
+                    id: "1",
+                    userId: "1",
+                    serverId: "76402e5b20be2c39f095a152090afddc",
+                    serverName: "鸣潮",
+                    roleId: "100385406",
+                    roleName: "漂泊者",
+                    isDefault: true,
+                    gameLevel: "80",
+                    roleNum: 2,
+                    phantomPercent: 100,
+                    achievementCount: 100
+                ),
+            ],
+            selectedRoleId: "100385406",
+            resonators: [],
+            lastSyncedAt: nil,
+            notice: nil
+        )
+
+        var pushedBatches: [[WuwaResonatorHistoryEntry]] = []
+        store.historyPushHandler = { entries in
+            pushedBatches.append(entries)
+        }
+
+        // Refreshing unchanged detail must push zero entries (never re-pushing 1209 or old 1210 entries).
+        await store.loadResonatorDetail(1210, forceRefresh: true)
+        XCTAssertTrue(pushedBatches.isEmpty)
+
+        // Refreshing changed detail must push ONLY the 1 newly added entry for 1210.
+        await responseBox.update(upgradedAimisi)
+        await store.loadResonatorDetail(1210, forceRefresh: true)
+        XCTAssertEqual(pushedBatches.count, 1)
+        XCTAssertEqual(pushedBatches[0].count, 1)
+        XCTAssertEqual(pushedBatches[0][0].resonatorId, 1210)
+        XCTAssertEqual(pushedBatches[0][0].fingerprint, WuwaStorage.computeFingerprint(for: upgradedAimisi))
+    }
+}
+
+private actor WuwaSlowCalcGate {
+    private var entered = false
+    private var released = false
+    private var enterWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func markEnteredAndWaitForRelease() async {
+        entered = true
+        enterWaiter?.resume()
+        enterWaiter = nil
+        if released { return }
+        await withCheckedContinuation { cont in
+            releaseWaiter = cont
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { cont in
+            enterWaiter = cont
+        }
+    }
+
+    func release() {
+        released = true
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+}
+
+private actor WuwaTestRecorder<Value: Sendable> {
+    private var values: [Value] = []
+    func append(_ value: Value) { values.append(value) }
+    func all() -> [Value] { values }
+}
+
+private actor WuwaDetailResponseBox {
+    private var detail: WuwaResonatorDetail
+    init(detail: WuwaResonatorDetail) { self.detail = detail }
+    func current() -> WuwaResonatorDetail { detail }
+    func update(_ next: WuwaResonatorDetail) { detail = next }
 }

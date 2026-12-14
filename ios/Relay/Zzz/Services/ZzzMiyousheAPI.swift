@@ -40,10 +40,142 @@ enum ZzzMiyousheAPI {
     static let osBindURL = "https://api-os-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie?game_biz=nap_global"
     static let deviceFpURL = "https://public-data-api.mihoyo.com/device-fp/api/getFp"
 
-    static let cnUserAgent =
-        "Mozilla/5.0 (Linux; Android 13; PHK110 Build/SKQ1.221119.001; wv) "
-        + "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
-        + "Chrome/126.0.6478.133 Mobile Safari/537.36 miHoYoBBS/\(mysVersion)"
+    /// Dedicated ephemeral session with global `HTTPCookieStorage` disabled to prevent cross-account
+    /// or cross-module cookie contamination when manually attaching `Cookie` headers.
+    static let isolatedSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 35
+        return URLSession(configuration: config)
+    }()
+
+    private struct DeviceProfile: Sendable {
+        let brand: String
+        let manufacturer: String
+        let model: String
+        let deviceType: String
+        let board: String
+        let screenSize: String
+        let osVersion: String
+        let sdkVersion: String
+        let buildId: String
+        let display: String
+        let deviceInfo: String
+        let romCapacity: Int
+        let ramCapacity: Int
+
+        var userAgent: String {
+            "Mozilla/5.0 (Linux; Android \(osVersion); \(model) Build/\(buildId); wv) "
+            + "AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 "
+            + "Chrome/126.0.6478.133 Mobile Safari/537.36 miHoYoBBS/\(ZzzMiyousheAPI.mysVersion)"
+        }
+    }
+
+    private static let deviceProfiles: [DeviceProfile] = [
+        DeviceProfile(
+            brand: "Xiaomi",
+            manufacturer: "Xiaomi",
+            model: "23116PN5BC",
+            deviceType: "houji",
+            board: "pineapple",
+            screenSize: "1200x2670",
+            osVersion: "14",
+            sdkVersion: "34",
+            buildId: "UKQ1.230804.001",
+            display: "UKQ1.230804.001 release-keys",
+            deviceInfo: "Xiaomi/houji/houji:14/UKQ1.230804.001/V816.0.32.0:user/release-keys",
+            romCapacity: 512,
+            ramCapacity: 16384
+        ),
+        DeviceProfile(
+            brand: "vivo",
+            manufacturer: "vivo",
+            model: "V2309A",
+            deviceType: "PD2309",
+            board: "k6989v1_64",
+            screenSize: "1260x2800",
+            osVersion: "14",
+            sdkVersion: "34",
+            buildId: "UP1A.231005.007",
+            display: "PD2309_A_14.0.15.6",
+            deviceInfo: "vivo/PD2309/PD2309:14/UP1A.231005.007/compiler:user/release-keys",
+            romCapacity: 256,
+            ramCapacity: 12288
+        ),
+        DeviceProfile(
+            brand: "OPPO",
+            manufacturer: "OPPO",
+            model: "PHZ110",
+            deviceType: "OP594DL1",
+            board: "pineapple",
+            screenSize: "1264x2780",
+            osVersion: "14",
+            sdkVersion: "34",
+            buildId: "UKQ1.230924.001",
+            display: "PHZ110_14.0.1.502(CN01)",
+            deviceInfo: "OPPO/PHZ110/OP594DL1:14/UKQ1.230924.001/U.16f8e21_1_1:user/release-keys",
+            romCapacity: 512,
+            ramCapacity: 16384
+        ),
+        DeviceProfile(
+            brand: "samsung",
+            manufacturer: "samsung",
+            model: "SM-S9210",
+            deviceType: "e1q",
+            board: "pineapple",
+            screenSize: "1080x2340",
+            osVersion: "14",
+            sdkVersion: "34",
+            buildId: "UP1A.231005.007",
+            display: "UP1A.231005.007.S9210ZCU2AXD1",
+            deviceInfo: "samsung/e1qzhx/e1q:14/UP1A.231005.007/S9210ZCU2AXD1:user/release-keys",
+            romCapacity: 256,
+            ramCapacity: 12288
+        ),
+    ]
+
+    private static func stableSeed(for input: String) -> UInt64 {
+        let digest = Array(SHA256.hash(data: Data(input.utf8)))
+        var value: UInt64 = 0
+        for i in 0..<8 {
+            value = (value << 8) | UInt64(digest[i])
+        }
+        return value
+    }
+
+    private static func profile(for deviceId: String) -> DeviceProfile {
+        let idx = Int(stableSeed(for: "profile:\(deviceId)") % UInt64(deviceProfiles.count))
+        return deviceProfiles[idx]
+    }
+
+    static func cnUserAgent(for deviceId: String) -> String {
+        profile(for: deviceId).userAgent
+    }
+
+    /// Maps a Miyoushe/HoYoLAB response `retcode` into `ZzzAPIError`.
+    /// `retcode == -100` always signals an expired/invalid login session regardless of DS attachment,
+    /// whereas `±10001` only retries DS once before escalating to `.cookieExpired`.
+    static func mapRetcodeError(retcode: Int, message: String, attachDS: Bool) -> ZzzAPIError? {
+        switch retcode {
+        case 0:
+            return nil
+        case 1034, 10035, 5003, 10041:
+            return .riskControl1034
+        case -100:
+            return .cookieExpired
+        case 10001, -10001:
+            if attachDS {
+                return .cookieExpired
+            }
+            return .upstream(code: retcode, message: message)
+        default:
+            return .upstream(code: retcode, message: message)
+        }
+    }
 
     // MARK: - Helpers
 
@@ -142,63 +274,85 @@ enum ZzzMiyousheAPI {
 
     // MARK: - Device Fingerprint
 
-    static func fetchDeviceFp(deviceId: String) async -> String {
-        let fallbackFp = String(md5Hex("zzz-fp:\(deviceId)").prefix(13))
-        guard let url = URL(string: deviceFpURL) else { return fallbackFp }
-
-        let seedId = UUID().uuidString.lowercased()
-        let seedTime = String(Int(Date().timeIntervalSince1970 * 1000))
+    /// Builds deterministic per-device `ext_fields` for `getFp`, avoiding fixed single-device spoofing
+    /// and ensuring `appUpdateTimeDiff` / `appInstallTimeDiff` represent realistic millisecond deltas.
+    static func buildDeviceFpExtFields(deviceId: String) -> [String: Any] {
+        let dev = profile(for: deviceId)
+        let seedA = stableSeed(for: "fp-a:\(deviceId)")
+        let seedB = stableSeed(for: "fp-b:\(deviceId)")
         let oaid = String(md5Hex("oaid:\(deviceId)").prefix(16))
-        let extFields: [String: Any] = [
+        let hostSuffix = String(md5Hex("host:\(deviceId)").prefix(8))
+
+        let romRemain = max(32, dev.romCapacity - Int(seedA % UInt64(max(32, dev.romCapacity / 2))))
+        let sdCapacity = dev.romCapacity * 940
+        let sdRemain = romRemain * 940
+        let ramCapacity = dev.ramCapacity * 30
+        let ramRemain = Int(Double(ramCapacity) * (0.35 + Double(seedB % 30) / 100.0))
+        let batteryStatus = 35 + Int(seedA % 56)
+
+        // Realistic non-negative duration deltas (ms), never raw Unix epoch timestamps.
+        let appUpdateTimeDiff = Int(seedB % 3_600_000)
+        let appInstallTimeDiff = appUpdateTimeDiff + Int((seedA % 14 + 1) * 86_400_000)
+
+        return [
             "proxyStatus": 0,
             "isRoot": 0,
-            "romCapacity": "512",
-            "deviceName": "PHK110",
-            "productName": "PHK110",
-            "romRemain": "491",
-            "hostname": "dg02-pool06-kvm82",
-            "screenSize": "1264x2640",
+            "romCapacity": String(dev.romCapacity),
+            "deviceName": dev.model,
+            "productName": dev.deviceType,
+            "romRemain": String(romRemain),
+            "hostname": "android-\(hostSuffix)",
+            "screenSize": dev.screenSize,
             "isTablet": 0,
-            "model": "PHK110",
-            "brand": "OnePlus",
+            "model": dev.model,
+            "brand": dev.brand,
             "hardware": "qcom",
-            "deviceType": "OP5913L1",
+            "deviceType": dev.deviceType,
             "devId": "REL",
             "serialNumber": "unknown",
-            "sdCapacity": 480000,
+            "sdCapacity": sdCapacity,
             "buildTime": "1717740969000",
-            "buildUser": "root",
+            "buildUser": "build",
             "simState": 5,
-            "ramRemain": "210000",
-            "appUpdateTimeDiff": Int(Date().timeIntervalSince1970 * 1000),
-            "deviceInfo": "OnePlus/PHK110/OP5913L1:14/SKQ1.221119.001/T.1328291_b9_41:user/release-keys",
+            "ramRemain": String(ramRemain),
+            "appUpdateTimeDiff": appUpdateTimeDiff,
+            "deviceInfo": dev.deviceInfo,
             "buildType": "user",
-            "sdkVersion": "34",
+            "sdkVersion": dev.sdkVersion,
             "ui_mode": "UI_MODE_TYPE_NORMAL",
             "isMockLocation": 0,
             "cpuType": "arm64-v8a",
             "isAirMode": 0,
             "ringMode": 1,
             "chargeStatus": 1,
-            "manufacturer": "OnePlus",
+            "manufacturer": dev.manufacturer,
             "emulatorStatus": 0,
             "appMemory": "512",
-            "osVersion": "14",
-            "vendor": "中国联通",
-            "sdRemain": 210000,
+            "osVersion": dev.osVersion,
+            "vendor": "unknown",
+            "sdRemain": sdRemain,
             "buildTags": "release-keys",
             "packageName": "com.mihoyo.hyperion",
             "networkType": "WiFi",
             "oaid": oaid,
             "debugStatus": 0,
-            "ramCapacity": "480000",
-            "display": "PHK110_14.0.0.810(CN01)",
-            "appInstallTimeDiff": seedTime,
+            "ramCapacity": String(ramCapacity),
+            "display": dev.display,
+            "appInstallTimeDiff": String(appInstallTimeDiff),
             "packageVersion": mysVersion,
-            "batteryStatus": 50,
+            "batteryStatus": batteryStatus,
             "hasKeyboard": 0,
-            "board": "taro",
+            "board": dev.board,
         ]
+    }
+
+    static func fetchDeviceFp(deviceId: String, urlSession: URLSession = isolatedSession) async -> String {
+        let fallbackFp = String(md5Hex("zzz-fp:\(deviceId)").prefix(13))
+        guard let url = URL(string: deviceFpURL) else { return fallbackFp }
+
+        let seedId = UUID().uuidString.lowercased()
+        let seedTime = String(Int(Date().timeIntervalSince1970 * 1000))
+        let extFields = buildDeviceFpExtFields(deviceId: deviceId)
         guard let extData = try? JSONSerialization.data(withJSONObject: extFields, options: [.sortedKeys]),
               let extStr = String(data: extData, encoding: .utf8) else {
             return fallbackFp
@@ -219,13 +373,13 @@ enum ZzzMiyousheAPI {
         request.httpMethod = "POST"
         request.timeoutInterval = 10
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(cnUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(cnUserAgent(for: deviceId), forHTTPHeaderField: "User-Agent")
         request.setValue(mysVersion, forHTTPHeaderField: "x-rpc-app_version")
         request.setValue("5", forHTTPHeaderField: "x-rpc-client_type")
         request.setValue("https://webstatic.mihoyo.com/", forHTTPHeaderField: "Referer")
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        guard let (data, resp) = try? await URLSession.shared.data(for: request),
+        guard let (data, resp) = try? await urlSession.data(for: request),
               let http = resp as? HTTPURLResponse,
               (200..<300).contains(http.statusCode),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -243,7 +397,8 @@ enum ZzzMiyousheAPI {
         cookie: String,
         isOverseas: Bool,
         deviceId: String,
-        deviceFp: String
+        deviceFp: String,
+        urlSession: URLSession = isolatedSession
     ) async throws -> (roles: [ZzzGameRole], resolvedOverseas: Bool) {
         let primaryURL = isOverseas ? osBindURL : cnBindURL
         let primaryRoles = try await requestRoles(
@@ -251,7 +406,8 @@ enum ZzzMiyousheAPI {
             cookie: cookie,
             isOverseas: isOverseas,
             deviceId: deviceId,
-            deviceFp: deviceFp
+            deviceFp: deviceFp,
+            urlSession: urlSession
         )
         if !primaryRoles.isEmpty {
             return (primaryRoles, isOverseas)
@@ -262,7 +418,8 @@ enum ZzzMiyousheAPI {
                 cookie: cookie,
                 isOverseas: true,
                 deviceId: deviceId,
-                deviceFp: deviceFp
+                deviceFp: deviceFp,
+                urlSession: urlSession
             )) ?? []
             if !fallbackRoles.isEmpty {
                 return (fallbackRoles, true)
@@ -276,7 +433,8 @@ enum ZzzMiyousheAPI {
         cookie: String,
         isOverseas: Bool,
         deviceId: String,
-        deviceFp: String
+        deviceFp: String,
+        urlSession: URLSession
     ) async throws -> [ZzzGameRole] {
         guard let url = URL(string: urlString) else { throw ZzzAPIError.invalidResponse }
         let decoded: MysResponseEnvelope<MysRoleListData> = try await sendMysGET(
@@ -286,14 +444,16 @@ enum ZzzMiyousheAPI {
             isOverseas: isOverseas,
             deviceId: deviceId,
             deviceFp: deviceFp,
-            attachDS: false
+            attachDS: false,
+            urlSession: urlSession
         )
         return decoded.data?.list ?? []
     }
 
     static func fetchAvatarBasic(
         role: ZzzGameRole,
-        session: ZzzSecureSession
+        session: ZzzSecureSession,
+        urlSession: URLSession = isolatedSession
     ) async throws -> [ZzzAgentBasic] {
         let os = session.isOverseas || isOverseasUID(role.gameUid)
         let base = os ? osRecordBase : cnRecordBase
@@ -314,7 +474,8 @@ enum ZzzMiyousheAPI {
                 isOverseas: os,
                 deviceId: session.deviceId,
                 deviceFp: session.deviceFp,
-                attachDS: false
+                attachDS: false,
+                urlSession: urlSession
             )
             return env.data?.avatarList ?? []
         } catch let err as ZzzAPIError {
@@ -326,7 +487,8 @@ enum ZzzMiyousheAPI {
                     isOverseas: os,
                     deviceId: session.deviceId,
                     deviceFp: session.deviceFp,
-                    attachDS: true
+                    attachDS: true,
+                    urlSession: urlSession
                 )
                 return env.data?.avatarList ?? []
             }
@@ -337,7 +499,8 @@ enum ZzzMiyousheAPI {
     static func fetchAvatarDetail(
         agentId: Int,
         role: ZzzGameRole,
-        session: ZzzSecureSession
+        session: ZzzSecureSession,
+        urlSession: URLSession = isolatedSession
     ) async throws -> ZzzAgentDetail {
         let os = session.isOverseas || isOverseasUID(role.gameUid)
         let base = os ? osRecordBase : cnRecordBase
@@ -361,7 +524,8 @@ enum ZzzMiyousheAPI {
                 isOverseas: os,
                 deviceId: session.deviceId,
                 deviceFp: session.deviceFp,
-                attachDS: false
+                attachDS: false,
+                urlSession: urlSession
             )
             list = env.data?.avatarList ?? []
         } catch let err as ZzzAPIError {
@@ -373,7 +537,8 @@ enum ZzzMiyousheAPI {
                     isOverseas: os,
                     deviceId: session.deviceId,
                     deviceFp: session.deviceFp,
-                    attachDS: true
+                    attachDS: true,
+                    urlSession: urlSession
                 )
                 list = env.data?.avatarList ?? []
             } else {
@@ -395,11 +560,13 @@ enum ZzzMiyousheAPI {
         isOverseas: Bool,
         deviceId: String,
         deviceFp: String,
-        attachDS: Bool
+        attachDS: Bool,
+        urlSession: URLSession
     ) async throws -> MysResponseEnvelope<T> {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.timeoutInterval = 20
+        req.httpShouldHandleCookies = false
 
         req.setValue(cookie, forHTTPHeaderField: "Cookie")
         req.setValue("v1.0.14_#/zzz", forHTTPHeaderField: "x-rpc-page")
@@ -425,7 +592,7 @@ enum ZzzMiyousheAPI {
         } else {
             req.setValue(mysVersion, forHTTPHeaderField: "x-rpc-app_version")
             req.setValue("com.mihoyo.hyperion", forHTTPHeaderField: "X-Requested-With")
-            req.setValue(cnUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue(cnUserAgent(for: deviceId), forHTTPHeaderField: "User-Agent")
             req.setValue("https://act.mihoyo.com/", forHTTPHeaderField: "Referer")
             req.setValue("https://act.mihoyo.com", forHTTPHeaderField: "Origin")
             if attachDS {
@@ -437,7 +604,7 @@ enum ZzzMiyousheAPI {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: req)
+            (data, response) = try await urlSession.data(for: req)
         } catch {
             throw ZzzAPIError.transport(error.localizedDescription)
         }
@@ -451,19 +618,10 @@ enum ZzzMiyousheAPI {
             throw ZzzAPIError.invalidResponse
         }
 
-        switch envelope.retcode {
-        case 0:
-            return envelope
-        case 1034, 10035, 5003, 10041:
-            throw ZzzAPIError.riskControl1034
-        case -100, 10001:
-            if attachDS {
-                throw ZzzAPIError.cookieExpired
-            }
-            throw ZzzAPIError.upstream(code: envelope.retcode, message: envelope.message)
-        default:
-            throw ZzzAPIError.upstream(code: envelope.retcode, message: envelope.message)
+        if let apiError = mapRetcodeError(retcode: envelope.retcode, message: envelope.message, attachDS: attachDS) {
+            throw apiError
         }
+        return envelope
     }
 }
 

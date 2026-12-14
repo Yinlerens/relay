@@ -4,6 +4,8 @@ import Observation
 @MainActor
 @Observable
 final class ZzzStore {
+    typealias AgentDetailFetcher = @Sendable (Int, ZzzGameRole, ZzzSecureSession) async throws -> ZzzAgentDetail
+
     var hasBootstrapped = false
     var isSyncing = false
     var isSyncingCloud = false
@@ -13,6 +15,11 @@ final class ZzzStore {
 
     @ObservationIgnored var onBanner: ((String, Bool) -> Void)? = nil
     @ObservationIgnored var relayAPIProvider: (@MainActor () -> RelayAPI?)? = nil
+    @ObservationIgnored var historyPushHandler: (@MainActor ([ZzzAgentHistoryEntry]) async -> Void)? = nil
+
+    @ObservationIgnored private let storage: ZzzStorage
+    @ObservationIgnored private let fetchAgentDetail: AgentDetailFetcher
+    @ObservationIgnored private let hydrationDelay: Duration
 
     var session: ZzzSecureSession? = nil
     var snapshot: ZzzCommunitySnapshot = .signedOut
@@ -25,8 +32,20 @@ final class ZzzStore {
     var loadingDetailIds: Set<Int> = []
     var detailErrors: [Int: String] = [:]
 
-    init() {
-        loadKeychainSession()
+    init(
+        storage: ZzzStorage = .shared,
+        fetchAgentDetail: @escaping AgentDetailFetcher = { agentId, role, session in
+            try await ZzzMiyousheAPI.fetchAvatarDetail(agentId: agentId, role: role, session: session)
+        },
+        hydrationDelay: Duration = .milliseconds(220),
+        loadPersistedSession: Bool = true
+    ) {
+        self.storage = storage
+        self.fetchAgentDetail = fetchAgentDetail
+        self.hydrationDelay = hydrationDelay
+        if loadPersistedSession {
+            loadKeychainSession()
+        }
     }
 
     var activeGameRole: ZzzGameRole? {
@@ -45,15 +64,15 @@ final class ZzzStore {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
 
-        planRulesByAgentId = await ZzzStorage.shared.loadPlanRules()
-        if let saved = await ZzzStorage.shared.loadSnapshot() {
+        planRulesByAgentId = await storage.loadPlanRules()
+        if let saved = await storage.loadSnapshot() {
             snapshot = saved
         }
         snapshot.loggedIn = (session != nil)
 
         if let roleId = activeGameRole?.gameUid {
-            detailsByAgentId = await ZzzStorage.shared.loadAllDetails(gameRoleId: roleId)
-            historyByAgentId = await ZzzStorage.shared.loadAllHistories(gameRoleId: roleId)
+            detailsByAgentId = await storage.loadAllDetails(gameRoleId: roleId)
+            historyByAgentId = await storage.loadAllHistories(gameRoleId: roleId)
             recomputeAllScoresAndTimelines()
         }
 
@@ -149,14 +168,14 @@ final class ZzzStore {
                 roles: roleResult.roles,
                 selectedRoleId: targetRole.gameUid,
                 agents: agents,
-                syncedAt: ISO8601DateFormatter().string(from: Date())
+                syncedAt: SharedDateFormatters.iso8601String()
             )
             snapshot = nextSnapshot
-            await ZzzStorage.shared.saveSnapshot(nextSnapshot)
+            await storage.saveSnapshot(nextSnapshot)
 
-            detailsByAgentId = await ZzzStorage.shared.loadAllDetails(gameRoleId: targetRole.gameUid)
-            historyByAgentId = await ZzzStorage.shared.loadAllHistories(gameRoleId: targetRole.gameUid)
-            planRulesByAgentId = await ZzzStorage.shared.loadPlanRules()
+            detailsByAgentId = await storage.loadAllDetails(gameRoleId: targetRole.gameUid)
+            historyByAgentId = await storage.loadAllHistories(gameRoleId: targetRole.gameUid)
+            planRulesByAgentId = await storage.loadPlanRules()
             recomputeAllScoresAndTimelines()
 
             await syncFromRelayServer(showToast: false)
@@ -172,12 +191,13 @@ final class ZzzStore {
         KeychainStore.delete(.zzzSession)
         session = nil
         snapshot = .signedOut
+        hydrationProgressText = nil
         detailsByAgentId = [:]
         scoresByAgentId = [:]
         historyByAgentId = [:]
         timelineByAgentId = [:]
         detailErrors = [:]
-        await ZzzStorage.shared.clearCommunityData()
+        await storage.clearCommunityData()
         onBanner?("已退出绝区零米游社账号", false)
     }
 
@@ -209,14 +229,14 @@ final class ZzzStore {
                 roles: rolesResp.roles,
                 selectedRoleId: targetRole.gameUid,
                 agents: agents,
-                syncedAt: ISO8601DateFormatter().string(from: Date())
+                syncedAt: SharedDateFormatters.iso8601String()
             )
             snapshot = updatedSnapshot
-            await ZzzStorage.shared.saveSnapshot(updatedSnapshot)
+            await storage.saveSnapshot(updatedSnapshot)
 
-            detailsByAgentId = await ZzzStorage.shared.loadAllDetails(gameRoleId: targetRole.gameUid)
-            historyByAgentId = await ZzzStorage.shared.loadAllHistories(gameRoleId: targetRole.gameUid)
-            planRulesByAgentId = await ZzzStorage.shared.loadPlanRules()
+            detailsByAgentId = await storage.loadAllDetails(gameRoleId: targetRole.gameUid)
+            historyByAgentId = await storage.loadAllHistories(gameRoleId: targetRole.gameUid)
+            planRulesByAgentId = await storage.loadPlanRules()
             recomputeAllScoresAndTimelines()
 
             if hydrateDetails {
@@ -234,41 +254,47 @@ final class ZzzStore {
         let orderedIds = snapshot.agents.reversed().map(\.id)
         let total = orderedIds.count
         var succeeded = 0
-        var touchedEntries: [ZzzAgentHistoryEntry] = []
+        var addedEntries: [ZzzAgentHistoryEntry] = []
 
         defer { hydrationProgressText = nil }
 
         for (idx, agentId) in orderedIds.enumerated() {
+            guard !Task.isCancelled else { break }
             hydrationProgressText = "\(idx + 1)/\(total)"
             do {
-                let detail = try await ZzzMiyousheAPI.fetchAvatarDetail(
-                    agentId: agentId,
-                    role: role,
-                    session: session
-                )
+                let detail = try await fetchAgentDetail(agentId, role, session)
+                guard !Task.isCancelled else { break }
                 detailsByAgentId[agentId] = detail
-                let hist = await ZzzStorage.shared.saveDetail(gameRoleId: role.gameUid, detail: detail)
-                historyByAgentId[agentId] = hist
+                let saved = await storage.saveDetailWithDelta(gameRoleId: role.gameUid, detail: detail)
+                historyByAgentId[agentId] = saved.history
                 if let list = detail.equipPlanInfo?.planEffectivePropertyList, !list.isEmpty {
                     planRulesByAgentId[agentId] = Set(list.map(\.id))
                 }
                 recomputeScoreAndTimeline(for: agentId)
-                touchedEntries.append(contentsOf: hist)
+                if !saved.added.isEmpty {
+                    addedEntries.append(contentsOf: saved.added)
+                }
                 succeeded += 1
             } catch let err as ZzzAPIError where err == .riskControl1034 || err == .cookieExpired {
                 onBanner?("已同步 \(succeeded)/\(total) 位，\(err.localizedDescription)", true)
+                break
+            } catch is CancellationError {
                 break
             } catch {
                 detailErrors[agentId] = error.localizedDescription
             }
 
-            if idx + 1 < total {
-                try? await Task.sleep(for: .milliseconds(220))
+            if idx + 1 < total, hydrationDelay > .zero {
+                do {
+                    try await Task.sleep(for: hydrationDelay)
+                } catch {
+                    break
+                }
             }
         }
 
-        if !touchedEntries.isEmpty {
-            await pushHistoriesToRelay(touchedEntries)
+        if !addedEntries.isEmpty {
+            await pushHistoriesToRelay(addedEntries)
         }
         if succeeded == total {
             onBanner?("已刷新全部 \(succeeded) 位代理人详情与驱动盘历史", false)
@@ -292,23 +318,21 @@ final class ZzzStore {
         defer { loadingDetailIds.remove(agentId) }
 
         do {
-            let detail = try await ZzzMiyousheAPI.fetchAvatarDetail(
-                agentId: agentId,
-                role: role,
-                session: session
-            )
+            let detail = try await fetchAgentDetail(agentId, role, session)
             detailsByAgentId[agentId] = detail
-            let hist = await ZzzStorage.shared.saveDetail(gameRoleId: role.gameUid, detail: detail)
-            historyByAgentId[agentId] = hist
+            let saved = await storage.saveDetailWithDelta(gameRoleId: role.gameUid, detail: detail)
+            historyByAgentId[agentId] = saved.history
             if let list = detail.equipPlanInfo?.planEffectivePropertyList, !list.isEmpty {
                 planRulesByAgentId[agentId] = Set(list.map(\.id))
             }
             recomputeScoreAndTimeline(for: agentId)
-            await pushHistoriesToRelay(hist)
+            if !saved.added.isEmpty {
+                await pushHistoriesToRelay(saved.added)
+            }
         } catch {
-            if let cached = await ZzzStorage.shared.loadDetail(gameRoleId: role.gameUid, agentId: agentId) {
+            if let cached = await storage.loadDetail(gameRoleId: role.gameUid, agentId: agentId) {
                 detailsByAgentId[agentId] = cached
-                historyByAgentId[agentId] = await ZzzStorage.shared.loadHistory(gameRoleId: role.gameUid, agentId: agentId)
+                historyByAgentId[agentId] = await storage.loadHistory(gameRoleId: role.gameUid, agentId: agentId)
                 recomputeScoreAndTimeline(for: agentId)
                 if forceRefresh {
                     onBanner?(error.localizedDescription, true)
@@ -334,14 +358,14 @@ final class ZzzStore {
                 return gid.isEmpty ? (activeGameRole?.gameUid ?? "default") : gid
             }
             for (gid, items) in grouped {
-                _ = await ZzzStorage.shared.mergeHistories(gameRoleId: gid, incoming: items)
+                _ = await storage.mergeHistories(gameRoleId: gid, incoming: items)
             }
 
             let targetRoleId = activeGameRole?.gameUid ?? (grouped.count == 1 ? grouped.keys.first : nil)
             if let gid = targetRoleId {
-                detailsByAgentId = await ZzzStorage.shared.loadAllDetails(gameRoleId: gid)
-                historyByAgentId = await ZzzStorage.shared.loadAllHistories(gameRoleId: gid)
-                planRulesByAgentId = await ZzzStorage.shared.loadPlanRules()
+                detailsByAgentId = await storage.loadAllDetails(gameRoleId: gid)
+                historyByAgentId = await storage.loadAllHistories(gameRoleId: gid)
+                planRulesByAgentId = await storage.loadPlanRules()
                 recomputeAllScoresAndTimelines()
             }
 
@@ -378,7 +402,12 @@ final class ZzzStore {
     }
 
     private func pushHistoriesToRelay(_ entries: [ZzzAgentHistoryEntry]) async {
-        guard let api = relayAPIProvider?(), !entries.isEmpty else { return }
+        guard !entries.isEmpty else { return }
+        if let handler = historyPushHandler {
+            await handler(entries)
+            return
+        }
+        guard let api = relayAPIProvider?() else { return }
         _ = try? await api.pushZzzSync(histories: entries)
     }
 

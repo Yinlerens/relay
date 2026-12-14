@@ -1,7 +1,7 @@
 import Foundation
 import JavaScriptCore
 
-enum WuwaJSError: LocalizedError {
+enum WuwaJSError: LocalizedError, Sendable {
     case scriptNotFound
     case contextInitFailed
     case exception(String)
@@ -269,7 +269,9 @@ actor WuwaJSEngine {
     }
 
     private func rawCall(_ method: String, args: [Any]) throws -> String {
+        try Task.checkCancellation()
         let ctx = try ensureContext()
+        try Task.checkCancellation()
         ctx.exception = nil
         guard let engine = ctx.objectForKeyedSubscript("WaveShelfEngine"), !engine.isUndefined else {
             throw WuwaJSError.contextInitFailed

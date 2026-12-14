@@ -5,15 +5,27 @@ struct ZzzRootView: View {
     @Binding var showSettings: Bool
     var gameSelection: Binding<GameModule>? = nil
 
+    private enum ActiveSheet: Identifiable {
+        case account
+        case login
+
+        var id: Int {
+            switch self {
+            case .account: return 0
+            case .login: return 1
+            }
+        }
+    }
+
     @State private var path = NavigationPath()
-    @State private var showAccountSheet = false
-    @State private var showLoginSheet = false
+    @State private var activeSheet: ActiveSheet? = nil
+    @State private var pendingSheet: ActiveSheet? = nil
 
     var body: some View {
         NavigationStack(path: $path) {
             ZzzRolesView(
-                onRequestLogin: { showLoginSheet = true },
-                onOpenAccount: { showAccountSheet = true }
+                onRequestLogin: { activeSheet = .login },
+                onOpenAccount: { activeSheet = .account }
             )
             .background(AmbientBackground(tint: ZzzStyle.accent))
             .navigationTitle("绝区零")
@@ -54,7 +66,7 @@ struct ZzzRootView: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        showAccountSheet = true
+                        activeSheet = .account
                         Haptics.tap()
                     } label: {
                         Image(systemName: zzz.session == nil ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle")
@@ -73,16 +85,23 @@ struct ZzzRootView: View {
         .task {
             await zzz.bootstrapIfNeeded()
         }
-        .sheet(isPresented: $showAccountSheet) {
-            ZzzAccountSheet(
-                onOpenLogin: {
-                    showAccountSheet = false
-                    showLoginSheet = true
-                }
-            )
-        }
-        .sheet(isPresented: $showLoginSheet) {
-            ZzzLoginSheet()
+        .sheet(item: $activeSheet, onDismiss: {
+            if let next = pendingSheet {
+                pendingSheet = nil
+                activeSheet = next
+            }
+        }) { sheet in
+            switch sheet {
+            case .account:
+                ZzzAccountSheet(
+                    onOpenLogin: {
+                        pendingSheet = .login
+                        activeSheet = nil
+                    }
+                )
+            case .login:
+                ZzzLoginSheet()
+            }
         }
     }
 }

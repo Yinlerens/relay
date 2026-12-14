@@ -299,4 +299,377 @@ final class ZzzTests: XCTestCase {
         XCTAssertEqual(mergedList[1].recordedAt, "2026-12-02T10:00:00Z")
         XCTAssertNotNil(mergedList[1].detail)
     }
+
+    // MARK: - Duplicate Slot Crash Safety, isAllHit, -100 Expiry & Capped History Accounting
+
+    func testDiffDiscSlotsAndTimelineDoNotCrashOnDuplicateSlots() throws {
+        // Malformed upstream discs missing `equipment_type` both default to slot = 1.
+        let malformedJSON = """
+        [
+          { "id": 501, "level": 15, "name": "异常盘A", "rarity": "S" },
+          { "id": 502, "level": 15, "name": "异常盘B", "rarity": "S" }
+        ]
+        """
+        let duplicateSlotDiscs = try JSONDecoder().decode([ZzzDriveDisc].self, from: Data(malformedJSON.utf8))
+        XCTAssertEqual(duplicateSlotDiscs.map(\.slot), [1, 1])
+
+        // Order-insensitive equality & safe indexing must never trap.
+        XCTAssertEqual(
+            ZzzDiscScorer.diffDiscSlots(current: duplicateSlotDiscs, previous: Array(duplicateSlotDiscs.reversed())),
+            []
+        )
+        let indexed = ZzzDiscScorer.indexDiscsBySlot(duplicateSlotDiscs)
+        XCTAssertEqual(indexed[1]?.id, 502)
+
+        let prevDiscs = [ZzzDriveDisc(id: 501, level: 15, name: "异常盘A", slot: 1)]
+        XCTAssertEqual(ZzzDiscScorer.diffDiscSlots(current: duplicateSlotDiscs, previous: prevDiscs), [1])
+
+        let entries: [ZzzAgentHistoryEntry] = [
+            ZzzAgentHistoryEntry(
+                id: 2,
+                gameRoleId: "123456",
+                agentId: 1091,
+                fingerprint: "fp-2",
+                recordedAt: "2026-12-02T12:00:00Z",
+                level: 60,
+                rank: 0,
+                weaponName: "霰落星殿",
+                weaponLevel: 60,
+                weaponStar: 1,
+                validHits: 10,
+                equipRating: "A",
+                properties: [],
+                discs: duplicateSlotDiscs,
+                detail: nil
+            ),
+            ZzzAgentHistoryEntry(
+                id: 1,
+                gameRoleId: "123456",
+                agentId: 1091,
+                fingerprint: "fp-1",
+                recordedAt: "2026-12-01T12:00:00Z",
+                level: 60,
+                rank: 0,
+                weaponName: "霰落星殿",
+                weaponLevel: 60,
+                weaponStar: 1,
+                validHits: 8,
+                equipRating: "B",
+                properties: [],
+                discs: prevDiscs,
+                detail: nil
+            ),
+        ]
+        let timeline = ZzzDiscScorer.buildTimeline(entries: entries, profession: 3, cachedEffectiveIds: nil)
+        XCTAssertEqual(timeline.count, 2)
+        XCTAssertTrue(timeline[0].milestones.contains("调整 1 号位驱动盘"))
+    }
+
+    func testIsAllHitReturnsFalseForZeroValidSubstatsAndTrueWhenAllUpgradesValid() {
+        // Lv.0 trash disc: 3 invalid substats, 0 upgrades (invalidUpgrades == 0, invalidPropertyCnt == 0)
+        let trashLv0Disc = ZzzDriveDisc(
+            id: 901,
+            level: 0,
+            subProperties: [
+                ZzzEquipProperty(propertyName: "生命值", propertyId: 11101, base: "112", level: 1, valid: false, add: 0),
+                ZzzEquipProperty(propertyName: "防御力", propertyId: 13101, base: "15", level: 1, valid: false, add: 0),
+                ZzzEquipProperty(propertyName: "攻击力", propertyId: 12101, base: "19", level: 1, valid: false, add: 0),
+            ],
+            slot: 1,
+            invalidPropertyCnt: 0,
+            allHit: false
+        )
+        // Malformed payload claiming allHit == true despite zero valid substats
+        let malformedTrashDisc = ZzzDriveDisc(
+            id: 902,
+            level: 15,
+            subProperties: [
+                ZzzEquipProperty(propertyName: "防御力", propertyId: 13101, base: "45", level: 3, valid: false, add: 2),
+            ],
+            slot: 2,
+            invalidPropertyCnt: 0,
+            allHit: true
+        )
+        // Valid disc with no invalid upgrades
+        let cleanHitDisc = ZzzDriveDisc(
+            id: 903,
+            level: 15,
+            subProperties: [
+                ZzzEquipProperty(propertyName: "暴击率", propertyId: 20103, base: "9.6%", level: 4, valid: false, add: 3),
+                ZzzEquipProperty(propertyName: "防御力", propertyId: 13101, base: "15", level: 1, valid: false, add: 0),
+            ],
+            slot: 3,
+            invalidPropertyCnt: 0,
+            allHit: false
+        )
+        // Mixed disc with an upgrade wasted on an invalid substat
+        let missedUpgradeDisc = ZzzDriveDisc(
+            id: 904,
+            level: 15,
+            subProperties: [
+                ZzzEquipProperty(propertyName: "暴击率", propertyId: 20103, base: "4.8%", level: 2, valid: false, add: 1),
+                ZzzEquipProperty(propertyName: "防御力", propertyId: 13101, base: "30", level: 2, valid: false, add: 1),
+            ],
+            slot: 4,
+            invalidPropertyCnt: 0,
+            allHit: false
+        )
+
+        let detail = ZzzAgentDetail(
+            id: 1021,
+            name: "艾莲",
+            profession: 1,
+            discs: [trashLv0Disc, malformedTrashDisc, cleanHitDisc, missedUpgradeDisc],
+            equipPlanInfo: nil
+        )
+        let scored = ZzzDiscScorer.score(detail: detail)
+        XCTAssertEqual(scored.source, .fallback)
+        XCTAssertEqual(scored.discs.count, 4)
+
+        XCTAssertEqual(scored.discs[0].validHits, 0)
+        XCTAssertFalse(scored.discs[0].allHit)
+
+        XCTAssertEqual(scored.discs[1].validHits, 0)
+        XCTAssertFalse(scored.discs[1].allHit)
+
+        XCTAssertEqual(scored.discs[2].validHits, 4)
+        XCTAssertTrue(scored.discs[2].allHit)
+
+        XCTAssertEqual(scored.discs[3].validHits, 2)
+        XCTAssertFalse(scored.discs[3].allHit)
+    }
+
+    func testRetcodeMappingAndDeviceFpAndSessionIsolation() {
+        XCTAssertNil(ZzzMiyousheAPI.mapRetcodeError(retcode: 0, message: "OK", attachDS: false))
+        XCTAssertEqual(
+            ZzzMiyousheAPI.mapRetcodeError(retcode: -100, message: "Please login", attachDS: false),
+            .cookieExpired
+        )
+        XCTAssertEqual(
+            ZzzMiyousheAPI.mapRetcodeError(retcode: -100, message: "Please login", attachDS: true),
+            .cookieExpired
+        )
+        XCTAssertEqual(
+            ZzzMiyousheAPI.mapRetcodeError(retcode: 10001, message: "ds required", attachDS: false),
+            .upstream(code: 10001, message: "ds required")
+        )
+        XCTAssertEqual(
+            ZzzMiyousheAPI.mapRetcodeError(retcode: 10001, message: "still invalid", attachDS: true),
+            .cookieExpired
+        )
+        XCTAssertEqual(
+            ZzzMiyousheAPI.mapRetcodeError(retcode: 1034, message: "captcha", attachDS: false),
+            .riskControl1034
+        )
+
+        // Isolated URLSession must not share global cookies.
+        let cfg = ZzzMiyousheAPI.isolatedSession.configuration
+        XCTAssertFalse(cfg.httpShouldSetCookies)
+        XCTAssertNil(cfg.httpCookieStorage)
+
+        // Device fingerprint ext_fields must use realistic duration deltas (not raw epoch ms) & vary per deviceId.
+        let fieldsA1 = ZzzMiyousheAPI.buildDeviceFpExtFields(deviceId: "device-alpha")
+        let fieldsA2 = ZzzMiyousheAPI.buildDeviceFpExtFields(deviceId: "device-alpha")
+        let fieldsB = ZzzMiyousheAPI.buildDeviceFpExtFields(deviceId: "device-beta")
+
+        let updateDiffA = fieldsA1["appUpdateTimeDiff"] as? Int
+        XCTAssertNotNil(updateDiffA)
+        XCTAssertGreaterThanOrEqual(updateDiffA ?? -1, 0)
+        XCTAssertLessThan(updateDiffA ?? Int.max, 86_400_000)
+
+        let installDiffA = (fieldsA1["appInstallTimeDiff"] as? String).flatMap(Int.init)
+        XCTAssertNotNil(installDiffA)
+        XCTAssertGreaterThan(installDiffA ?? 0, 0)
+        XCTAssertLessThan(installDiffA ?? Int.max, 86_400_000 * 30)
+
+        XCTAssertEqual(fieldsA1["oaid"] as? String, fieldsA2["oaid"] as? String)
+        XCTAssertNotEqual(fieldsA1["oaid"] as? String, fieldsB["oaid"] as? String)
+        XCTAssertNotEqual(fieldsA1["model"] as? String, "PHK110")
+        XCTAssertNotEqual(fieldsB["model"] as? String, "PHK110")
+    }
+
+    @MainActor
+    func testHydrateAllAgentDetailsAbortsOnCookieExpiredAndPushesIncrementalOnly() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zzz-store-expiry-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let storage = ZzzStorage(directory: tmp)
+
+        let requestedActor = ZzzTestRecorder<Int>()
+        let store = ZzzStore(
+            storage: storage,
+            fetchAgentDetail: { agentId, _, _ in
+                await requestedActor.append(agentId)
+                // hydrateAllAgentDetails iterates agents in reversed order: 104, 103, 102, 101
+                if agentId == 104 {
+                    return ZzzAgentDetail(
+                        id: 104,
+                        level: 60,
+                        name: "代理人104",
+                        profession: 1,
+                        discs: [ZzzDriveDisc(id: 4001, slot: 1)]
+                    )
+                }
+                // Simulate Miyoushe returning retcode == -100 with attachDS == false
+                throw ZzzMiyousheAPI.mapRetcodeError(retcode: -100, message: "登录失效", attachDS: false)!
+            },
+            hydrationDelay: .zero,
+            loadPersistedSession: false
+        )
+
+        var pushedBatches: [[ZzzAgentHistoryEntry]] = []
+        store.historyPushHandler = { entries in
+            pushedBatches.append(entries)
+        }
+        var banners: [(String, Bool)] = []
+        store.onBanner = { msg, isErr in
+            banners.append((msg, isErr))
+        }
+
+        store.session = ZzzSecureSession(
+            cookie: "ltoken_v2=expired",
+            deviceId: "dev-1",
+            deviceFp: "fp-1",
+            accountId: "1",
+            isOverseas: false,
+            loginLabel: "test"
+        )
+        store.snapshot = ZzzCommunitySnapshot(
+            loggedIn: true,
+            roles: [ZzzGameRole(gameUid: "80000001", nickname: "测试绳匠", isChosen: true)],
+            selectedRoleId: "80000001",
+            agents: [
+                ZzzAgentBasic(id: 101, name: "A101"),
+                ZzzAgentBasic(id: 102, name: "A102"),
+                ZzzAgentBasic(id: 103, name: "A103"),
+                ZzzAgentBasic(id: 104, name: "A104"),
+            ],
+            syncedAt: nil
+        )
+
+        await store.hydrateAllAgentDetails()
+
+        let requestedIds = await requestedActor.all()
+        // Must stop immediately after 104 succeeds and 103 fails with .cookieExpired (never touching 102 or 101)
+        XCTAssertEqual(requestedIds, [104, 103])
+        XCTAssertEqual(pushedBatches.count, 1)
+        XCTAssertEqual(pushedBatches[0].count, 1)
+        XCTAssertEqual(pushedBatches[0][0].agentId, 104)
+        XCTAssertTrue(banners.contains(where: { $0.1 == true && $0.0.contains("1/4") }))
+
+        // Re-running with identical detail for 104 must NOT push unchanged history again
+        let storeRepeat = ZzzStore(
+            storage: storage,
+            fetchAgentDetail: { agentId, _, _ in
+                ZzzAgentDetail(
+                    id: agentId,
+                    level: 60,
+                    name: "代理人104",
+                    profession: 1,
+                    discs: [ZzzDriveDisc(id: 4001, slot: 1)]
+                )
+            },
+            hydrationDelay: .zero,
+            loadPersistedSession: false
+        )
+        var repeatPushed: [[ZzzAgentHistoryEntry]] = []
+        storeRepeat.historyPushHandler = { repeatPushed.append($0) }
+        storeRepeat.session = store.session
+        storeRepeat.snapshot = ZzzCommunitySnapshot(
+            loggedIn: true,
+            roles: store.snapshot.roles,
+            selectedRoleId: "80000001",
+            agents: [ZzzAgentBasic(id: 104, name: "A104")],
+            syncedAt: nil
+        )
+        await storeRepeat.hydrateAllAgentDetails()
+        XCTAssertTrue(repeatPushed.isEmpty)
+    }
+
+    func testStorageMergeHistoriesCountsNetAddedAccuratelyAtFiftyEntryCap() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zzz-cap-merge-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let storage = ZzzStorage(directory: tmp)
+
+        let baseTime = Date(timeIntervalSince1970: 1_760_000_000)
+        let seedEntries: [ZzzAgentHistoryEntry] = (1...50).map { i in
+            ZzzAgentHistoryEntry(
+                id: i,
+                gameRoleId: "80000001",
+                agentId: 1021,
+                fingerprint: "fp-seed-\(i)",
+                recordedAt: SharedDateFormatters.iso8601String(from: baseTime.addingTimeInterval(Double(i * 60))),
+                level: 60,
+                rank: 0,
+                weaponName: "深海访客",
+                weaponLevel: 60,
+                weaponStar: 1,
+                validHits: 20,
+                equipRating: "A",
+                properties: [],
+                discs: [],
+                detail: nil
+            )
+        }
+        let seeded = await storage.mergeHistories(gameRoleId: "80000001", incoming: seedEntries)
+        XCTAssertEqual(seeded.byAgentId[1021]?.count, 50)
+        XCTAssertEqual(seeded.added, 50)
+
+        // Incoming has 3 distinct newer snapshots + 1 adjacent duplicate of #53 -> netAdded must be 3 even when capped at 50.
+        let incomingNew: [ZzzAgentHistoryEntry] = [
+            ZzzAgentHistoryEntry(
+                id: 101,
+                gameRoleId: "80000001",
+                agentId: 1021,
+                fingerprint: "fp-new-51",
+                recordedAt: SharedDateFormatters.iso8601String(from: baseTime.addingTimeInterval(Double(51 * 60))),
+                level: 60, rank: 0, weaponName: "深海访客", weaponLevel: 60, weaponStar: 1,
+                validHits: 21, equipRating: "A", properties: [], discs: [], detail: nil
+            ),
+            ZzzAgentHistoryEntry(
+                id: 102,
+                gameRoleId: "80000001",
+                agentId: 1021,
+                fingerprint: "fp-new-52",
+                recordedAt: SharedDateFormatters.iso8601String(from: baseTime.addingTimeInterval(Double(52 * 60))),
+                level: 60, rank: 0, weaponName: "深海访客", weaponLevel: 60, weaponStar: 1,
+                validHits: 22, equipRating: "A", properties: [], discs: [], detail: nil
+            ),
+            ZzzAgentHistoryEntry(
+                id: 103,
+                gameRoleId: "80000001",
+                agentId: 1021,
+                fingerprint: "fp-new-53",
+                recordedAt: SharedDateFormatters.iso8601String(from: baseTime.addingTimeInterval(Double(53 * 60))),
+                level: 60, rank: 0, weaponName: "深海访客", weaponLevel: 60, weaponStar: 1,
+                validHits: 23, equipRating: "S", properties: [], discs: [], detail: nil
+            ),
+            ZzzAgentHistoryEntry(
+                id: 104,
+                gameRoleId: "80000001",
+                agentId: 1021,
+                fingerprint: "fp-new-53",
+                recordedAt: SharedDateFormatters.iso8601String(from: baseTime.addingTimeInterval(Double(54 * 60))),
+                level: 60, rank: 0, weaponName: "深海访客", weaponLevel: 60, weaponStar: 1,
+                validHits: 23, equipRating: "S", properties: [], discs: [], detail: nil
+            ),
+        ]
+
+        let merged = await storage.mergeHistories(gameRoleId: "80000001", incoming: incomingNew)
+        XCTAssertEqual(merged.byAgentId[1021]?.count, 50)
+        XCTAssertEqual(merged.added, 3)
+        XCTAssertEqual(merged.byAgentId[1021]?.first?.fingerprint, "fp-new-53")
+
+        // Merging a duplicate of the newest entry again must report netAdded == 0.
+        let dupAgain = await storage.mergeHistories(gameRoleId: "80000001", incoming: [incomingNew[3]])
+        XCTAssertEqual(dupAgain.byAgentId[1021]?.count, 50)
+        XCTAssertEqual(dupAgain.added, 0)
+    }
+}
+
+private actor ZzzTestRecorder<Value: Sendable> {
+    private var values: [Value] = []
+    func append(_ value: Value) { values.append(value) }
+    func all() -> [Value] { values }
 }

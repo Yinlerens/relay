@@ -1,5 +1,7 @@
 // Pure JS calculation bridge entry for Relay iOS (JavaScriptCore).
 // Exposes JSON-in / JSON-out functions under globalThis.WaveShelfEngine.
+// `@waveshelf/*` imports are resolved at bundle time by `build_waveshelf_engine.mjs`
+// using `--waveshelf-src` / `WAVESHELF_SRC_DIR`.
 
 if (!Array.prototype.toSorted) {
   Object.defineProperty(Array.prototype, "toSorted", {
@@ -15,53 +17,53 @@ import {
   getEchoScoreWeightTable,
   gradeForTotalScore,
   scoreEchoLoadout,
-} from "../../../../../../Desktop/cc/oo/src/lib/echoScore";
-import { buildResonatorTimeline } from "../../../../../../Desktop/cc/oo/src/lib/resonatorTimeline";
-import { buildAllPools } from "../../../../../../Desktop/cc/oo/src/lib/gachaHistory";
+} from "@waveshelf/lib/echoScore";
+import { buildResonatorTimeline } from "@waveshelf/lib/resonatorTimeline";
+import { buildAllPools } from "@waveshelf/lib/gachaHistory";
 import {
   calculateGachaPlan,
   type GachaPlannerInput,
-} from "../../../../../../Desktop/cc/oo/src/lib/gachaPlanner";
-import { evaluateTeamPreset } from "../../../../../../Desktop/cc/oo/src/lib/damage/engine";
-import { evaluateTeamErCheckup } from "../../../../../../Desktop/cc/oo/src/lib/damage/erCheckup";
-import { evaluateGraduationBenchmarks } from "../../../../../../Desktop/cc/oo/src/lib/damage/graduationBenchmarks";
+} from "@waveshelf/lib/gachaPlanner";
+import { evaluateTeamPreset } from "@waveshelf/lib/damage/engine";
+import { evaluateTeamErCheckup } from "@waveshelf/lib/damage/erCheckup";
+import { evaluateGraduationBenchmarks } from "@waveshelf/lib/damage/graduationBenchmarks";
 import {
   evaluateMultiGoldAllocation,
   evaluateNextGoldInvestments,
-} from "../../../../../../Desktop/cc/oo/src/lib/damage/nextGoldAdvisor";
+} from "@waveshelf/lib/damage/nextGoldAdvisor";
 import {
   getTeamPresetById,
   TEAM_PRESETS,
-} from "../../../../../../Desktop/cc/oo/src/lib/damage/presets";
+} from "@waveshelf/lib/damage/presets";
 import {
   applyRotationTuneToPreset,
   type RotationTuneConfig,
-} from "../../../../../../Desktop/cc/oo/src/lib/damage/rotationTuner";
+} from "@waveshelf/lib/damage/rotationTuner";
 import {
   applyTeamSlotOverrides,
   computeChainLadder,
   computeWeaponRankLadder,
   listCompatibleWeapons,
   type TeamSlotOverrides,
-} from "../../../../../../Desktop/cc/oo/src/lib/damage/sandbox";
+} from "@waveshelf/lib/damage/sandbox";
 import {
   compareMainStatLoadouts,
   computeSubstatSensitivity,
   findWeakestEcho,
-} from "../../../../../../Desktop/cc/oo/src/lib/damage/statSensitivity";
-import { buildTeamDamageHistory } from "../../../../../../Desktop/cc/oo/src/lib/damage/teamDamageHistory";
+} from "@waveshelf/lib/damage/statSensitivity";
+import { buildTeamDamageHistory } from "@waveshelf/lib/damage/teamDamageHistory";
 import type {
   CalcOptions,
   RebuiltResonator,
   TeamCalcResult,
   TeamPreset,
-} from "../../../../../../Desktop/cc/oo/src/lib/damage/types";
+} from "@waveshelf/lib/damage/types";
 import type {
   CommunityEcho,
   CommunityResonatorDetail,
   PullRecord,
   ResonatorHistoryEntry,
-} from "../../../../../../Desktop/cc/oo/src/types";
+} from "@waveshelf/types";
 
 function safeJsonStringify(value: unknown): string {
   return JSON.stringify(value, (_key, v) => {

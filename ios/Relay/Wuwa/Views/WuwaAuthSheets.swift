@@ -101,6 +101,7 @@ struct WuwaLoginSheet: View {
     @State private var mobile = ""
     @State private var smsCode = ""
     @State private var cooldown = 0
+    @State private var cooldownTask: Task<Void, Never>? = nil
     @State private var showGeetest = false
     @State private var rawToken = ""
     @State private var customDeviceId = ""
@@ -202,17 +203,40 @@ struct WuwaLoginSheet: View {
                     wuwa.onBanner?(msg, true)
                 }
             }
+            .onDisappear {
+                cooldownTask?.cancel()
+                cooldownTask = nil
+            }
         }
     }
 
     private func startCooldown() {
+        cooldownTask?.cancel()
         cooldown = 60
-        Task {
-            while cooldown > 0 {
-                try? await Task.sleep(for: .seconds(1))
-                cooldown -= 1
+        cooldownTask = Task {
+            while cooldown > 0 && !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                cooldown = max(0, cooldown - 1)
             }
         }
+    }
+}
+
+@MainActor
+private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+    weak var delegate: WKScriptMessageHandler?
+
+    init(_ delegate: WKScriptMessageHandler) {
+        self.delegate = delegate
+    }
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        delegate?.userContentController(userContentController, didReceive: message)
     }
 }
 
@@ -248,8 +272,10 @@ private struct GeetestWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let controller = WKUserContentController()
-        controller.add(context.coordinator, name: "geetest")
+        let weakHandler = WeakScriptMessageHandler(context.coordinator)
+        controller.add(weakHandler, name: "geetest")
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
         config.userContentController = controller
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.isOpaque = false
@@ -258,8 +284,18 @@ private struct GeetestWebView: UIViewRepresentable {
         return webView
     }
 
-    func updateUIView(_ uiView: WKWebView, context: Context) {}
+    func updateUIView(_ uiView: WKWebView, context: Context) {
+        context.coordinator.onSuccess = onSuccess
+        context.coordinator.onError = onError
+    }
 
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "geetest")
+        uiView.stopLoading()
+        uiView.loadHTMLString("", baseURL: nil)
+    }
+
+    @MainActor
     final class Coordinator: NSObject, WKScriptMessageHandler {
         var onSuccess: (WuwaCaptchaPayload) -> Void
         var onError: (String) -> Void
@@ -280,10 +316,10 @@ private struct GeetestWebView: UIViewRepresentable {
                     genTime: (p["gen_time"] as? String) ?? "",
                     captchaOutput: (p["captcha_output"] as? String) ?? ""
                 )
-                Task { @MainActor in onSuccess(payload) }
+                onSuccess(payload)
             } else if type == "error" {
                 let msg = (dict["message"] as? String) ?? "人机验证未完成，请重试。"
-                Task { @MainActor in onError(msg) }
+                onError(msg)
             }
         }
     }

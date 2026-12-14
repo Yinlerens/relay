@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-enum WuwaAPIError: LocalizedError {
+enum WuwaAPIError: LocalizedError, Sendable {
     case invalidInput(String)
     case httpStatus(Int)
     case serverError(String)
@@ -35,7 +35,11 @@ enum WuwaKuroAPI {
     private static let cnPoolTypes = Array(1...11)
 
     private static let session: URLSession = {
-        let config = URLSessionConfiguration.default
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.httpCookieStorage = nil
+        config.urlCache = nil
         config.timeoutIntervalForRequest = 20
         config.timeoutIntervalForResource = 35
         return URLSession(configuration: config)
@@ -176,7 +180,7 @@ enum WuwaKuroAPI {
             roles: roles,
             selectedRoleId: selectedRoleId,
             resonators: resonators,
-            lastSyncedAt: ISO8601DateFormatter().string(from: Date()),
+            lastSyncedAt: SharedDateFormatters.iso8601String(),
             notice: notices.isEmpty ? nil : notices.joined(separator: "；")
         )
         return (snapshot, updatedSession)
@@ -369,7 +373,7 @@ enum WuwaKuroAPI {
 
     static func fetchConvenePulls(from rawURL: String) async throws -> (playerId: String, records: [WuwaPullRecord], warnings: [String]) {
         let cred = try parseConveneURL(rawURL)
-        let importedAt = ISO8601DateFormatter().string(from: Date())
+        let importedAt = SharedDateFormatters.iso8601String()
         var allRecords: [WuwaPullRecord] = []
         var warnings: [String] = []
         var successfulPools = 0
