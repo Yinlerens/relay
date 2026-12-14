@@ -17,6 +17,8 @@ struct SessionListView: View {
     @Environment(AppStore.self) private var store
     @Environment(WuwaStore.self) private var wuwaStore
     @Environment(ZzzStore.self) private var zzzStore
+    @Environment(TgStore.self) private var tgStore
+    @AppStorage(SettingsKey.selectedGame) private var selectedGame: GameModule = .wuwa
     @State private var agentPath = NavigationPath()
     @State private var tavernPath = NavigationPath()
     @State private var sessionTrail: [String] = []
@@ -88,8 +90,9 @@ struct SessionListView: View {
     private var tabTintColor: Color? {
         switch store.homeSection {
         case .tavern: return TavernTheme.tint
-        case .zzz: return ZzzStyle.accent
-        case .agent, .wuwa: return nil
+        case .tg: return TgTheme.tint
+        case .games: return selectedGame == .zzz ? ZzzStyle.accent : nil
+        case .agent: return nil
         }
     }
 
@@ -105,12 +108,12 @@ struct SessionListView: View {
                 tavernTab
             }
 
-            Tab("鸣潮", systemImage: "waveform.circle.fill", value: HomeSection.wuwa) {
-                WuwaRootView(showSettings: $showSettings)
+            Tab("TG", systemImage: "paperplane.fill", value: HomeSection.tg) {
+                TgRootView(showSettings: $showSettings)
             }
 
-            Tab("绝区零", systemImage: "opticaldisc.fill", value: HomeSection.zzz) {
-                ZzzRootView(showSettings: $showSettings)
+            Tab("游戏", systemImage: "gamecontroller.fill", value: HomeSection.games) {
+                GamesRootView(showSettings: $showSettings)
             }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
@@ -119,10 +122,16 @@ struct SessionListView: View {
             Haptics.selection()
             if newSection == .tavern && store.tavernStatus == nil {
                 Task { await store.loadTavernOverview() }
-            } else if newSection == .wuwa {
-                Task { await wuwaStore.bootstrapIfNeeded() }
-            } else if newSection == .zzz {
-                Task { await zzzStore.bootstrapIfNeeded() }
+            } else if newSection == .tg {
+                Task { await tgStore.bootstrapIfNeeded() }
+            } else if newSection == .games {
+                Task {
+                    if selectedGame == .wuwa {
+                        await wuwaStore.bootstrapIfNeeded()
+                    } else {
+                        await zzzStore.bootstrapIfNeeded()
+                    }
+                }
             }
         }
         .sheet(isPresented: $showSettings) {

@@ -1,11 +1,25 @@
 import SwiftUI
 import UIKit
 
+final class RelayAppDelegate: NSObject, UIApplicationDelegate {
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            return .all
+        }
+        return TgOrientationLock.allowLandscape ? .allButUpsideDown : .portrait
+    }
+}
+
 @main
 struct RelayApp: App {
+    @UIApplicationDelegateAdaptor(RelayAppDelegate.self) private var appDelegate
     @State private var store = AppStore()
     @State private var wuwaStore = WuwaStore()
     @State private var zzzStore = ZzzStore()
+    @State private var tgStore = TgStore()
     @AppStorage(SettingsKey.appearance) private var appearance: AppearanceMode = .system
 
     init() {
@@ -26,15 +40,21 @@ struct RelayApp: App {
                 .environment(store)
                 .environment(wuwaStore)
                 .environment(zzzStore)
+                .environment(tgStore)
                 .onAppear {
                     appearance.applyToWindows()
                     NotificationManager.shared.configure()
+                    store.tgStore = tgStore
                     wuwaStore.relayAPIProvider = { [weak store] in store?.api }
                     wuwaStore.onBanner = { [weak store] message, isError in
                         store?.showBanner(message, isError: isError)
                     }
                     zzzStore.relayAPIProvider = { [weak store] in store?.api }
                     zzzStore.onBanner = { [weak store] message, isError in
+                        store?.showBanner(message, isError: isError)
+                    }
+                    tgStore.relayAPIProvider = { [weak store] in store?.api }
+                    tgStore.onBanner = { [weak store] message, isError in
                         store?.showBanner(message, isError: isError)
                     }
                 }

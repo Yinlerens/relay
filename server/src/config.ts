@@ -31,6 +31,10 @@ export interface AppConfig {
   tavernEnabled: boolean;
   tavernMaxPages?: number;
   stDataDir?: string | null;
+  tgDir?: string;
+  tgEnabled?: boolean;
+  tgCacheMaxBytes?: number;
+  tgDownloadPoolSize?: number;
 }
 
 export function loadConfig(): AppConfig {
@@ -83,6 +87,20 @@ export function loadConfig(): AppConfig {
     stDataDir = "/opt/sillytavern/data";
   }
 
+  const tgDir = path.join(dataDir, "tg");
+  fs.mkdirSync(tgDir, { recursive: true });
+  const tgEnabledEnv = (process.env.TG_ENABLED || "true").trim().toLowerCase();
+  const tgEnabled = !["0", "false", "no", "off"].includes(tgEnabledEnv);
+  const rawCacheGb = Number.parseFloat(process.env.TG_CACHE_MAX_GB || "40");
+  const tgCacheMaxBytes =
+    Number.isFinite(rawCacheGb) && rawCacheGb >= 1
+      ? Math.round(rawCacheGb * 1024 * 1024 * 1024)
+      : 40 * 1024 * 1024 * 1024;
+  const rawPoolSize = Number.parseInt(process.env.TG_DOWNLOAD_POOL_SIZE || "8", 10);
+  const tgDownloadPoolSize = Number.isFinite(rawPoolSize)
+    ? Math.min(12, Math.max(2, rawPoolSize))
+    : 8;
+
   return {
     host: process.env.HOST || "127.0.0.1",
     port: Number.parseInt(process.env.PORT || "18660", 10),
@@ -100,6 +118,10 @@ export function loadConfig(): AppConfig {
     tavernEnabled,
     tavernMaxPages,
     stDataDir,
+    tgDir,
+    tgEnabled,
+    tgCacheMaxBytes,
+    tgDownloadPoolSize,
   };
 }
 

@@ -14,10 +14,13 @@ import { registerTavernRoutes } from "./routes/tavern.js";
 import { registerUploadRoutes } from "./routes/uploads.js";
 import { registerWuwaRoutes } from "./routes/wuwa.js";
 import { registerZzzRoutes } from "./routes/zzz.js";
+import { registerTgRoutes } from "./routes/tg.js";
 import { SwarmManager } from "./swarm/manager.js";
 import { registerSwarmMcpRoutes } from "./swarm/mcp.js";
 import { TavernBridge } from "./tavern/bridge.js";
 import type { TavernBridgeLike } from "./tavern/types.js";
+import { TgBridge } from "./tg/bridge.js";
+import type { TgBridgeLike } from "./tg/types.js";
 import { cleanupOrphanUploads } from "./utils/uploads-cleanup.js";
 
 export interface RelayServerInstance {
@@ -26,6 +29,7 @@ export interface RelayServerInstance {
   manager: SessionManager;
   swarmManager: SwarmManager;
   tavernBridge: TavernBridgeLike;
+  tgBridge: TgBridgeLike;
   internalMcpToken: string;
   listen: () => Promise<{ host: string; port: number; baseUrl: string }>;
   close: () => Promise<void>;
@@ -33,6 +37,7 @@ export interface RelayServerInstance {
 
 export interface CreateRelayServerOptions {
   tavernBridge?: TavernBridgeLike;
+  tgBridge?: TgBridgeLike;
   logger?: boolean | { level?: string };
 }
 
@@ -64,6 +69,8 @@ export async function createRelayServer(
   const swarmManager = new SwarmManager(config, db, manager, internalMcpToken, getBaseUrl);
   const tavernBridge: TavernBridgeLike =
     options?.tavernBridge ?? new TavernBridge(config, db, manager);
+  const tgBridge: TgBridgeLike =
+    options?.tgBridge ?? new TgBridge(config, manager, internalMcpToken, getBaseUrl);
 
   const loggingEnabled = Boolean(options?.logger);
   const app = Fastify({
@@ -115,6 +122,7 @@ export async function createRelayServer(
   registerSwarmRoutes(app, swarmManager);
   registerSwarmMcpRoutes(app, swarmManager);
   registerTavernRoutes(app, config, tavernBridge);
+  registerTgRoutes(app, tgBridge);
   registerWuwaRoutes(app, db);
   registerZzzRoutes(app, db);
 
@@ -173,6 +181,9 @@ export async function createRelayServer(
     if (tavernBridge instanceof TavernBridge && config.tavernEnabled) {
       tavernBridge.warmup();
     }
+    if (tgBridge instanceof TgBridge && config.tgEnabled !== false) {
+      tgBridge.warmup();
+    }
     setImmediate(runUploadCleanup);
     if (!uploadCleanupTimer) {
       uploadCleanupTimer = setInterval(runUploadCleanup, 6 * 60 * 60 * 1000);
@@ -190,6 +201,7 @@ export async function createRelayServer(
       clearInterval(uploadCleanupTimer);
       uploadCleanupTimer = null;
     }
+    await tgBridge.close();
     await tavernBridge.dispose();
     swarmManager.disposeAll();
     await manager.disposeAll();
@@ -203,6 +215,7 @@ export async function createRelayServer(
     manager,
     swarmManager,
     tavernBridge,
+    tgBridge,
     internalMcpToken,
     listen,
     close,

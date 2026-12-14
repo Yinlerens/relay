@@ -37,7 +37,7 @@ export function makeAuthHook(expectedToken: string, internalMcpToken?: string) {
     if (pathname === "/healthz") {
       return;
     }
-    if (pathname.startsWith("/internal/mcp/")) {
+    if (pathname.startsWith("/internal/mcp/") || pathname.startsWith("/internal/tg/")) {
       if (
         request.headers["x-forwarded-for"] !== undefined ||
         request.headers["x-real-ip"] !== undefined

@@ -19,16 +19,16 @@ struct PairingRequest: Identifiable, Equatable, Sendable {
 enum HomeSection: String, CaseIterable, Identifiable, Sendable {
     case agent
     case tavern
-    case wuwa
-    case zzz
+    case tg
+    case games
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .agent: return "Agent"
         case .tavern: return "酒馆"
-        case .wuwa: return "鸣潮"
-        case .zzz: return "绝区零"
+        case .tg: return "TG"
+        case .games: return "游戏"
         }
     }
 }
@@ -117,6 +117,7 @@ final class AppStore {
     @ObservationIgnored var lastNotifiedTavernErrorId: String? = nil
     @ObservationIgnored var tavernSelectSeqByChar: [Int: Int] = [:]
     @ObservationIgnored var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored weak var tgStore: TgStore? = nil
     @ObservationIgnored var draftsSaveTask: Task<Void, Never>? = nil
 
     struct PendingDelta {
@@ -396,6 +397,8 @@ final class AppStore {
             await loadTavernCurrent(characterId: activeCid)
         } else if homeSection == .tavern {
             await loadTavernOverview()
+        } else if homeSection == .tg {
+            await tgStore?.loadDialogs(refresh: true)
         }
     }
 

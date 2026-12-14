@@ -3,6 +3,7 @@ import SwiftUI
 struct WuwaRootView: View {
     @Environment(WuwaStore.self) private var wuwa
     @Binding var showSettings: Bool
+    var gameSelection: Binding<GameModule>? = nil
 
     @State private var path = NavigationPath()
     @State private var showAccountSheet = false
@@ -41,6 +42,12 @@ struct WuwaRootView: View {
                         Image(systemName: "gearshape")
                     }
                     .accessibilityLabel("设置")
+                }
+
+                if let gameSelection {
+                    ToolbarItem(placement: .principal) {
+                        GameModuleSwitcherPill(selection: gameSelection)
+                    }
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {

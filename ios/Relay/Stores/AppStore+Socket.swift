@@ -313,6 +313,26 @@ extension AppStore {
                 applyTavernState(merged, expectedCharacterId: cid, rawVariablesJSON: rawJSON, persist: true)
             }
 
+        case "tg_status":
+            if let st = decodePayload(WSTgStatusPayload.self, from: data)?.status {
+                tgStore?.applyLiveStatus(st)
+            }
+
+        case "tg_new_message":
+            if let p = decodePayload(WSTgMessagePayload.self, from: data) {
+                tgStore?.upsertIncomingMessage(p.message)
+            }
+
+        case "tg_edit_message":
+            if let p = decodePayload(WSTgMessagePayload.self, from: data) {
+                tgStore?.replaceMessageInPlace(p.message)
+            }
+
+        case "tg_delete_messages":
+            if let p = decodePayload(WSTgDeletePayload.self, from: data) {
+                tgStore?.removeMessagesLocally(chatId: p.chatId, messageIds: p.messageIds)
+            }
+
         default:
             break
         }

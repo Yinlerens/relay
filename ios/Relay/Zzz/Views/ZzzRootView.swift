@@ -3,6 +3,7 @@ import SwiftUI
 struct ZzzRootView: View {
     @Environment(ZzzStore.self) private var zzz
     @Binding var showSettings: Bool
+    var gameSelection: Binding<GameModule>? = nil
 
     @State private var path = NavigationPath()
     @State private var showAccountSheet = false
@@ -26,6 +27,12 @@ struct ZzzRootView: View {
                         Image(systemName: "gearshape")
                     }
                     .accessibilityLabel("设置")
+                }
+
+                if let gameSelection {
+                    ToolbarItem(placement: .principal) {
+                        GameModuleSwitcherPill(selection: gameSelection)
+                    }
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {

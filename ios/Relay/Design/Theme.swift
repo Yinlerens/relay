@@ -134,6 +134,14 @@ enum SettingsKey {
     static let appearance = "appearance"
     static let haptics = "hapticsEnabled"
     static let errorNotifications = "errorNotificationsEnabled"
+    static let selectedGame = "selectedGameModule"
+}
+
+enum TgTheme {
+    static let tint = Color.adaptive(light: 0x1D7EC9, dark: 0x5DB5F8)
+    static let wash = Color.adaptive(light: 0x1D7EC9, dark: 0x5DB5F8, lightAlpha: 0.11, darkAlpha: 0.17)
+    static let outgoingBubble = Color.adaptive(light: 0xE2F2FF, dark: 0x1D3B56)
+    static let glow = Color(hex: 0x2AABEE)
 }
 
 // MARK: - Agent signature styling
