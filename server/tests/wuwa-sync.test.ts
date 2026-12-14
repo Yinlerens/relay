@@ -32,10 +32,16 @@ function makeTempConfig(token: string): AppConfig {
   };
 }
 
-function samplePull(id: string, name: string, pulledAt: string, quality = 5): WuwaPullRecord {
+function samplePull(
+  id: string,
+  name: string,
+  pulledAt: string,
+  quality = 5,
+  playerId = "100385406"
+): WuwaPullRecord {
   return {
     id,
-    playerId: "100385406",
+    playerId,
     poolType: 1,
     resourceId: 1108,
     qualityLevel: quality,
@@ -53,11 +59,12 @@ function sampleHistory(
   resonatorId: number,
   fp: string,
   recordedAt: string,
-  withDetail = true
+  withDetail = true,
+  gameRoleId = "100385406"
 ): WuwaResonatorHistoryEntry {
   return {
     id: 1,
-    gameRoleId: "100385406",
+    gameRoleId,
     resonatorId,
     fingerprint: fp,
     recordedAt,
@@ -188,15 +195,169 @@ describe("wuwa sync routes and deduplication", () => {
     assert.equal(feixueHist[2].fingerprint, "fp-a");
     assert.equal(feixueHist[2].recordedAt, "2026-11-13T20:00:27.149363700+00:00");
 
-    // Non-matching gameRoleId returns 0 histories
+    // Non-matching gameRoleId isolates BOTH pulls and histories (0 pulls, 0 histories)
     const otherRes = await fetch(`${baseUrl}/api/wuwa/sync?gameRoleId=999999999`, {
       headers: { Authorization: `Bearer ${token}` },
     });
     const otherPayload = (await otherRes.json()) as {
+      pulls: WuwaPullRecord[];
       histories: WuwaResonatorHistoryEntry[];
-      stats: { historyCount: number };
+      stats: { pullCount: number; historyCount: number };
     };
+    assert.equal(otherPayload.pulls.length, 0);
+    assert.equal(otherPayload.stats.pullCount, 0);
     assert.equal(otherPayload.histories.length, 0);
     assert.equal(otherPayload.stats.historyCount, 0);
+  });
+
+  it("isolates multiple playerId/gameRoleId accounts, supports fast-count omits, and counts new transitions past 50-row cap", async () => {
+    const token = "secret-wuwa-multi";
+    const config = makeTempConfig(token);
+    tempDirs.push(config.dataDir);
+    const server = await createRelayServer(config, []);
+    servers.push(server);
+    const { baseUrl } = await server.listen();
+
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    // Seed two distinct accounts
+    const seedRes = await fetch(`${baseUrl}/api/wuwa/sync`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        pulls: [
+          samplePull("a-1", "椿", "2026-11-01 10:00:00", 5, "acct-A"),
+          samplePull("b-1", "今汐", "2026-11-01 11:00:00", 5, "acct-B"),
+        ],
+        histories: [
+          sampleHistory(1108, "fp-a1", "2026-11-01T10:00:00Z", true, "acct-A"),
+          sampleHistory(1108, "fp-b1", "2026-11-01T11:00:00Z", true, "acct-B"),
+        ],
+      }),
+    });
+    assert.equal(seedRes.status, 200);
+
+    // Filter by playerId only -> filters both pulls and histories
+    const resB = await fetch(`${baseUrl}/api/wuwa/sync?playerId=acct-B`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(resB.status, 200);
+    const dataB = (await resB.json()) as {
+      pulls: WuwaPullRecord[];
+      histories: WuwaResonatorHistoryEntry[];
+      stats: { pullCount: number; historyCount: number };
+    };
+    assert.equal(dataB.pulls.length, 1);
+    assert.equal(dataB.pulls[0]!.id, "b-1");
+    assert.equal(dataB.histories.length, 1);
+    assert.equal(dataB.histories[0]!.gameRoleId, "acct-B");
+
+    // Mixed query: gameRoleId=acct-A & playerId=acct-B filters each table by its respective param
+    const resMixed = await fetch(`${baseUrl}/api/wuwa/sync?gameRoleId=acct-A&playerId=acct-B`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const dataMixed = (await resMixed.json()) as {
+      pulls: WuwaPullRecord[];
+      histories: WuwaResonatorHistoryEntry[];
+    };
+    assert.equal(dataMixed.pulls[0]!.playerId, "acct-B");
+    assert.equal(dataMixed.histories[0]!.gameRoleId, "acct-A");
+
+    // Empty POST /api/wuwa/sync uses fast COUNT(*) path without deserializing JSON
+    const emptySync = await fetch(`${baseUrl}/api/wuwa/sync`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({}),
+    });
+    assert.equal(emptySync.status, 200);
+    const emptyBody = (await emptySync.json()) as {
+      pullsAdded: number;
+      pullsTotal: number;
+      historiesAdded: number;
+      historiesTotal: number;
+    };
+    assert.equal(emptyBody.pullsAdded, 0);
+    assert.equal(emptyBody.pullsTotal, 2);
+    assert.equal(emptyBody.historiesAdded, 0);
+    assert.equal(emptyBody.historiesTotal, 2);
+
+    // Fill resonator 2001 to 50 distinct entries, then push 2 newer transitions -> added must be 2, total stays capped
+    const initial50: WuwaResonatorHistoryEntry[] = [];
+    for (let i = 0; i < 50; i++) {
+      const day = String(1 + Math.floor(i / 24)).padStart(2, "0");
+      const hour = String(i % 24).padStart(2, "0");
+      initial50.push(sampleHistory(2001, `fp-${i}`, `2026-10-${day}T${hour}:00:00Z`, false, "acct-cap"));
+    }
+    const fillRes = await fetch(`${baseUrl}/api/wuwa/sync/history`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ histories: initial50 }),
+    });
+    assert.equal(fillRes.status, 200);
+    assert.equal(((await fillRes.json()) as { added: number }).added, 50);
+
+    const overflowRes = await fetch(`${baseUrl}/api/wuwa/sync/history`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        histories: [
+          sampleHistory(2001, "fp-50", "2026-10-10T01:00:00Z", false, "acct-cap"),
+          sampleHistory(2001, "fp-51", "2026-10-10T02:00:00Z", false, "acct-cap"),
+        ],
+      }),
+    });
+    assert.equal(overflowRes.status, 200);
+    const overflowJson = (await overflowRes.json()) as { added: number; total: number };
+    assert.equal(overflowJson.added, 2);
+
+    const capCheck = await fetch(`${baseUrl}/api/wuwa/sync?gameRoleId=acct-cap`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const capData = (await capCheck.json()) as { histories: WuwaResonatorHistoryEntry[] };
+    assert.equal(capData.histories.length, 50);
+    assert.equal(capData.histories[0]!.fingerprint, "fp-51");
+  });
+
+  it("rejects malformed/NaN payloads and invalid dates with 400 instead of 500", async () => {
+    const token = "secret-wuwa-valid";
+    const config = makeTempConfig(token);
+    tempDirs.push(config.dataDir);
+    const server = await createRelayServer(config, []);
+    servers.push(server);
+    const { baseUrl } = await server.listen();
+
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    const badPayloads: Array<{ path: string; body: unknown }> = [
+      { path: "/api/wuwa/sync/pulls", body: { pulls: [{ ...samplePull("p1", "x", "2026-11-12 19:35:38"), poolType: "not-a-num" }] } },
+      { path: "/api/wuwa/sync/pulls", body: { pulls: [{ ...samplePull("p1", "x", "not-a-date") }] } },
+      { path: "/api/wuwa/sync/pulls", body: { pulls: [{ ...samplePull("p1", "x", "2026-11-12 19:35:38"), qualityLevel: 99 }] } },
+      { path: "/api/wuwa/sync/history", body: { histories: [{ ...sampleHistory(1108, "fp", "2026-11-12T10:00:00Z"), resonatorId: "abc" }] } },
+      { path: "/api/wuwa/sync/history", body: { histories: [{ ...sampleHistory(1108, "fp", "invalid-date") }] } },
+      { path: "/api/wuwa/sync/history", body: { histories: [{ ...sampleHistory(1108, "fp", "2026-11-12T10:00:00Z"), level: -5 }] } },
+      { path: "/api/wuwa/sync/history", body: { histories: [{ ...sampleHistory(1108, "fp", "2026-11-12T10:00:00Z"), detail: ["array-not-object"] }] } },
+      { path: "/api/wuwa/sync", body: { pulls: "not-an-array" } },
+    ];
+
+    for (const tc of badPayloads) {
+      const res = await fetch(`${baseUrl}${tc.path}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(tc.body),
+      });
+      assert.equal(res.status, 400, `Expected 400 for ${tc.path} with ${JSON.stringify(tc.body)}`);
+    }
+
+    // Overlong query param rejected with 400
+    const badQuery = await fetch(`${baseUrl}/api/wuwa/sync?gameRoleId=${"x".repeat(80)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(badQuery.status, 400);
   });
 });

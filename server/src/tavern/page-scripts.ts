@@ -1,11 +1,20 @@
 export const TAVERN_UI_PROBE_SCRIPT = `(() => {
   const pathname = window.location.pathname || "";
-  const isLogin =
-    pathname.startsWith("/login") ||
-    Boolean(document.querySelector("#userList, #userHandle, #loginButton"));
+  const origin = window.location.origin || "";
   const st = window.SillyTavern;
   const ctx = st && typeof st.getContext === "function" ? st.getContext() : null;
   const hasContext = Boolean(ctx && Array.isArray(ctx.characters));
+  const isLoginPath = pathname === "/login" || pathname.startsWith("/login/");
+  const hasLoginStructure =
+    Boolean(
+      document.querySelector("#loginButton") &&
+        document.querySelector("#userList, #userHandle, #userPassword, #loginForm")
+    ) ||
+    Boolean(
+      document.querySelector("#userList") &&
+        document.querySelector("#userHandle, #userPassword, #loginButton")
+    );
+  const isLogin = !hasContext && isLoginPath && hasLoginStructure;
   const preloader = document.querySelector("#preloader");
   let preloaderVisible = false;
   if (preloader) {
@@ -20,6 +29,8 @@ export const TAVERN_UI_PROBE_SCRIPT = `(() => {
     hasContext,
     charCount: hasContext ? ctx.characters.length : 0,
     preloaderVisible,
+    origin,
+    pathname,
   };
 })()`;
 
@@ -128,22 +139,49 @@ export const TAVERN_BIND_PAGE_EVENTS_SCRIPT = `(() => {
     }
   };
   if (typeof MutationObserver !== "undefined" && document.body) {
-    const toastObserver = new MutationObserver((mutations) => {
+    let containerObserver = null;
+    let observedContainer = null;
+    const observeToastContainer = (container) => {
+      if (!container || container === observedContainer) return;
+      if (containerObserver) {
+        try { containerObserver.disconnect(); } catch {}
+      }
+      observedContainer = container;
+      reportToastNode(container);
+      containerObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          for (const added of m.addedNodes) {
+            if (added && added.nodeType === 1) {
+              reportToastNode(added);
+            }
+          }
+        }
+      });
+      containerObserver.observe(container, { childList: true, subtree: true });
+    };
+
+    const initialContainer = document.querySelector("#toast-container");
+    if (initialContainer) {
+      observeToastContainer(initialContainer);
+    }
+
+    const bodyObserver = new MutationObserver((mutations) => {
       for (const m of mutations) {
         for (const added of m.addedNodes) {
-          if (added && added.nodeType === 1) {
-            const inToast =
-              (added.closest && added.closest("#toast-container")) ||
-              (added.id === "toast-container") ||
-              (added.classList &&
-                (added.classList.contains("toast-error") || added.classList.contains("toast-warning"))) ||
-              (added.querySelector && added.querySelector(".toast-error, .toast-warning"));
-            if (inToast) reportToastNode(added);
+          if (!added || added.nodeType !== 1) continue;
+          if (added.id === "toast-container") {
+            observeToastContainer(added);
+          } else if (
+            added.classList &&
+            (added.classList.contains("toast-error") || added.classList.contains("toast-warning"))
+          ) {
+            reportToastNode(added);
           }
         }
       }
     });
-    toastObserver.observe(document.body, { childList: true, subtree: true });
+    // Observe only direct children of document.body so chat token streaming inside #chat incurs zero observer overhead
+    bodyObserver.observe(document.body, { childList: true, subtree: false });
   }
 })()`;
 

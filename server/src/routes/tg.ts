@@ -1,28 +1,120 @@
 import crypto from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough, type Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { signScopedToken } from "../auth.js";
+import { parseHttpByteRange } from "../tg/sparse-cache.js";
 import type { TgBridgeLike, TgSharedMediaFilter } from "../tg/types.js";
 
-function parseChatId(raw: string): number {
-  const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n) || n === 0) {
-    const err = new Error("Invalid chatId") as Error & { statusCode: number };
-    err.statusCode = 400;
-    throw err;
-  }
-  return n;
+const TG_MEDIA_TICKET_TTL_SEC = 14400; // 4 hours
+const PREWARM_MAX_CONCURRENT = 3;
+const PREWARM_RATE_WINDOW_MS = 10_000;
+const PREWARM_MAX_PER_WINDOW = 10;
+
+const SAFE_INLINE_MIMES = new Set([
+  "image/jpeg",
+  "image/jpg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+  "image/avif",
+  "image/heic",
+  "image/heif",
+  "video/mp4",
+  "video/quicktime",
+  "video/webm",
+  "audio/mpeg",
+  "audio/mp4",
+  "audio/ogg",
+  "audio/wav",
+  "audio/aac",
+  "audio/flac",
+  "audio/webm",
+]);
+
+const DANGEROUS_ACTIVE_MIMES = new Set([
+  "text/html",
+  "application/xhtml+xml",
+  "image/svg+xml",
+  "text/javascript",
+  "application/javascript",
+  "text/xml",
+  "application/xml",
+]);
+
+const UNSAFE_INLINE_EXTENSIONS = new Set([
+  ".html",
+  ".htm",
+  ".xhtml",
+  ".shtml",
+  ".svg",
+  ".svgz",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".xml",
+  ".xsl",
+  ".swf",
+]);
+
+function makeHttpError(statusCode: number, message: string): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
 }
 
-function parseMsgId(raw: string): number {
-  const n = Number.parseInt(raw, 10);
-  if (!Number.isFinite(n) || n <= 0) {
-    const err = new Error("Invalid msgId") as Error & { statusCode: number };
-    err.statusCode = 400;
-    throw err;
+function parseChatId(raw: unknown): number {
+  if (typeof raw === "number") {
+    if (Number.isSafeInteger(raw) && raw !== 0) return raw;
+    throw makeHttpError(400, "Invalid chatId");
   }
-  return n;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^-?\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isSafeInteger(n) && n !== 0) return n;
+    }
+  }
+  throw makeHttpError(400, "Invalid chatId");
+}
+
+function parseMsgId(raw: unknown): number {
+  if (typeof raw === "number") {
+    if (Number.isSafeInteger(raw) && raw > 0) return raw;
+    throw makeHttpError(400, "Invalid msgId");
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isSafeInteger(n) && n > 0) return n;
+    }
+  }
+  throw makeHttpError(400, "Invalid msgId");
+}
+
+function parseOptionalStrictInt(
+  raw: unknown,
+  fieldName: string,
+  minValue: number
+): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  if (typeof raw === "number") {
+    if (Number.isSafeInteger(raw) && raw >= minValue) return raw;
+    throw makeHttpError(400, `Invalid ${fieldName}`);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isSafeInteger(n) && n >= minValue) return n;
+    }
+  }
+  throw makeHttpError(400, `Invalid ${fieldName}`);
 }
 
 const VALID_FILTERS = new Set<TgSharedMediaFilter>([
@@ -34,9 +126,128 @@ const VALID_FILTERS = new Set<TgSharedMediaFilter>([
   "voice",
 ]);
 
-function encodeContentDispositionFilename(name: string): string {
-  const clean = name.replace(/[\r\n"]/g, "_") || "video.mp4";
-  return `inline; filename*=UTF-8''${encodeURIComponent(clean)}`;
+function encodeContentDisposition(disposition: "inline" | "attachment", name: string): string {
+  const clean = name.replace(/[\r\n"\\]/g, "_") || "media.bin";
+  return `${disposition}; filename*=UTF-8''${encodeURIComponent(clean)}`;
+}
+
+function isSafeInlineMedia(mimeType: string, fileName?: string): boolean {
+  const baseMime = (mimeType || "").split(";")[0]!.trim().toLowerCase();
+  const ext = fileName ? path.extname(fileName).toLowerCase() : "";
+  if (UNSAFE_INLINE_EXTENSIONS.has(ext)) {
+    return false;
+  }
+  return SAFE_INLINE_MIMES.has(baseMime);
+}
+
+function applySafeMediaHeaders(
+  reply: FastifyReply,
+  mimeType: string,
+  fileName?: string,
+  opts?: { alwaysDisposition?: boolean; defaultFileName?: string }
+): void {
+  const baseMime = (mimeType || "application/octet-stream").split(";")[0]!.trim().toLowerCase();
+  const safeInline = isSafeInlineMedia(baseMime, fileName);
+  const ext = fileName ? path.extname(fileName).toLowerCase() : "";
+  const isDangerousActive =
+    DANGEROUS_ACTIVE_MIMES.has(baseMime) || UNSAFE_INLINE_EXTENSIONS.has(ext);
+
+  reply.header("X-Content-Type-Options", "nosniff");
+  reply.header("Content-Security-Policy", "default-src 'none'; sandbox");
+
+  if (safeInline) {
+    reply.header("Content-Type", mimeType || "application/octet-stream");
+    if (fileName || opts?.alwaysDisposition) {
+      reply.header(
+        "Content-Disposition",
+        encodeContentDisposition("inline", fileName || opts?.defaultFileName || "media.bin")
+      );
+    }
+  } else {
+    reply.header(
+      "Content-Type",
+      isDangerousActive ? "application/octet-stream" : mimeType || "application/octet-stream"
+    );
+    reply.header(
+      "Content-Disposition",
+      encodeContentDisposition("attachment", fileName || opts?.defaultFileName || "download.bin")
+    );
+  }
+}
+
+async function waitForFirstChunk(
+  stream: Readable,
+  signal: AbortSignal
+): Promise<Buffer | null> {
+  if (signal.aborted) {
+    stream.destroy();
+    return null;
+  }
+
+  return await new Promise<Buffer | null>((resolve, reject) => {
+    let settled = false;
+
+    const cleanup = () => {
+      stream.off("data", onData);
+      stream.off("end", onEnd);
+      stream.off("error", onError);
+      stream.off("close", onClose);
+      signal.removeEventListener("abort", onAbort);
+    };
+
+    const onData = (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (buf.length === 0) return;
+      if (settled) return;
+      settled = true;
+      stream.pause();
+      cleanup();
+      resolve(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(makeHttpError(502, "视频重封装未产出有效数据流"));
+    };
+
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (signal.aborted) {
+        resolve(null);
+      } else {
+        reject(makeHttpError(502, "视频重封装进程在输出首字节前异常终止"));
+      }
+    };
+
+    const onError = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const e = err as Error & { statusCode?: number };
+      if (!e.statusCode) {
+        e.statusCode = 502;
+      }
+      reject(e);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      stream.destroy();
+      resolve(null);
+    };
+
+    signal.addEventListener("abort", onAbort, { once: true });
+    stream.on("data", onData);
+    stream.on("end", onEnd);
+    stream.on("error", onError);
+    stream.on("close", onClose);
+  });
 }
 
 async function handleByteRangeStream(
@@ -47,16 +258,28 @@ async function handleByteRangeStream(
 ) {
   const chatId = parseChatId(req.params.chatId);
   const msgId = parseMsgId(req.params.msgId);
+  const rangeHeader = typeof req.headers.range === "string" ? req.headers.range : undefined;
 
   if (isHead) {
     const desc = await bridge.getStreamDescriptor(chatId, msgId);
+    const parsed = parseHttpByteRange(rangeHeader, desc.fileSize);
+    if (parsed.kind === "unsatisfiable") {
+      reply.header("Content-Range", `bytes */${desc.fileSize}`);
+      return reply.code(416).send({ error: "Range Not Satisfiable" });
+    }
+    const chunkLen = parsed.end - parsed.start + 1;
     reply
-      .code(200)
+      .code(parsed.isPartial ? 206 : 200)
       .header("Accept-Ranges", "bytes")
-      .header("Content-Type", desc.mimeType)
-      .header("Content-Length", desc.fileSize)
-      .header("Content-Disposition", encodeContentDispositionFilename(desc.fileName))
+      .header("Content-Length", chunkLen)
       .header("Cache-Control", "private, max-age=3600");
+    if (parsed.isPartial) {
+      reply.header("Content-Range", `bytes ${parsed.start}-${parsed.end}/${desc.fileSize}`);
+    }
+    applySafeMediaHeaders(reply, desc.mimeType, desc.fileName, {
+      alwaysDisposition: true,
+      defaultFileName: "video.mp4",
+    });
     return reply.send();
   }
 
@@ -65,24 +288,15 @@ async function handleByteRangeStream(
   req.raw.on("close", onClose);
 
   try {
-    const rangeHeader =
-      typeof req.headers.range === "string" ? req.headers.range : undefined;
-    const handle = await bridge.openRangeStream(
-      chatId,
-      msgId,
-      rangeHeader,
-      abort.signal
-    );
+    const handle = await bridge.openRangeStream(chatId, msgId, rangeHeader, abort.signal);
 
     const chunkLen = handle.end - handle.start + 1;
-    const isPartial = Boolean(rangeHeader);
+    const isPartial = handle.isPartial;
 
     reply
       .code(isPartial ? 206 : 200)
       .header("Accept-Ranges", "bytes")
-      .header("Content-Type", handle.mimeType)
       .header("Content-Length", chunkLen)
-      .header("Content-Disposition", encodeContentDispositionFilename(handle.fileName))
       .header("Cache-Control", "private, no-transform");
 
     if (isPartial) {
@@ -91,6 +305,10 @@ async function handleByteRangeStream(
         `bytes ${handle.start}-${handle.end}/${handle.totalSize}`
       );
     }
+    applySafeMediaHeaders(reply, handle.mimeType, handle.fileName, {
+      alwaysDisposition: true,
+      defaultFileName: "video.mp4",
+    });
 
     handle.stream.on("close", () => {
       req.raw.off("close", onClose);
@@ -107,10 +325,23 @@ async function handleByteRangeStream(
   }
 }
 
+export interface TgRoutesOptions {
+  maxUploadBytes?: number;
+}
+
 export function registerTgRoutes(
   app: FastifyInstance,
-  bridge: TgBridgeLike
+  bridge: TgBridgeLike,
+  internalSecret: string,
+  options?: TgRoutesOptions
 ): void {
+  const maxUploadBytes =
+    typeof options?.maxUploadBytes === "number" && options.maxUploadBytes > 0
+      ? options.maxUploadBytes
+      : 250 * 1024 * 1024;
+  const prewarmInFlight = new Map<string, Promise<void>>();
+  const prewarmTimestamps: number[] = [];
+
   app.get("/api/tg/status", async () => ({
     status: bridge.getStatus(),
   }));
@@ -119,12 +350,10 @@ export function registerTgRoutes(
     "/api/tg/auth/credentials",
     async (req) => {
       const rawId = req.body?.apiId;
-      const parsedId =
-        typeof rawId === "number"
-          ? rawId
-          : typeof rawId === "string" && rawId.trim()
-            ? Number.parseInt(rawId.trim(), 10)
-            : undefined;
+      const parsedId = parseOptionalStrictInt(rawId, "apiId", 1);
+      if (req.body?.apiHash !== undefined && typeof req.body.apiHash !== "string") {
+        throw makeHttpError(400, "Invalid apiHash");
+      }
       const status = await bridge.configureCredentials(parsedId, req.body?.apiHash);
       return { status };
     }
@@ -151,6 +380,25 @@ export function registerTgRoutes(
   }));
 
   app.post("/api/tg/cache/clear", async () => bridge.clearMediaCache());
+
+  // Short-lived per-resource media ticket (replaces embedding main RELAY_TOKEN in stream/remux/media URLs)
+  app.post<{ Body: { chatId?: string | number; msgId?: number | string } }>(
+    "/api/tg/media-ticket",
+    async (req) => {
+      const chatId = parseChatId(req.body?.chatId);
+      const msgId = parseMsgId(req.body?.msgId);
+      const nowMs = Date.now();
+      const scope = `tg:media:${chatId}:${msgId}`;
+      const sig = signScopedToken(internalSecret, scope, TG_MEDIA_TICKET_TTL_SEC, nowMs);
+      const expiresAt = nowMs + TG_MEDIA_TICKET_TTL_SEC * 1000;
+      return {
+        ok: true,
+        sig,
+        scope,
+        expiresAt,
+      };
+    }
+  );
 
   app.get<{ Querystring: { archived?: string; refresh?: string } }>(
     "/api/tg/dialogs",
@@ -183,16 +431,16 @@ export function registerTgRoutes(
     };
   }>("/api/tg/chats/:chatId/messages", async (req) => {
     const chatId = parseChatId(req.params.chatId);
-    const offsetId = req.query.offsetId ? Number.parseInt(req.query.offsetId, 10) : undefined;
-    const limit = req.query.limit ? Number.parseInt(req.query.limit, 10) : undefined;
-    const topicId = req.query.topicId ? Number.parseInt(req.query.topicId, 10) : undefined;
+    const offsetId = parseOptionalStrictInt(req.query.offsetId, "offsetId", 0);
+    const limit = parseOptionalStrictInt(req.query.limit, "limit", 1);
+    const topicId = parseOptionalStrictInt(req.query.topicId, "topicId", 1);
     const rawFilter = req.query.filter as TgSharedMediaFilter | undefined;
     const filter = rawFilter && VALID_FILTERS.has(rawFilter) ? rawFilter : undefined;
 
     return bridge.getHistory(chatId, {
-      offsetId: Number.isFinite(offsetId) ? offsetId : undefined,
-      limit: Number.isFinite(limit) ? limit : undefined,
-      topicId: Number.isFinite(topicId) ? topicId : undefined,
+      offsetId,
+      limit,
+      topicId,
       query: req.query.q,
       filter,
     });
@@ -204,11 +452,11 @@ export function registerTgRoutes(
   }>("/api/tg/chats/:chatId/messages/:msgId/discussion", async (req) => {
     const chatId = parseChatId(req.params.chatId);
     const msgId = parseMsgId(req.params.msgId);
-    const offsetId = req.query.offsetId ? Number.parseInt(req.query.offsetId, 10) : undefined;
-    const limit = req.query.limit ? Number.parseInt(req.query.limit, 10) : undefined;
+    const offsetId = parseOptionalStrictInt(req.query.offsetId, "offsetId", 0);
+    const limit = parseOptionalStrictInt(req.query.limit, "limit", 1);
     return bridge.getDiscussion(chatId, msgId, {
-      offsetId: Number.isFinite(offsetId) ? offsetId : undefined,
-      limit: Number.isFinite(limit) ? limit : undefined,
+      offsetId,
+      limit,
     });
   });
 
@@ -217,10 +465,12 @@ export function registerTgRoutes(
     Body: { text?: string; replyToMsgId?: number; topicId?: number };
   }>("/api/tg/chats/:chatId/messages", async (req) => {
     const chatId = parseChatId(req.params.chatId);
+    const replyToMsgId = parseOptionalStrictInt(req.body?.replyToMsgId, "replyToMsgId", 1);
+    const topicId = parseOptionalStrictInt(req.body?.topicId, "topicId", 1);
     const message = await bridge.sendMessage(chatId, {
       text: String(req.body?.text || ""),
-      replyToMsgId: req.body?.replyToMsgId,
-      topicId: req.body?.topicId,
+      replyToMsgId,
+      topicId,
     });
     return { message };
   });
@@ -235,39 +485,53 @@ export function registerTgRoutes(
     };
   }>("/api/tg/chats/:chatId/upload", async (req, reply) => {
     const chatId = parseChatId(req.params.chatId);
+    const replyToMsgId = parseOptionalStrictInt(req.query.replyToMsgId, "replyToMsgId", 1);
+    const topicId = parseOptionalStrictInt(req.query.topicId, "topicId", 1);
+
     const data = await req.file({
       limits: {
-        fileSize: 250 * 1024 * 1024,
+        fileSize: maxUploadBytes,
       },
     });
     if (!data) {
       return reply.code(400).send({ error: "未收到上传文件" });
     }
 
-    const tmpPath = path.join(
-      os.tmpdir(),
-      `relay-tg-up-${crypto.randomUUID()}-${path.basename(data.filename || "upload.bin")}`
-    );
-    await fs.promises.writeFile(tmpPath, data.file);
+    // Pure UUID temp filename avoids ENAMETOOLONG / unsafe chars; cleanup guaranteed before 413 and on errors
+    const tmpPath = path.join(os.tmpdir(), `relay-tg-up-${crypto.randomUUID()}.tmp`);
+    const ws = fs.createWriteStream(tmpPath);
+    let cleaned = false;
+    const cleanupTmp = async () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (!ws.closed) {
+        ws.destroy();
+        await once(ws, "close").catch(() => {});
+      }
+      await fs.promises
+        .rm(tmpPath, { force: true, maxRetries: 5, retryDelay: 25 })
+        .catch(() => {});
+    };
+
     try {
-      const replyToMsgId = req.query.replyToMsgId
-        ? Number.parseInt(req.query.replyToMsgId, 10)
-        : undefined;
-      const topicId = req.query.topicId
-        ? Number.parseInt(req.query.topicId, 10)
-        : undefined;
+      await pipeline(data.file, ws);
+      if (data.file.truncated) {
+        await cleanupTmp();
+        return reply.code(413).send({ error: "上传文件超过 250MB 大小限制" });
+      }
       const message = await bridge.sendUploadedMedia(chatId, {
         diskPath: tmpPath,
-        fileName: data.filename || "upload.bin",
+        fileName: path.basename(data.filename || "upload.bin").slice(0, 200) || "upload.bin",
         mimeType: data.mimetype || "application/octet-stream",
         caption: req.query.caption,
-        replyToMsgId: Number.isFinite(replyToMsgId) ? replyToMsgId : undefined,
-        topicId: Number.isFinite(topicId) ? topicId : undefined,
+        replyToMsgId,
+        topicId,
         asDocument: req.query.asDocument === "1" || req.query.asDocument === "true",
       });
+      await cleanupTmp();
       return { message };
     } finally {
-      fs.rmSync(tmpPath, { force: true });
+      await cleanupTmp();
     }
   });
 
@@ -291,7 +555,9 @@ export function registerTgRoutes(
   }>("/api/tg/chats/:chatId/messages/delete", async (req) => {
     const chatId = parseChatId(req.params.chatId);
     const ids = Array.isArray(req.body?.messageIds)
-      ? req.body.messageIds.filter((n): n is number => typeof n === "number" && n > 0)
+      ? req.body.messageIds.filter(
+          (n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0
+        )
       : [];
     await bridge.deleteMessages(chatId, ids, req.body?.revoke ?? true);
     return { ok: true };
@@ -299,24 +565,17 @@ export function registerTgRoutes(
 
   app.post<{
     Params: { chatId: string };
-    Body: { toChatId?: number; messageIds?: number[]; topicId?: number };
+    Body: { toChatId?: number | string; messageIds?: number[]; topicId?: number };
   }>("/api/tg/chats/:chatId/messages/forward", async (req) => {
     const fromChatId = parseChatId(req.params.chatId);
-    const toChatId = Number(req.body?.toChatId);
-    if (!Number.isFinite(toChatId) || toChatId === 0) {
-      const err = new Error("Invalid target chatId") as Error & { statusCode: number };
-      err.statusCode = 400;
-      throw err;
-    }
+    const toChatId = parseChatId(req.body?.toChatId);
+    const topicId = parseOptionalStrictInt(req.body?.topicId, "topicId", 1);
     const ids = Array.isArray(req.body?.messageIds)
-      ? req.body.messageIds.filter((n): n is number => typeof n === "number" && n > 0)
+      ? req.body.messageIds.filter(
+          (n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n > 0
+        )
       : [];
-    const messages = await bridge.forwardMessages(
-      fromChatId,
-      toChatId,
-      ids,
-      req.body?.topicId
-    );
+    const messages = await bridge.forwardMessages(fromChatId, toChatId, ids, topicId);
     return { messages };
   });
 
@@ -353,7 +612,8 @@ export function registerTgRoutes(
     Body: { maxId?: number };
   }>("/api/tg/chats/:chatId/read", async (req) => {
     const chatId = parseChatId(req.params.chatId);
-    await bridge.markRead(chatId, req.body?.maxId);
+    const maxId = parseOptionalStrictInt(req.body?.maxId, "maxId", 1);
+    await bridge.markRead(chatId, maxId);
     return { ok: true };
   });
 
@@ -365,10 +625,8 @@ export function registerTgRoutes(
     if (!asset) {
       return reply.code(404).send({ error: "Avatar not found" });
     }
-    return reply
-      .header("Content-Type", asset.mimeType)
-      .header("Cache-Control", "private, max-age=86400")
-      .send(asset.bytes);
+    applySafeMediaHeaders(reply, asset.mimeType, asset.fileName);
+    return reply.header("Cache-Control", "private, max-age=86400").send(asset.bytes);
   });
 
   app.get<{
@@ -383,23 +641,45 @@ export function registerTgRoutes(
     if (!asset) {
       return reply.code(404).send({ error: "Media not found" });
     }
-    if (asset.fileName) {
-      reply.header("Content-Disposition", encodeContentDispositionFilename(asset.fileName));
-    }
-    return reply
-      .header("Content-Type", asset.mimeType)
-      .header("Cache-Control", "private, max-age=86400")
-      .send(asset.bytes);
+    applySafeMediaHeaders(reply, asset.mimeType, asset.fileName);
+    return reply.header("Cache-Control", "private, max-age=86400").send(asset.bytes);
   });
 
   app.post<{ Params: { chatId: string; msgId: string } }>(
     "/api/tg/prewarm/:chatId/:msgId",
-    async (req) => {
+    async (req, reply) => {
       const chatId = parseChatId(req.params.chatId);
       const msgId = parseMsgId(req.params.msgId);
-      void bridge.prewarmVideo(chatId, msgId).catch(() => {
-        // non-fatal background prewarm
-      });
+      const key = `${chatId}:${msgId}`;
+
+      // Deduplicate identical in-flight prewarms cleanly
+      if (prewarmInFlight.has(key)) {
+        return { ok: true, deduplicated: true };
+      }
+
+      const now = Date.now();
+      while (prewarmTimestamps.length > 0 && now - prewarmTimestamps[0]! > PREWARM_RATE_WINDOW_MS) {
+        prewarmTimestamps.shift();
+      }
+      if (
+        prewarmTimestamps.length >= PREWARM_MAX_PER_WINDOW ||
+        prewarmInFlight.size >= PREWARM_MAX_CONCURRENT
+      ) {
+        return reply.code(429).send({ error: "Prewarm rate or concurrency limit exceeded" });
+      }
+
+      prewarmTimestamps.push(now);
+      const task = bridge
+        .prewarmVideo(chatId, msgId)
+        .catch(() => {
+          // non-fatal background prewarm
+        })
+        .finally(() => {
+          if (prewarmInFlight.get(key) === task) {
+            prewarmInFlight.delete(key);
+          }
+        });
+      prewarmInFlight.set(key, task);
       return { ok: true };
     }
   );
@@ -430,7 +710,19 @@ export function registerTgRoutes(
   }>("/api/tg/remux/:chatId/:msgId", async (req, reply) => {
     const chatId = parseChatId(req.params.chatId);
     const msgId = parseMsgId(req.params.msgId);
-    const startSec = req.query.start ? Number.parseFloat(req.query.start) : 0;
+
+    let startSec = 0;
+    if (req.query.start !== undefined && req.query.start !== "") {
+      const trimmed = req.query.start.trim();
+      if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        return reply.code(400).send({ error: "Invalid start parameter" });
+      }
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        return reply.code(400).send({ error: "Invalid start parameter" });
+      }
+      startSec = parsed;
+    }
 
     const abort = new AbortController();
     const onClose = () => abort.abort();
@@ -440,17 +732,41 @@ export function registerTgRoutes(
       const { mimeType, stream } = await bridge.openRemuxStream(
         chatId,
         msgId,
-        Number.isFinite(startSec) && startSec > 0 ? startSec : 0,
+        startSec,
         abort.signal
       );
-      stream.on("close", () => {
+
+      // Wait for first non-empty output byte BEFORE committing 200 OK so startup errors return 502 cleanly
+      const firstChunk = await waitForFirstChunk(stream, abort.signal);
+      if (!firstChunk) {
         req.raw.off("close", onClose);
+        return reply.code(499).send();
+      }
+
+      const passThrough = new PassThrough();
+      passThrough.write(firstChunk);
+
+      const onUpstreamError = (err: Error) => {
+        passThrough.destroy(err);
+      };
+      stream.on("error", onUpstreamError);
+      stream.pipe(passThrough);
+
+      passThrough.on("close", () => {
+        req.raw.off("close", onClose);
+        stream.off("error", onUpstreamError);
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
       });
-      return reply
+
+      reply
         .code(200)
-        .header("Content-Type", mimeType)
-        .header("Cache-Control", "private, no-store")
-        .send(stream);
+        .header("Content-Type", mimeType || "video/mp4")
+        .header("X-Content-Type-Options", "nosniff")
+        .header("Content-Security-Policy", "default-src 'none'; sandbox")
+        .header("Cache-Control", "private, no-store");
+      return reply.send(passThrough);
     } catch (err) {
       req.raw.off("close", onClose);
       throw err;

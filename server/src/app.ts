@@ -141,8 +141,23 @@ export async function createRelayServer(
   let boundPort = config.port;
   const getBaseUrl = () => {
     const normalizedHost = config.host.trim().toLowerCase().replace(/^\[|\]$/g, "");
-    const loopbackHost = normalizedHost === "::1" ? "[::1]" : "127.0.0.1";
-    return `http://${loopbackHost}:${boundPort}`;
+    let targetHost: string;
+    if (
+      !normalizedHost ||
+      normalizedHost === "0.0.0.0" ||
+      normalizedHost === "*" ||
+      normalizedHost === "localhost" ||
+      normalizedHost === "127.0.0.1"
+    ) {
+      targetHost = "127.0.0.1";
+    } else if (normalizedHost === "::" || normalizedHost === "::1") {
+      targetHost = "[::1]";
+    } else if (normalizedHost.includes(":")) {
+      targetHost = `[${normalizedHost}]`;
+    } else {
+      targetHost = normalizedHost;
+    }
+    return `http://${targetHost}:${boundPort}`;
   };
 
   const swarmManager = new SwarmManager(config, db, manager, internalSecret, getBaseUrl);
@@ -169,7 +184,7 @@ export async function createRelayServer(
       host: config.host,
       allowUnauthenticated: config.allowUnauthenticated,
       allowedOrigins: config.allowedOrigins,
-      allowLegacyTgInternalToken: options?.allowLegacyTgInternalToken,
+      allowLegacyTgInternalToken: options?.allowLegacyTgInternalToken ?? false,
     })
   );
 
@@ -209,7 +224,7 @@ export async function createRelayServer(
   registerSwarmRoutes(app, swarmManager);
   registerSwarmMcpRoutes(app, swarmManager);
   registerTavernRoutes(app, config, tavernBridge);
-  registerTgRoutes(app, tgBridge);
+  registerTgRoutes(app, tgBridge, internalSecret);
   registerWuwaRoutes(app, db);
   registerZzzRoutes(app, db);
 

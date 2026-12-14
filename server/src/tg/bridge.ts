@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import type { Readable } from "node:stream";
@@ -17,9 +18,11 @@ import type {
   User,
 } from "@mtcute/node";
 import type { SessionManager } from "../acp/manager.js";
+import { signScopedToken } from "../auth.js";
 import type { AppConfig } from "../config.js";
 import {
   convertSmallWebmToMp4,
+  disposeActiveFfmpegProcesses,
   resolveFfmpegPath,
   spawnLiveFmp4Remux,
 } from "./remux.js";
@@ -56,6 +59,17 @@ import type {
 const DEFAULT_PUBLIC_API_ID = 2040;
 const DEFAULT_PUBLIC_API_HASH = "b18441a1ff607e10a989891a5462e627";
 
+const DEFAULT_SMALL_MEDIA_MAX_BYTES = 30 * 1024 * 1024; // 30 MB hard limit even when fileSize is missing/0
+const DEFAULT_THUMBS_MAX_BYTES = 256 * 1024 * 1024; // 256 MB LRU quota for thumbs/avatars/small media
+const DEFAULT_TARGET_CACHE_MAX_ENTRIES = 500;
+const DEFAULT_TARGET_CACHE_TTL_MS = 30 * 60_000;
+const TG_RAW_SCOPED_TOKEN_TTL_SEC = 600; // 10 min short-lived per-video token for internal ffmpeg
+const MAX_FILE_MIGRATIONS = 3;
+const MAX_CLUSTER_RECREATES = 2;
+const MAX_SPARSE_FETCH_ATTEMPTS = 8;
+const MAX_RESTORE_RETRY_ATTEMPTS = 5;
+const SEARCH_PEER_CONCURRENCY = 5;
+
 const VIDEO_EXT_SET = new Set([
   ".mp4",
   ".m4v",
@@ -89,9 +103,23 @@ const REMUX_MIME_SET = new Set([
   "video/x-ms-wmv",
 ]);
 
-interface StoredTgCredentials {
+export interface StoredTgCredentials {
   apiId: number;
   apiHash: string;
+}
+
+export interface TgBridgeOptions {
+  clientFactory?: (
+    creds: StoredTgCredentials,
+    sessionPath: string,
+    poolSize: number
+  ) => TelegramClient;
+  thumbsMaxBytes?: number;
+  targetCacheMaxEntries?: number;
+  targetCacheTtlMs?: number;
+  smallMediaMaxBytes?: number;
+  restoreRetryBaseMs?: number;
+  remuxSpawner?: typeof spawnLiveFmp4Remux;
 }
 
 interface ResolvedMediaTarget {
@@ -106,10 +134,103 @@ interface ResolvedMediaTarget {
   location: tl.TypeInputFileLocation;
 }
 
+interface CachedTargetEntry {
+  target: ResolvedMediaTarget;
+  cachedAt: number;
+}
+
 function httpError(statusCode: number, message: string): Error & { statusCode: number } {
   const err = new Error(message) as Error & { statusCode: number };
   err.statusCode = statusCode;
   return err;
+}
+
+const AUTH_REVOKED_PATTERNS = [
+  "AUTH_KEY_UNREGISTERED",
+  "AUTH_KEY_INVALID",
+  "AUTH_KEY_DUPLICATED",
+  "AUTH_KEY_PERM_EMPTY",
+  "SESSION_REVOKED",
+  "SESSION_EXPIRED",
+  "USER_DEACTIVATED",
+  "USER_DEACTIVATED_BAN",
+  "ACTIVE_USER_REQUIRED",
+];
+
+export function isTgAuthRevokedError(err: unknown): boolean {
+  if (!err) return false;
+  if (tl.RpcError.is(err)) {
+    if (err.code === 401) return true;
+    return AUTH_REVOKED_PATTERNS.some((code) => err.text === code || err.text.includes(code));
+  }
+  const msg = err instanceof Error ? err.message : String(err);
+  return AUTH_REVOKED_PATTERNS.some((code) => msg.includes(code));
+}
+
+function writeFileAtomicSync(filePath: string, content: string, mode = 0o600): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode });
+    try {
+      fs.chmodSync(tmpPath, mode);
+    } catch {
+      // ignore on platforms without POSIX chmod
+    }
+    fs.renameSync(tmpPath, filePath);
+    try {
+      fs.chmodSync(filePath, mode);
+    } catch {
+      // ignore
+    }
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // ignore
+    }
+    throw err;
+  }
+}
+
+async function writeFileAtomicAsync(
+  filePath: string,
+  content: Buffer | string,
+  encoding?: BufferEncoding
+): Promise<void> {
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  try {
+    if (typeof content === "string") {
+      await fs.promises.writeFile(tmpPath, content, encoding ?? "utf8");
+    } else {
+      await fs.promises.writeFile(tmpPath, content);
+    }
+    await fs.promises.rename(tmpPath, filePath);
+  } catch (err) {
+    await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= items.length) break;
+        results[idx] = await worker(items[idx]!);
+      }
+    })
+  );
+  return results;
 }
 
 function extractTitleText(title: string | tl.RawTextWithEntities | undefined | null): string {
@@ -203,8 +324,21 @@ export class TgBridge implements TgBridgeLike {
   private readonly enabled: boolean;
   private readonly downloadPoolSize: number;
   private readonly sparseCache: SparseVideoCache;
+  private readonly thumbsMaxBytes: number;
+  private readonly targetCacheMaxEntries: number;
+  private readonly targetCacheTtlMs: number;
+  private readonly smallMediaMaxBytes: number;
+  private readonly restoreRetryBaseMs: number;
+  private readonly clientFactory?: TgBridgeOptions["clientFactory"];
+  private readonly remuxSpawner: typeof spawnLiveFmp4Remux;
 
   private client: TelegramClient | null = null;
+  private ensureClientPromise: Promise<TelegramClient> | null = null;
+  private restoreInFlight: Promise<void> | null = null;
+  private restoreRetryTimer: NodeJS.Timeout | null = null;
+  private restoreRetryAttempt = 0;
+  private closed = false;
+
   private creds: StoredTgCredentials | null = null;
   private state: TgAuthState = "unconfigured";
   private me: TgUserSummary | null = null;
@@ -213,6 +347,7 @@ export class TgBridge implements TgBridgeLike {
   private qrUrl: string | null = null;
   private qrExpiresAt: number | null = null;
   private qrAbort: AbortController | null = null;
+  private qrAuthPromise: Promise<void> | null = null;
 
   private pendingPhone: string | null = null;
   private pendingPhoneCodeHash: string | null = null;
@@ -225,14 +360,20 @@ export class TgBridge implements TgBridgeLike {
   private cachedFolders: tl.RawDialogFilter[] = [];
   private cachedDialogs: Dialog[] = [];
   private lastDialogsFetchedAt = 0;
-  private readonly targetCache = new Map<string, ResolvedMediaTarget>();
+  private dialogsFetchInFlight: Promise<void> | null = null;
+  private readonly targetCache = new Map<string, CachedTargetEntry>();
   private readonly refreshInFlight = new Map<string, Promise<ResolvedMediaTarget>>();
+  private readonly smallMediaInFlight = new Map<string, Promise<TgBinaryAsset | null>>();
+  private readonly avatarInFlight = new Map<number, Promise<TgBinaryAsset | null>>();
+  private thumbsCacheBytes = 0;
+  private thumbsCleanupInFlight = false;
 
   constructor(
     private readonly config: AppConfig,
     private readonly manager: SessionManager,
     private readonly internalMcpToken: string,
-    private readonly getBaseUrl: () => string
+    private readonly getBaseUrl: () => string,
+    options?: TgBridgeOptions
   ) {
     this.tgDir = config.tgDir || path.join(config.dataDir, "tg");
     this.thumbsDir = path.join(this.tgDir, "thumbs");
@@ -240,6 +381,13 @@ export class TgBridge implements TgBridgeLike {
     this.sessionPath = path.join(this.tgDir, "session.sqlite");
     this.enabled = config.tgEnabled !== false;
     this.downloadPoolSize = config.tgDownloadPoolSize ?? 8;
+    this.thumbsMaxBytes = options?.thumbsMaxBytes ?? DEFAULT_THUMBS_MAX_BYTES;
+    this.targetCacheMaxEntries = options?.targetCacheMaxEntries ?? DEFAULT_TARGET_CACHE_MAX_ENTRIES;
+    this.targetCacheTtlMs = options?.targetCacheTtlMs ?? DEFAULT_TARGET_CACHE_TTL_MS;
+    this.smallMediaMaxBytes = options?.smallMediaMaxBytes ?? DEFAULT_SMALL_MEDIA_MAX_BYTES;
+    this.restoreRetryBaseMs = options?.restoreRetryBaseMs ?? 3_000;
+    this.clientFactory = options?.clientFactory;
+    this.remuxSpawner = options?.remuxSpawner ?? spawnLiveFmp4Remux;
 
     fs.mkdirSync(this.tgDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.thumbsDir, { recursive: true, mode: 0o700 });
@@ -249,6 +397,7 @@ export class TgBridge implements TgBridgeLike {
       maxBytes: config.tgCacheMaxBytes ?? 40 * 1024 * 1024 * 1024,
       streamWorkers: this.downloadPoolSize,
     });
+    this.thumbsCacheBytes = this.measureThumbsDirSync();
 
     this.creds = this.loadStoredCredentials();
     this.state = this.enabled
@@ -256,6 +405,138 @@ export class TgBridge implements TgBridgeLike {
         ? "logged_out"
         : "unconfigured"
       : "unconfigured";
+  }
+
+  private measureThumbsDirSync(): number {
+    let total = 0;
+    try {
+      for (const name of fs.readdirSync(this.thumbsDir)) {
+        const full = path.join(this.thumbsDir, name);
+        if (name.endsWith(".tmp")) {
+          fs.rmSync(full, { force: true });
+          continue;
+        }
+        try {
+          const st = fs.statSync(full);
+          if (st.isFile()) total += st.size;
+        } catch {
+          // ignore
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return total;
+  }
+
+  private async enforceThumbsQuota(): Promise<void> {
+    if (this.thumbsCleanupInFlight || this.thumbsCacheBytes <= this.thumbsMaxBytes) {
+      return;
+    }
+    this.thumbsCleanupInFlight = true;
+    try {
+      const names = await fs.promises.readdir(this.thumbsDir);
+      const files: Array<{ name: string; fullPath: string; size: number; mtimeMs: number }> = [];
+      let total = 0;
+      for (const name of names) {
+        const fullPath = path.join(this.thumbsDir, name);
+        if (name.endsWith(".tmp")) {
+          await fs.promises.rm(fullPath, { force: true }).catch(() => {});
+          continue;
+        }
+        try {
+          const st = await fs.promises.stat(fullPath);
+          if (st.isFile()) {
+            total += st.size;
+            files.push({ name, fullPath, size: st.size, mtimeMs: st.mtimeMs });
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      if (total > this.thumbsMaxBytes) {
+        const targetBytes = Math.floor(this.thumbsMaxBytes * 0.85);
+        files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+        const removed = new Set<string>();
+        for (const f of files) {
+          if (total <= targetBytes) break;
+          if (removed.has(f.name)) continue;
+          await fs.promises.rm(f.fullPath, { force: true }).catch(() => {});
+          removed.add(f.name);
+          total = Math.max(0, total - f.size);
+
+          // Also remove paired .bin / .mime file to avoid dangling cache entries
+          if (f.name.endsWith(".bin")) {
+            const pairName = `${f.name.slice(0, -4)}.mime`;
+            const pair = files.find((x) => x.name === pairName);
+            if (pair && !removed.has(pair.name)) {
+              await fs.promises.rm(pair.fullPath, { force: true }).catch(() => {});
+              removed.add(pair.name);
+              total = Math.max(0, total - pair.size);
+            }
+          } else if (f.name.endsWith(".mime")) {
+            const pairName = `${f.name.slice(0, -5)}.bin`;
+            const pair = files.find((x) => x.name === pairName);
+            if (pair && !removed.has(pair.name)) {
+              await fs.promises.rm(pair.fullPath, { force: true }).catch(() => {});
+              removed.add(pair.name);
+              total = Math.max(0, total - pair.size);
+            }
+          }
+        }
+      }
+      this.thumbsCacheBytes = total;
+    } catch {
+      // ignore
+    } finally {
+      this.thumbsCleanupInFlight = false;
+    }
+  }
+
+  private clearRestoreRetryTimer(): void {
+    if (this.restoreRetryTimer) {
+      clearTimeout(this.restoreRetryTimer);
+      this.restoreRetryTimer = null;
+    }
+  }
+
+  private chmodSessionFiles(): void {
+    for (const suffix of ["", "-wal", "-shm"]) {
+      const p = `${this.sessionPath}${suffix}`;
+      try {
+        if (fs.existsSync(p)) {
+          fs.chmodSync(p, 0o600);
+        }
+      } catch {
+        // ignore on platforms without POSIX chmod
+      }
+    }
+  }
+
+  private getCachedTarget(mapKey: string): ResolvedMediaTarget | undefined {
+    const entry = this.targetCache.get(mapKey);
+    if (!entry) return undefined;
+    if (Date.now() - entry.cachedAt > this.targetCacheTtlMs) {
+      this.targetCache.delete(mapKey);
+      return undefined;
+    }
+    // Refresh LRU position
+    this.targetCache.delete(mapKey);
+    this.targetCache.set(mapKey, entry);
+    return entry.target;
+  }
+
+  private setCachedTarget(mapKey: string, target: ResolvedMediaTarget): void {
+    if (this.targetCache.has(mapKey)) {
+      this.targetCache.delete(mapKey);
+    }
+    this.targetCache.set(mapKey, { target, cachedAt: Date.now() });
+    while (this.targetCache.size > this.targetCacheMaxEntries) {
+      const oldestKey = this.targetCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.targetCache.delete(oldestKey);
+    }
   }
 
   private loadStoredCredentials(): StoredTgCredentials | null {
@@ -285,45 +566,83 @@ export class TgBridge implements TgBridgeLike {
 
   private saveCredentials(creds: StoredTgCredentials): void {
     this.creds = creds;
-    fs.writeFileSync(this.credsPath, JSON.stringify(creds, null, 2), {
-      encoding: "utf8",
-      mode: 0o600,
-    });
+    writeFileAtomicSync(this.credsPath, JSON.stringify(creds, null, 2), 0o600);
   }
 
   warmup(): void {
-    if (!this.enabled) return;
+    if (!this.enabled || this.closed) return;
     if (!this.creds && !fs.existsSync(this.sessionPath)) return;
     void this.restoreExistingSession().catch((err) => {
       this.lastError = err instanceof Error ? err.message : String(err);
     });
   }
 
-  private async restoreExistingSession(): Promise<void> {
+  async restoreExistingSession(): Promise<void> {
+    if (this.closed || this.state === "ready") return;
     if (!fs.existsSync(this.sessionPath)) {
       return;
     }
-    if (!this.creds) {
-      this.saveCredentials({
-        apiId: DEFAULT_PUBLIC_API_ID,
-        apiHash: DEFAULT_PUBLIC_API_HASH,
-      });
+    if (this.restoreInFlight) {
+      return this.restoreInFlight;
     }
-    this.state = "connecting";
-    this.emitStatus();
-    const client = await this.ensureClient();
-    try {
-      const me = await client.getMe();
-      await this.onAuthorized(me);
-    } catch {
-      this.state = "logged_out";
+
+    this.restoreInFlight = (async () => {
+      this.clearRestoreRetryTimer();
+      if (!this.creds) {
+        this.saveCredentials({
+          apiId: DEFAULT_PUBLIC_API_ID,
+          apiHash: DEFAULT_PUBLIC_API_HASH,
+        });
+      }
+      this.state = "connecting";
       this.emitStatus();
-    }
+      const client = await this.ensureClient();
+      try {
+        const me = await client.getMe();
+        this.restoreRetryAttempt = 0;
+        await this.onAuthorized(me);
+      } catch (err) {
+        if (this.closed) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        this.lastError = msg;
+        if (isTgAuthRevokedError(err)) {
+          this.restoreRetryAttempt = 0;
+          this.me = null;
+          this.state = "logged_out";
+          this.emitStatus();
+        } else {
+          // Transient network/connection error: preserve session file and retry with exponential backoff
+          this.state = "error";
+          this.emitStatus();
+          if (this.restoreRetryAttempt < MAX_RESTORE_RETRY_ATTEMPTS) {
+            const delayMs = Math.min(
+              60_000,
+              this.restoreRetryBaseMs * 2 ** this.restoreRetryAttempt
+            );
+            this.restoreRetryAttempt += 1;
+            this.restoreRetryTimer = setTimeout(() => {
+              this.restoreRetryTimer = null;
+              if (!this.closed && this.state === "error") {
+                void this.restoreExistingSession().catch(() => {});
+              }
+            }, delayMs);
+            this.restoreRetryTimer.unref?.();
+          }
+        }
+      }
+    })().finally(() => {
+      this.restoreInFlight = null;
+    });
+
+    return this.restoreInFlight;
   }
 
   private async ensureClient(forceRecreate = false): Promise<TelegramClient> {
     if (!this.enabled) {
       throw httpError(503, "Telegram 模块未启用");
+    }
+    if (this.closed) {
+      throw httpError(503, "Telegram 模块已关闭");
     }
     if (!this.creds) {
       this.saveCredentials({
@@ -334,47 +653,93 @@ export class TgBridge implements TgBridgeLike {
     if (this.client && !forceRecreate) {
       return this.client;
     }
-    if (this.client) {
-      try {
-        await this.client.destroy();
-      } catch {
-        // ignore
-      }
-      this.client = null;
+    if (!forceRecreate && this.ensureClientPromise) {
+      return this.ensureClientPromise;
+    }
+    if (forceRecreate && this.ensureClientPromise) {
+      await this.ensureClientPromise.catch(() => {});
     }
 
-    const poolSize = this.downloadPoolSize;
-    const client = new TelegramClient({
-      apiId: this.creds!.apiId,
-      apiHash: this.creds!.apiHash,
-      storage: this.sessionPath,
-      initConnectionOptions: {
-        deviceModel: "Relay Cloud Hub",
-        systemVersion: "Linux ARM64",
-        appVersion: "1.0.29",
-        langCode: "zh-hans",
-        systemLangCode: "zh-hans",
-      },
-      network: {
-        connectionCount: (kind) => {
-          if (kind === "main") return 0;
-          if (kind === "download") return poolSize;
-          if (kind === "downloadSmall") return 4;
-          if (kind === "upload") return 4;
-          return 2;
-        },
-        inactivityTimeout: 15 * 60_000,
-      },
-    });
+    const createTask = (async (): Promise<TelegramClient> => {
+      if (this.client && !forceRecreate) {
+        return this.client;
+      }
+      if (this.client) {
+        const old = this.client;
+        this.client = null;
+        try {
+          await old.destroy();
+        } catch {
+          // ignore
+        }
+      }
 
-    this.bindRealtimeUpdates(client);
-    this.client = client;
-    return client;
+      const poolSize = this.downloadPoolSize;
+      const client = this.clientFactory
+        ? this.clientFactory(this.creds!, this.sessionPath, poolSize)
+        : new TelegramClient({
+            apiId: this.creds!.apiId,
+            apiHash: this.creds!.apiHash,
+            storage: this.sessionPath,
+            initConnectionOptions: {
+              deviceModel: "Relay Cloud Hub",
+              systemVersion: "Linux ARM64",
+              appVersion: "1.0.29",
+              langCode: "zh-hans",
+              systemLangCode: "zh-hans",
+            },
+            network: {
+              connectionCount: (kind) => {
+                if (kind === "main") return 0;
+                if (kind === "download") return poolSize;
+                if (kind === "downloadSmall") return 4;
+                if (kind === "upload") return 4;
+                return 2;
+              },
+              inactivityTimeout: 15 * 60_000,
+            },
+          });
+
+      if (this.closed) {
+        try {
+          await client.destroy();
+        } catch {
+          // ignore
+        }
+        throw httpError(503, "Telegram 模块已关闭");
+      }
+
+      this.bindRealtimeUpdates(client);
+      this.client = client;
+      this.chmodSessionFiles();
+      return client;
+    })();
+
+    this.ensureClientPromise = createTask;
+    try {
+      return await createTask;
+    } finally {
+      if (this.ensureClientPromise === createTask) {
+        this.ensureClientPromise = null;
+      }
+    }
   }
 
   private bindRealtimeUpdates(client: TelegramClient): void {
     client.onError.add((err) => {
+      if (this.closed) return;
       this.lastError = err.message;
+      if (isTgAuthRevokedError(err)) {
+        this.clearRestoreRetryTimer();
+        this.me = null;
+        this.cachedDialogs = [];
+        this.cachedFolders = [];
+        this.targetCache.clear();
+        this.state = "logged_out";
+        this.emitStatus();
+      } else if (this.state !== "ready") {
+        this.emitStatus();
+      }
     });
 
     client.onNewMessage.add((msg) => {
@@ -407,6 +772,8 @@ export class TgBridge implements TgBridgeLike {
   }
 
   private async onAuthorized(user: User): Promise<void> {
+    this.clearRestoreRetryTimer();
+    this.restoreRetryAttempt = 0;
     this.me = {
       id: user.id,
       firstName: user.firstName || "Telegram User",
@@ -428,11 +795,7 @@ export class TgBridge implements TgBridgeLike {
     } catch {
       // updates loop may already be running
     }
-    try {
-      fs.chmodSync(this.sessionPath, 0o600);
-    } catch {
-      // ignore on platforms without POSIX chmod
-    }
+    this.chmodSessionFiles();
     this.emitStatus();
   }
 
@@ -461,7 +824,7 @@ export class TgBridge implements TgBridgeLike {
       passwordHint: this.passwordHint,
       user: this.me,
       downloadPoolSize: this.downloadPoolSize,
-      cacheBytesUsed: this.sparseCache.usedBytes,
+      cacheBytesUsed: this.sparseCache.usedBytes + this.thumbsCacheBytes,
       cacheQuotaBytes: this.sparseCache.quotaBytes,
       activeStreams: this.sparseCache.activeStreams,
       ffmpegAvailable: Boolean(resolveFfmpegPath()),
@@ -496,6 +859,7 @@ export class TgBridge implements TgBridgeLike {
 
   async startQrLogin(): Promise<TgStatus> {
     if (this.state === "ready") return this.getStatus();
+    this.clearRestoreRetryTimer();
     this.cancelPendingQr();
 
     const client = await this.ensureClient();
@@ -507,7 +871,7 @@ export class TgBridge implements TgBridgeLike {
     const firstUrlReady = new Promise<void>((resolve) => {
       const timer = setTimeout(resolve, 4000);
       timer.unref?.();
-      void client
+      const authTask = client
         .signInQr({
           abortSignal: abort.signal,
           onUrlUpdated: (url, expires) => {
@@ -548,7 +912,13 @@ export class TgBridge implements TgBridgeLike {
           this.emitStatus();
           clearTimeout(timer);
           resolve();
+        })
+        .finally(() => {
+          if (this.qrAuthPromise === authTask) {
+            this.qrAuthPromise = null;
+          }
         });
+      this.qrAuthPromise = authTask;
     });
 
     await firstUrlReady;
@@ -564,6 +934,7 @@ export class TgBridge implements TgBridgeLike {
       this.qrPasswordWaiter.reject(new Error("Cancelled"));
       this.qrPasswordWaiter = null;
     }
+    this.qrAuthPromise = null;
     this.qrUrl = null;
     this.qrExpiresAt = null;
   }
@@ -573,6 +944,7 @@ export class TgBridge implements TgBridgeLike {
     if (!cleanPhone) {
       throw httpError(400, "请输入带国际区号的手机号（例如 +86... 或 +1...）");
     }
+    this.clearRestoreRetryTimer();
     this.cancelPendingQr();
     const client = await this.ensureClient();
     this.lastError = null;
@@ -648,10 +1020,23 @@ export class TgBridge implements TgBridgeLike {
 
     if (this.qrPasswordWaiter) {
       const waiter = this.qrPasswordWaiter;
+      const pendingAuth = this.qrAuthPromise;
       this.qrPasswordWaiter = null;
       waiter.resolve(password);
-      // Give signInQr a moment to finalize
-      await new Promise((r) => setTimeout(r, 800));
+      if (pendingAuth) {
+        let timer: NodeJS.Timeout | null = null;
+        try {
+          await Promise.race([
+            pendingAuth,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 15_000);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
       if (this.lastError) {
         throw httpError(400, `两步验证失败：${this.lastError}`);
       }
@@ -670,21 +1055,23 @@ export class TgBridge implements TgBridgeLike {
   }
 
   async logout(): Promise<TgStatus> {
+    this.clearRestoreRetryTimer();
     this.cancelPendingQr();
     if (this.client) {
+      const old = this.client;
+      this.client = null;
       try {
         if (this.state === "ready") {
-          await this.client.logOut();
+          await old.logOut();
         }
       } catch {
         // ignore remote logout error
       }
       try {
-        await this.client.destroy();
+        await old.destroy();
       } catch {
         // ignore
       }
-      this.client = null;
     }
     this.me = null;
     this.cachedDialogs = [];
@@ -700,7 +1087,8 @@ export class TgBridge implements TgBridgeLike {
   }
 
   async clearMediaCache(): Promise<{ clearedBytes: number; status: TgStatus }> {
-    const clearedBytes = await this.sparseCache.clearAll();
+    const sparseCleared = await this.sparseCache.clearAll();
+    const thumbsCleared = this.thumbsCacheBytes;
     try {
       for (const f of fs.readdirSync(this.thumbsDir)) {
         fs.rmSync(path.join(this.thumbsDir, f), { force: true });
@@ -708,8 +1096,9 @@ export class TgBridge implements TgBridgeLike {
     } catch {
       // ignore
     }
+    this.thumbsCacheBytes = 0;
     this.emitStatus();
-    return { clearedBytes, status: this.getStatus() };
+    return { clearedBytes: sparseCleared + thumbsCleared, status: this.getStatus() };
   }
 
   // MARK: - Dialogs & Folders
@@ -724,27 +1113,40 @@ export class TgBridge implements TgBridgeLike {
     }
     const client = this.requireReadyClient();
     const now = Date.now();
-    if (opts?.refresh || this.cachedDialogs.length === 0 || now - this.lastDialogsFetchedAt > 12_000) {
-      const [foldersRes, dialogsList] = await Promise.all([
-        client.getFolders().catch(() => ({ filters: [] as tl.TypeDialogFilter[] })),
-        (async () => {
-          const out: Dialog[] = [];
-          for await (const d of client.iterDialogs({
-            limit: 180,
-            archived: "keep",
-            pinned: "include",
-          })) {
-            out.push(d);
-          }
-          return out;
-        })(),
-      ]);
+    const needsRefresh =
+      opts?.refresh || this.cachedDialogs.length === 0 || now - this.lastDialogsFetchedAt > 12_000;
 
-      this.cachedFolders = foldersRes.filters.filter(
-        (f): f is tl.RawDialogFilter => f._ === "dialogFilter"
-      );
-      this.cachedDialogs = dialogsList;
-      this.lastDialogsFetchedAt = Date.now();
+    if (needsRefresh) {
+      if (!this.dialogsFetchInFlight) {
+        const task = (async () => {
+          const [foldersRes, dialogsList] = await Promise.all([
+            client.getFolders().catch(() => ({ filters: [] as tl.TypeDialogFilter[] })),
+            (async () => {
+              const out: Dialog[] = [];
+              for await (const d of client.iterDialogs({
+                limit: 180,
+                archived: "keep",
+                pinned: "include",
+              })) {
+                out.push(d);
+              }
+              return out;
+            })(),
+          ]);
+
+          this.cachedFolders = foldersRes.filters.filter(
+            (f): f is tl.RawDialogFilter => f._ === "dialogFilter"
+          );
+          this.cachedDialogs = dialogsList;
+          this.lastDialogsFetchedAt = Date.now();
+        })().finally(() => {
+          if (this.dialogsFetchInFlight === task) {
+            this.dialogsFetchInFlight = null;
+          }
+        });
+        this.dialogsFetchInFlight = task;
+      }
+      await this.dialogsFetchInFlight;
     }
 
     const folderPredicates = this.cachedFolders.map((f) => ({
@@ -815,22 +1217,27 @@ export class TgBridge implements TgBridgeLike {
         q,
         limit: 20,
       });
-      const peers: Peer[] = [];
+      const peerIds = new Set<number>();
       for (const u of globalRes.users) {
-        if (u._ === "user") {
-          const p = await client.getPeer(u.id).catch(() => null);
-          if (p) peers.push(p);
+        if (u._ === "user" && !results.has(u.id)) {
+          peerIds.add(u.id);
         }
       }
       for (const c of globalRes.chats) {
         if (c._ === "channel" || c._ === "chat") {
           const markedId = c._ === "channel" ? -1000000000000 - c.id : -c.id;
-          const p = await client.getPeer(markedId).catch(() => null);
-          if (p) peers.push(p);
+          if (!results.has(markedId)) {
+            peerIds.add(markedId);
+          }
         }
       }
-      for (const p of peers) {
-        if (results.has(p.id)) continue;
+      const fetchedPeers = await mapWithConcurrency(
+        Array.from(peerIds),
+        SEARCH_PEER_CONCURRENCY,
+        (peerId) => client.getPeer(peerId).catch(() => null)
+      );
+      for (const p of fetchedPeers) {
+        if (!p || results.has(p.id)) continue;
         results.set(p.id, this.serializePeerAsDialog(p));
       }
     } catch {
@@ -1124,32 +1531,80 @@ export class TgBridge implements TgBridgeLike {
 
   // MARK: - Avatars & Small Media Disk-Cached Proxy
 
-  async getAvatar(peerId: number): Promise<TgBinaryAsset | null> {
-    const client = this.requireReadyClient();
-    const peer = await client.getPeer(peerId).catch(() => null);
-    if (!peer || !peer.photo) return null;
-
-    const cacheFile = path.join(
-      this.thumbsDir,
-      `avatar_${peerId}_${String(peer.photo.small.uniqueFileId).replace(/[^a-zA-Z0-9_-]/g, "").slice(-32)}.jpg`
-    );
-    if (fs.existsSync(cacheFile)) {
-      return {
-        bytes: await fs.promises.readFile(cacheFile),
-        mimeType: "image/jpeg",
-      };
-    }
-
-    try {
-      const buf = Buffer.from(await client.downloadAsBuffer(peer.photo.small));
-      if (buf.length > 0) {
-        await fs.promises.writeFile(cacheFile, buf);
-        return { bytes: buf, mimeType: "image/jpeg" };
+  private async downloadBoundedBuffer(
+    client: TelegramClient,
+    target: Parameters<TelegramClient["downloadAsBuffer"]>[0],
+    maxBytes: number
+  ): Promise<Buffer> {
+    if (typeof client.downloadAsIterable === "function") {
+      const ac = new AbortController();
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of client.downloadAsIterable(target, { abortSignal: ac.signal })) {
+        const buf = Buffer.isBuffer(chunk)
+          ? chunk
+          : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+        total += buf.length;
+        if (total > maxBytes) {
+          ac.abort();
+          throw httpError(413, "文件体积较大，请通过流式接口读取");
+        }
+        chunks.push(buf);
       }
-    } catch {
-      // ignore missing avatar
+      return Buffer.concat(chunks, total);
     }
-    return null;
+
+    const buf = Buffer.from(await client.downloadAsBuffer(target));
+    if (buf.length > maxBytes) {
+      throw httpError(413, "文件体积较大，请通过流式接口读取");
+    }
+    return buf;
+  }
+
+  async getAvatar(peerId: number): Promise<TgBinaryAsset | null> {
+    const existing = this.avatarInFlight.get(peerId);
+    if (existing) return existing;
+
+    const task = (async (): Promise<TgBinaryAsset | null> => {
+      const client = this.requireReadyClient();
+      const peer = await client.getPeer(peerId).catch(() => null);
+      if (!peer || !peer.photo) return null;
+
+      const cacheFile = path.join(
+        this.thumbsDir,
+        `avatar_${peerId}_${String(peer.photo.small.uniqueFileId).replace(/[^a-zA-Z0-9_-]/g, "").slice(-32)}.jpg`
+      );
+      if (fs.existsSync(cacheFile)) {
+        try {
+          const cached = await fs.promises.readFile(cacheFile);
+          if (cached.length > 0) {
+            return { bytes: cached, mimeType: "image/jpeg" };
+          }
+        } catch {
+          // fall through to re-download
+        }
+      }
+
+      try {
+        const buf = await this.downloadBoundedBuffer(client, peer.photo.small, 8 * 1024 * 1024);
+        if (buf.length > 0) {
+          await writeFileAtomicAsync(cacheFile, buf);
+          this.thumbsCacheBytes += buf.length;
+          void this.enforceThumbsQuota();
+          return { bytes: buf, mimeType: "image/jpeg" };
+        }
+      } catch {
+        // ignore missing avatar
+      }
+      return null;
+    })().finally(() => {
+      if (this.avatarInFlight.get(peerId) === task) {
+        this.avatarInFlight.delete(peerId);
+      }
+    });
+
+    this.avatarInFlight.set(peerId, task);
+    return task;
   }
 
   async getSmallMedia(
@@ -1157,81 +1612,111 @@ export class TgBridge implements TgBridgeLike {
     msgId: number,
     opts?: { thumb?: boolean }
   ): Promise<TgBinaryAsset | null> {
-    const client = this.requireReadyClient();
-    const [msg] = await client.getMessages(chatId, [msgId]);
-    if (!msg || !msg.media) return null;
-    const media = msg.media;
-
     const wantThumb = Boolean(opts?.thumb);
     const cacheKey = `${wantThumb ? "thumb" : "media"}_${chatId}_${msgId}`;
-    const cachedBinPath = path.join(this.thumbsDir, `${cacheKey}.bin`);
-    const cachedTypePath = path.join(this.thumbsDir, `${cacheKey}.mime`);
+    const inflight = this.smallMediaInFlight.get(cacheKey);
+    if (inflight) return inflight;
 
-    if (fs.existsSync(cachedBinPath) && fs.existsSync(cachedTypePath)) {
-      const [bytes, mimeType] = await Promise.all([
-        fs.promises.readFile(cachedBinPath),
-        fs.promises.readFile(cachedTypePath, "utf8"),
-      ]);
-      return { bytes, mimeType: mimeType.trim() || "image/jpeg" };
-    }
+    const task = (async (): Promise<TgBinaryAsset | null> => {
+      const client = this.requireReadyClient();
+      const [msg] = await client.getMessages(chatId, [msgId]);
+      if (!msg || !msg.media) return null;
+      const media = msg.media;
 
-    if (media.type === "photo") {
-      const target = wantThumb
-        ? media.getThumbnail(Thumbnail.THUMB_320x320_BOX) ??
-          media.getThumbnail(Thumbnail.THUMB_800x800_BOX) ??
-          media
-        : media;
-      const bytes = Buffer.from(await client.downloadAsBuffer(target));
-      await this.saveSmallCache(cachedBinPath, cachedTypePath, bytes, "image/jpeg");
-      return { bytes, mimeType: "image/jpeg" };
-    }
+      const cachedBinPath = path.join(this.thumbsDir, `${cacheKey}.bin`);
+      const cachedTypePath = path.join(this.thumbsDir, `${cacheKey}.mime`);
 
-    if ("thumbnails" in media && Array.isArray(media.thumbnails)) {
-      if (wantThumb) {
-        const staticThumb =
-          media.thumbnails.find(
-            (t) =>
-              !t.isVideo &&
-              t.type !== Thumbnail.THUMB_OUTLINE &&
-              t.type !== Thumbnail.THUMB_STRIP
-          ) ??
-          media.thumbnails.find((t) => !t.isVideo && t.type === Thumbnail.THUMB_STRIP) ??
-          null;
-        if (!staticThumb) return null;
-        const bytes = Buffer.from(await client.downloadAsBuffer(staticThumb));
-        const mime = staticThumb.type === Thumbnail.THUMB_OUTLINE ? "image/svg+xml" : "image/jpeg";
-        await this.saveSmallCache(cachedBinPath, cachedTypePath, bytes, mime);
-        return { bytes, mimeType: mime };
-      }
-
-      // Full small media (sticker, voice, small document/photo)
-      const doc = media as RawDocument;
-      if (doc.fileSize && doc.fileSize > 30 * 1024 * 1024) {
-        // Large files must use the streaming / range endpoint
-        throw httpError(413, "文件体积较大，请通过流式接口读取");
-      }
-      const rawBytes = Buffer.from(await client.downloadAsBuffer(doc));
-      let outBytes: Buffer = rawBytes;
-      let outMime = doc.mimeType || "application/octet-stream";
-
-      // Convert WebM video stickers seamlessly to MP4 so native iOS renders them without external codecs
-      if (outMime === "video/webm" && rawBytes.length <= 2 * 1024 * 1024) {
-        const converted = await convertSmallWebmToMp4(rawBytes);
-        if (converted && converted.length > 0) {
-          outBytes = Buffer.from(converted);
-          outMime = "video/mp4";
+      if (fs.existsSync(cachedBinPath) && fs.existsSync(cachedTypePath)) {
+        try {
+          const [bytes, mimeType] = await Promise.all([
+            fs.promises.readFile(cachedBinPath),
+            fs.promises.readFile(cachedTypePath, "utf8"),
+          ]);
+          if (bytes.length > 0) {
+            return {
+              bytes,
+              mimeType: mimeType.trim() || "image/jpeg",
+              fileName:
+                "fileName" in media && typeof media.fileName === "string"
+                  ? media.fileName
+                  : undefined,
+            };
+          }
+        } catch {
+          // treat corrupt cache entry as miss
         }
       }
 
-      await this.saveSmallCache(cachedBinPath, cachedTypePath, outBytes, outMime);
-      return {
-        bytes: outBytes,
-        mimeType: outMime,
-        fileName: doc.fileName || undefined,
-      };
-    }
+      if (media.type === "photo") {
+        const target = wantThumb
+          ? media.getThumbnail(Thumbnail.THUMB_320x320_BOX) ??
+            media.getThumbnail(Thumbnail.THUMB_800x800_BOX) ??
+            media
+          : media;
+        const bytes = await this.downloadBoundedBuffer(client, target, this.smallMediaMaxBytes);
+        await this.saveSmallCache(cachedBinPath, cachedTypePath, bytes, "image/jpeg");
+        return { bytes, mimeType: "image/jpeg" };
+      }
 
-    return null;
+      if ("thumbnails" in media && Array.isArray(media.thumbnails)) {
+        if (wantThumb) {
+          const staticThumb =
+            media.thumbnails.find(
+              (t) =>
+                !t.isVideo &&
+                t.type !== Thumbnail.THUMB_OUTLINE &&
+                t.type !== Thumbnail.THUMB_STRIP
+            ) ??
+            media.thumbnails.find((t) => !t.isVideo && t.type === Thumbnail.THUMB_STRIP) ??
+            null;
+          if (!staticThumb) return null;
+          const bytes = await this.downloadBoundedBuffer(
+            client,
+            staticThumb,
+            this.smallMediaMaxBytes
+          );
+          const mime = staticThumb.type === Thumbnail.THUMB_OUTLINE ? "image/svg+xml" : "image/jpeg";
+          await this.saveSmallCache(cachedBinPath, cachedTypePath, bytes, mime);
+          return { bytes, mimeType: mime };
+        }
+
+        // Full small media (sticker, voice, small document/photo)
+        const doc = media as RawDocument;
+        if (doc.fileSize && doc.fileSize > this.smallMediaMaxBytes) {
+          // Large files must use the streaming / range endpoint
+          throw httpError(413, "文件体积较大，请通过流式接口读取");
+        }
+        // Always stream-enforce byte cap even when doc.fileSize is missing or <= 0
+        const rawBytes = await this.downloadBoundedBuffer(client, doc, this.smallMediaMaxBytes);
+        let outBytes: Buffer = rawBytes;
+        let outMime = doc.mimeType || "application/octet-stream";
+
+        // Convert WebM video stickers seamlessly to MP4 so native iOS renders them without external codecs
+        if (outMime === "video/webm" && rawBytes.length <= 2 * 1024 * 1024) {
+          const converted = await convertSmallWebmToMp4(rawBytes);
+          if (converted && converted.length > 0) {
+            outBytes = Buffer.from(converted);
+            outMime = "video/mp4";
+          }
+        }
+
+        await this.saveSmallCache(cachedBinPath, cachedTypePath, outBytes, outMime);
+        return {
+          bytes: outBytes,
+          mimeType: outMime,
+          fileName: doc.fileName || undefined,
+        };
+      }
+
+      return null;
+    })().finally(() => {
+      if (this.smallMediaInFlight.get(cacheKey) === task) {
+        this.smallMediaInFlight.delete(cacheKey);
+      }
+    });
+
+    this.smallMediaInFlight.set(cacheKey, task);
+    return task;
   }
 
   private async saveSmallCache(
@@ -1242,10 +1727,11 @@ export class TgBridge implements TgBridgeLike {
   ): Promise<void> {
     if (bytes.length === 0 || bytes.length > 8 * 1024 * 1024) return;
     try {
-      await Promise.all([
-        fs.promises.writeFile(binPath, bytes),
-        fs.promises.writeFile(mimePath, mime, "utf8"),
-      ]);
+      // Write bin atomically FIRST, then mime atomically SECOND so readers never observe half-written files
+      await writeFileAtomicAsync(binPath, bytes);
+      await writeFileAtomicAsync(mimePath, mime, "utf8");
+      this.thumbsCacheBytes += bytes.length + Buffer.byteLength(mime, "utf8");
+      void this.enforceThumbsQuota();
     } catch {
       // ignore cache write failure
     }
@@ -1260,7 +1746,7 @@ export class TgBridge implements TgBridgeLike {
   ): Promise<ResolvedMediaTarget> {
     const mapKey = `${chatId}:${msgId}`;
     if (!forceRefresh) {
-      const hit = this.targetCache.get(mapKey);
+      const hit = this.getCachedTarget(mapKey);
       if (hit) return hit;
     }
 
@@ -1317,7 +1803,7 @@ export class TgBridge implements TgBridgeLike {
         duration,
         location,
       };
-      this.targetCache.set(mapKey, target);
+      this.setCachedTarget(mapKey, target);
       return target;
     })();
 
@@ -1343,7 +1829,10 @@ export class TgBridge implements TgBridgeLike {
       fetcher: async (_blockIndex, offset, limit, signal) => {
         const client = this.requireReadyClient();
         let refreshedOnce = false;
-        while (true) {
+        let migrations = 0;
+        let clusterRecreates = 0;
+
+        for (let attempt = 0; attempt < MAX_SPARSE_FETCH_ATTEMPTS; attempt++) {
           try {
             const res = await client.call(
               {
@@ -1368,8 +1857,12 @@ export class TgBridge implements TgBridgeLike {
             if (signal.aborted) throw err;
             if (tl.RpcError.is(err)) {
               if (err.is("FILE_MIGRATE_%d")) {
+                migrations += 1;
+                if (migrations > MAX_FILE_MIGRATIONS) {
+                  throw new Error(`Exceeded FILE_MIGRATE retry limit (${MAX_FILE_MIGRATIONS})`);
+                }
                 currentTarget = { ...currentTarget, dcId: err.newDc };
-                this.targetCache.set(`${chatId}:${msgId}`, currentTarget);
+                this.setCachedTarget(`${chatId}:${msgId}`, currentTarget);
                 continue;
               }
               if (
@@ -1382,6 +1875,12 @@ export class TgBridge implements TgBridgeLike {
                 continue;
               }
               if (err.is("MTPROTO_CLUSTER_INVALID")) {
+                clusterRecreates += 1;
+                if (clusterRecreates > MAX_CLUSTER_RECREATES) {
+                  throw new Error(
+                    `Exceeded MTPROTO_CLUSTER_INVALID retry limit (${MAX_CLUSTER_RECREATES})`
+                  );
+                }
                 await client.recreateDc(currentTarget.dcId);
                 continue;
               }
@@ -1389,6 +1888,7 @@ export class TgBridge implements TgBridgeLike {
             throw err;
           }
         }
+        throw new Error(`Exceeded upload.getFile retry attempts (${MAX_SPARSE_FETCH_ATTEMPTS})`);
       },
     };
   }
@@ -1441,6 +1941,7 @@ export class TgBridge implements TgBridgeLike {
       start: parsed.start,
       end: parsed.end,
       totalSize: target.fileSize,
+      isPartial: parsed.isPartial,
       mimeType: target.mimeType,
       fileName: target.fileName,
       stream,
@@ -1458,10 +1959,16 @@ export class TgBridge implements TgBridgeLike {
     // Prewarm head+tail (MKV EBML header + Cues seek index!) before spawning FFmpeg
     void this.sparseCache.prewarmHeadAndTail(desc);
 
+    // Issue a short-lived per-video scoped HMAC token instead of exposing the raw global internal secret
+    const scopedRawToken = signScopedToken(
+      this.internalMcpToken,
+      `tg:raw:${chatId}:${msgId}`,
+      TG_RAW_SCOPED_TOKEN_TTL_SEC
+    );
     const internalRawUrl = `${this.getBaseUrl()}/internal/tg/raw/${chatId}/${msgId}`;
-    const stream = spawnLiveFmp4Remux({
+    const stream = this.remuxSpawner({
       inputUrl: internalRawUrl,
-      internalToken: this.internalMcpToken,
+      internalToken: scopedRawToken,
       startSeconds: Math.max(0, startSeconds || 0),
       isHevc: target.isHevc,
       signal,
@@ -1777,7 +2284,7 @@ export class TgBridge implements TgBridgeLike {
         kind: "photo",
         isPlayableVideo: false,
         needsRemux: false,
-        ishevc: false,
+        isHevc: false,
         isRoundVideo: false,
         hasSpoiler: media.hasSpoiler,
         fileName: null,
@@ -1804,7 +2311,7 @@ export class TgBridge implements TgBridgeLike {
         kind: media.isAnimation ? "animation" : "video",
         isPlayableVideo: true,
         needsRemux: cls.needsRemux,
-        ishevc: cls.isHevc,
+        isHevc: cls.isHevc,
         isRoundVideo: media.isRound,
         hasSpoiler: media.hasSpoiler,
         fileName: media.fileName,
@@ -1831,7 +2338,7 @@ export class TgBridge implements TgBridgeLike {
         kind: "document",
         isPlayableVideo: cls.isPlayableVideo,
         needsRemux: cls.needsRemux,
-        ishevc: cls.isHevc,
+        isHevc: cls.isHevc,
         isRoundVideo: false,
         hasSpoiler: false,
         fileName: media.fileName,
@@ -1859,7 +2366,7 @@ export class TgBridge implements TgBridgeLike {
         kind: "sticker",
         isPlayableVideo: false,
         needsRemux: false,
-        ishevc: false,
+        isHevc: false,
         isRoundVideo: false,
         hasSpoiler: false,
         fileName: media.fileName,
@@ -1885,7 +2392,7 @@ export class TgBridge implements TgBridgeLike {
         kind: media.type,
         isPlayableVideo: false,
         needsRemux: false,
-        ishevc: false,
+        isHevc: false,
         isRoundVideo: false,
         hasSpoiler: false,
         fileName:
@@ -1916,7 +2423,7 @@ export class TgBridge implements TgBridgeLike {
           kind: "webpage",
           isPlayableVideo: false,
           needsRemux: false,
-          ishevc: false,
+          isHevc: false,
           isRoundVideo: false,
           hasSpoiler: false,
           fileName: null,
@@ -1949,7 +2456,7 @@ export class TgBridge implements TgBridgeLike {
         kind: "poll",
         isPlayableVideo: false,
         needsRemux: false,
-        ishevc: false,
+        isHevc: false,
         isRoundVideo: false,
         hasSpoiler: false,
         fileName: null,
@@ -1985,7 +2492,7 @@ export class TgBridge implements TgBridgeLike {
       kind: "unsupported",
       isPlayableVideo: false,
       needsRemux: false,
-      ishevc: false,
+      isHevc: false,
       isRoundVideo: false,
       hasSpoiler: false,
       fileName: null,
@@ -2007,15 +2514,19 @@ export class TgBridge implements TgBridgeLike {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    this.clearRestoreRetryTimer();
     this.cancelPendingQr();
+    await disposeActiveFfmpegProcesses();
     await this.sparseCache.close();
     if (this.client) {
+      const old = this.client;
+      this.client = null;
       try {
-        await this.client.destroy();
+        await old.destroy();
       } catch {
         // ignore
       }
-      this.client = null;
     }
   }
 }

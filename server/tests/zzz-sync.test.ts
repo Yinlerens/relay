@@ -37,11 +37,12 @@ function sampleZzzHistory(
   fp: string,
   recordedAt: string,
   validHits = 28,
-  withDetail = true
+  withDetail = true,
+  gameRoleId = "130012345"
 ): ZzzAgentHistoryEntry {
   return {
     id: 1,
-    gameRoleId: "130012345",
+    gameRoleId,
     agentId,
     fingerprint: fp,
     recordedAt,
@@ -168,5 +169,126 @@ describe("zzz sync routes and deduplication", () => {
     };
     assert.equal(otherPayload.histories.length, 0);
     assert.equal(otherPayload.stats.historyCount, 0);
+  });
+
+  it("supports unified entries alias + top-level gameRoleId across /sync and /sync/history and counts transitions at 50-row cap", async () => {
+    const token = "secret-zzz-compat";
+    const config = makeTempConfig(token);
+    tempDirs.push(config.dataDir);
+    const server = await createRelayServer(config, []);
+    servers.push(server);
+    const { baseUrl } = await server.listen();
+
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    // POST /api/zzz/sync now accepts `entries` alias and inherits top-level `gameRoleId`
+    const itemWithoutRole: Record<string, unknown> = { ...sampleZzzHistory(1091, "fp-top", "2026-11-20T00:00:00Z") };
+    delete itemWithoutRole.gameRoleId;
+
+    const resAlias = await fetch(`${baseUrl}/api/zzz/sync`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        gameRoleId: "zzz-acct-1",
+        entries: [itemWithoutRole],
+      }),
+    });
+    assert.equal(resAlias.status, 200);
+    const aliasJson = (await resAlias.json()) as { historiesAdded: number; historiesTotal: number };
+    assert.equal(aliasJson.historiesAdded, 1);
+    assert.equal(aliasJson.historiesTotal, 1);
+
+    // POST /api/zzz/sync/history also inherits top-level gameRoleId
+    const item2: Record<string, unknown> = { ...sampleZzzHistory(1091, "fp-top2", "2026-11-21T00:00:00Z") };
+    delete item2.gameRoleId;
+    const resHist = await fetch(`${baseUrl}/api/zzz/sync/history`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        gameRoleId: "zzz-acct-2",
+        histories: [item2],
+      }),
+    });
+    assert.equal(resHist.status, 200);
+
+    // Omitted histories uses fast count filtered by optional top-level gameRoleId
+    const countOnly = await fetch(`${baseUrl}/api/zzz/sync`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ gameRoleId: "zzz-acct-1" }),
+    });
+    assert.equal(countOnly.status, 200);
+    const countJson = (await countOnly.json()) as { historiesAdded: number; historiesTotal: number };
+    assert.equal(countJson.historiesAdded, 0);
+    assert.equal(countJson.historiesTotal, 1);
+
+    // 50-row cap overflow accurately reports added count
+    const batch50: ZzzAgentHistoryEntry[] = [];
+    for (let i = 0; i < 50; i++) {
+      const day = String(1 + Math.floor(i / 24)).padStart(2, "0");
+      const hour = String(i % 24).padStart(2, "0");
+      batch50.push(sampleZzzHistory(1301, `zfp-${i}`, `2026-10-${day}T${hour}:00:00Z`, 25, false, "zzz-cap"));
+    }
+    const rFill = await fetch(`${baseUrl}/api/zzz/sync/history`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ histories: batch50 }),
+    });
+    assert.equal(rFill.status, 200);
+    assert.equal(((await rFill.json()) as { added: number }).added, 50);
+
+    const rMore = await fetch(`${baseUrl}/api/zzz/sync/history`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        histories: [
+          sampleZzzHistory(1301, "zfp-50", "2026-10-10T01:00:00Z", 30, false, "zzz-cap"),
+        ],
+      }),
+    });
+    assert.equal(rMore.status, 200);
+    assert.equal(((await rMore.json()) as { added: number }).added, 1);
+  });
+
+  it("rejects malformed/NaN payloads and invalid dates with 400 instead of 500", async () => {
+    const token = "secret-zzz-valid";
+    const config = makeTempConfig(token);
+    tempDirs.push(config.dataDir);
+    const server = await createRelayServer(config, []);
+    servers.push(server);
+    const { baseUrl } = await server.listen();
+
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    const badPayloads: Array<{ path: string; body: unknown }> = [
+      { path: "/api/zzz/sync/history", body: { histories: [{ ...sampleZzzHistory(1091, "fp", "2026-11-18T10:00:00Z"), agentId: "bad" }] } },
+      { path: "/api/zzz/sync/history", body: { histories: [{ ...sampleZzzHistory(1091, "fp", "not-a-date") }] } },
+      { path: "/api/zzz/sync/history", body: { histories: [{ ...sampleZzzHistory(1091, "fp", "2026-11-18T10:00:00Z"), level: -1 }] } },
+      { path: "/api/zzz/sync/history", body: { histories: [{ ...sampleZzzHistory(1091, "fp", "2026-11-18T10:00:00Z"), validHits: 9999 }] } },
+      { path: "/api/zzz/sync/history", body: { histories: [{ ...sampleZzzHistory(1091, "fp", "2026-11-18T10:00:00Z"), discs: "not-array" }] } },
+      { path: "/api/zzz/sync/history", body: { histories: [{ ...sampleZzzHistory(1091, "fp", "2026-11-18T10:00:00Z"), detail: ["bad"] }] } },
+      { path: "/api/zzz/sync", body: { gameRoleId: 12345 } },
+      { path: "/api/zzz/sync", body: { entries: "not-an-array" } },
+    ];
+
+    for (const tc of badPayloads) {
+      const res = await fetch(`${baseUrl}${tc.path}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(tc.body),
+      });
+      assert.equal(res.status, 400, `Expected 400 for ${tc.path}`);
+    }
+
+    const badQuery = await fetch(`${baseUrl}/api/zzz/sync?gameRoleId=${"x".repeat(80)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(badQuery.status, 400);
   });
 });

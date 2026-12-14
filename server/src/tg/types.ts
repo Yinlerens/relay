@@ -87,7 +87,7 @@ export interface TgMediaInfo {
   kind: TgMediaKind;
   isPlayableVideo: boolean;
   needsRemux: boolean;
-  ishevc: boolean;
+  isHevc: boolean;
   isRoundVideo: boolean;
   hasSpoiler: boolean;
   fileName: string | null;
@@ -251,6 +251,7 @@ export interface TgRangeStreamHandle {
   start: number;
   end: number;
   totalSize: number;
+  isPartial: boolean;
   mimeType: string;
   fileName: string;
   stream: Readable;

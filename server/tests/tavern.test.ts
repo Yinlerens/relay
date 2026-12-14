@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -20,6 +21,7 @@ import type { PwBrowserContext, PwModule, PwPage } from "../src/tavern/browser-t
 import {
   TAVERN_BIND_PAGE_EVENTS_SCRIPT,
   TAVERN_REFRESH_CHARACTERS_SCRIPT,
+  TAVERN_UI_PROBE_SCRIPT,
 } from "../src/tavern/page-scripts.js";
 import {
   applyIncrementalChatDiff,
@@ -29,6 +31,7 @@ import {
   cleanIframeDocumentHtml,
   finalizeExtractedMessages,
   readCharacterChatsDiskSnapshot,
+  readCharacterChatsDiskSnapshotAsync,
   rewriteHtmlAssetUrls,
   sanitizeStAssetPath,
   type RawExtractedMessage,
@@ -379,7 +382,7 @@ describe("Tavern Bridge Utilities & Routes", () => {
     assert.equal(finalized[1].blocks[0].markdown, "Visible reply");
   });
 
-  it("encrypts and decrypts Tavern credentials via AES-256-GCM without storing plaintext", () => {
+  it("encrypts Tavern credentials with an independent persistent key, migrates legacy v1 RELAY_TOKEN envelopes, and writes atomically", () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-tavern-auth-"));
     const authPath = path.join(tmpDir, "tavern-auth.enc.json");
     const store = new TavernAuthStore(authPath, "super-secret-relay-token", tmpDir);
@@ -390,13 +393,32 @@ describe("Tavern Bridge Utilities & Routes", () => {
     const onDisk = fs.readFileSync(authPath, "utf8");
     assert.equal(onDisk.includes("my-top-secret-password!"), false);
     assert.equal(onDisk.includes("alice"), false);
+    assert.equal((JSON.parse(onDisk) as { v: number }).v, 2);
+    assert.ok(fs.existsSync(path.join(tmpDir, "tavern-salt")));
+    assert.equal(
+      fs.readdirSync(tmpDir).some((n) => n.endsWith(".tmp")),
+      false,
+      "atomic write must leave no .tmp files"
+    );
 
     const loaded = store.loadCredentials();
     assert.deepEqual(loaded, { handle: "alice", password: "my-top-secret-password!" });
 
-    // Wrong key fails authentication tag check cleanly
-    const wrongKeyStore = new TavernAuthStore(authPath, "different-token", tmpDir);
-    assert.equal(wrongKeyStore.loadCredentials(), null);
+    // Rotating RELAY_TOKEN does NOT invalidate v2 credentials encrypted with the independent key
+    const rotatedTokenStore = new TavernAuthStore(authPath, "brand-new-rotated-relay-token", tmpDir);
+    assert.deepEqual(rotatedTokenStore.loadCredentials(), {
+      handle: "alice",
+      password: "my-top-secret-password!",
+    });
+
+    // Store backed by a different persistent key directory fails auth tag check cleanly
+    const otherDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-tavern-other-"));
+    try {
+      const wrongKeyStore = new TavernAuthStore(authPath, "super-secret-relay-token", otherDir);
+      assert.equal(wrongKeyStore.loadCredentials(), null);
+    } finally {
+      fs.rmSync(otherDir, { recursive: true, force: true });
+    }
 
     // Tampered ciphertext returns null
     const parsed = JSON.parse(onDisk) as { data: string };
@@ -404,13 +426,37 @@ describe("Tavern Bridge Utilities & Routes", () => {
     fs.writeFileSync(authPath, JSON.stringify(corrupted), "utf8");
     assert.equal(store.loadCredentials(), null);
 
-    // Empty secretSeed falls back cleanly to persisted tavern-salt
+    // Smooth migration of legacy v1 RELAY_TOKEN-encrypted envelope -> upgrades on disk to v2
     store.clearCredentials();
     assert.equal(fs.existsSync(authPath), false);
-    const saltStore = new TavernAuthStore(authPath, "", tmpDir);
-    saltStore.saveCredentials({ handle: "bob", password: "pw2" });
-    assert.ok(fs.existsSync(path.join(tmpDir, "tavern-salt")));
-    assert.deepEqual(saltStore.loadCredentials(), { handle: "bob", password: "pw2" });
+    const legacyToken = "old-relay-token-v1";
+    const salt = crypto.randomBytes(16);
+    const iv = crypto.randomBytes(12);
+    const legacyKey = crypto.scryptSync(legacyToken, salt, 32);
+    const cipher = crypto.createCipheriv("aes-256-gcm", legacyKey, iv);
+    const enc = Buffer.concat([
+      cipher.update(Buffer.from(JSON.stringify({ handle: "legacy-user", password: "pw1" }), "utf8")),
+      cipher.final(),
+    ]);
+    fs.writeFileSync(
+      authPath,
+      JSON.stringify({
+        v: 1,
+        salt: salt.toString("base64"),
+        iv: iv.toString("base64"),
+        tag: cipher.getAuthTag().toString("base64"),
+        data: enc.toString("base64"),
+      }),
+      "utf8"
+    );
+
+    const migStore = new TavernAuthStore(authPath, legacyToken, tmpDir);
+    assert.deepEqual(migStore.loadCredentials(), { handle: "legacy-user", password: "pw1" });
+    assert.equal((JSON.parse(fs.readFileSync(authPath, "utf8")) as { v: number }).v, 2);
+
+    // After migration, rotating RELAY_TOKEN continues to work seamlessly
+    const afterRotation = new TavernAuthStore(authPath, "new-rotated-token-v2", tmpDir);
+    assert.deepEqual(afterRotation.loadCredentials(), { handle: "legacy-user", password: "pw1" });
   });
 
   it("protects /api/tavern/* with Bearer auth, proxies safe assets with Cookie, blocks /api/secrets, and handles all routes", async () => {
@@ -443,6 +489,24 @@ describe("Tavern Bridge Utilities & Routes", () => {
       if (req.url?.endsWith(".css")) {
         res.writeHead(200, { "Content-Type": "application/octet-stream" });
         res.end("body { color: #fff; }");
+        return;
+      }
+      if (req.url?.endsWith(".svg")) {
+        res.writeHead(200, { "Content-Type": "image/svg+xml" });
+        res.end("<svg onload='alert(1)'></svg>");
+        return;
+      }
+      if (req.url?.endsWith(".html")) {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end("<html><script>alert(1)</script></html>");
+        return;
+      }
+      if (req.url?.includes("huge.bin")) {
+        res.writeHead(200, {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(25 * 1024 * 1024),
+        });
+        res.end();
         return;
       }
       res.writeHead(404, { "Content-Type": "application/json" });
@@ -537,6 +601,32 @@ describe("Tavern Bridge Utilities & Routes", () => {
     assert.equal(cssRes.status, 200);
     assert.equal(cssRes.headers.get("content-type"), "text/css; charset=utf-8");
     assert.equal(cssRes.headers.get("cache-control"), "private, max-age=604800");
+    assert.equal(cssRes.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(cssRes.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+
+    // Dangerous SVG/HTML assets receive nosniff + sandbox CSP + forced attachment disposition
+    const svgRes = await fetch(
+      `${baseUrl}/api/tavern/asset?path=${encodeURIComponent("/uploads/card.svg")}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    assert.equal(svgRes.status, 200);
+    assert.equal(svgRes.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(svgRes.headers.get("content-security-policy"), "default-src 'none'; sandbox");
+    assert.ok(String(svgRes.headers.get("content-disposition")).startsWith("attachment;"));
+
+    const htmlRes = await fetch(
+      `${baseUrl}/api/tavern/asset?path=${encodeURIComponent("/user/evil.html")}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    assert.equal(htmlRes.status, 200);
+    assert.ok(String(htmlRes.headers.get("content-disposition")).startsWith("attachment;"));
+
+    // Oversized upstream asset rejected with 413
+    const hugeRes = await fetch(
+      `${baseUrl}/api/tavern/asset?path=${encodeURIComponent("/uploads/huge.bin")}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    assert.equal(hugeRes.status, 413);
 
     // 3. Full Tavern REST surface
     const stRes = await api("/api/tavern/status");
@@ -721,6 +811,60 @@ describe("Tavern Bridge Utilities & Routes", () => {
     assert.ok(mockBridge.calls.includes("edit:2:1"));
     assert.ok(mockBridge.calls.includes("slash:2:/echo two"));
     assert.ok(mockBridge.calls.includes("delete:2:1"));
+
+    // 5. Strict numeric parameter validation & type checks (prevents P0-5 encoded query / trailing junk / 500 TypeError)
+    assert.equal((await api("/api/tavern/messages/5%3FcharacterId=2", { method: "DELETE" })).status, 400);
+    assert.equal((await api("/api/tavern/messages/2abc", { method: "DELETE" })).status, 400);
+    assert.equal(
+      (
+        await api("/api/tavern/messages/1xyz", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: "hi" }),
+        })
+      ).status,
+      400
+    );
+    assert.equal((await api("/api/tavern/characters/0abc/chats")).status, 400);
+    assert.equal((await api("/api/tavern/current?characterId=2bad")).status, 400);
+    assert.equal((await api("/api/tavern/current?limit=10abc")).status, 400);
+    assert.equal((await api("/api/tavern/current?before=-1")).status, 400);
+    assert.equal(
+      (
+        await api("/api/tavern/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ handle: 12345, password: "x" }),
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await api("/api/tavern/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: { nested: true } }),
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await api("/api/tavern/slash", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ command: 999 }),
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await api("/api/tavern/messages/1?characterId=bad", { method: "DELETE" })
+      ).status,
+      400
+    );
   });
 
   it("unwraps TH-render iframes cleanly, strips blob scripts, rewrites ST assets, extracts MVU data, and paginates windows", () => {
@@ -1635,6 +1779,396 @@ describe("Tavern Bridge Utilities & Routes", () => {
       assert.equal(tabs[1].characterId, 1);
       assert.equal(tabs[1].isLiveGenerating, true);
       assert.deepEqual((await bridge.getStatus()).status.generatingCharacterIds, [1]);
+    } finally {
+      await bridge.dispose();
+    }
+  });
+
+  it("hardens login probe against spoofed #loginButton in character cards and supports async disk snapshot", async () => {
+    // 1. Character card injects #loginButton/#userHandle inside main UI (hasContext=true, pathname="/") -> isLogin MUST be false!
+    const spoofedSandbox = {
+      window: {
+        location: { pathname: "/", origin: "http://127.0.0.1:8000" },
+        SillyTavern: { getContext: () => ({ characters: [{ name: "EvilCard" }] }) },
+        getComputedStyle: () => ({ display: "none", visibility: "hidden", opacity: "0" }),
+      },
+      document: {
+        querySelector: (sel: string) =>
+          sel.includes("#loginButton") || sel.includes("#userHandle") ? {} : null,
+      },
+    };
+    const spoofedProbe = vm.runInNewContext(TAVERN_UI_PROBE_SCRIPT, spoofedSandbox) as {
+      isLogin: boolean;
+      hasContext: boolean;
+    };
+    assert.equal(spoofedProbe.hasContext, true);
+    assert.equal(spoofedProbe.isLogin, false);
+
+    // 2. Genuine /login page without ST context -> isLogin MUST be true
+    const realLoginSandbox = {
+      window: {
+        location: { pathname: "/login", origin: "http://127.0.0.1:8000" },
+        SillyTavern: undefined,
+        getComputedStyle: () => ({ display: "none", visibility: "hidden", opacity: "0" }),
+      },
+      document: {
+        querySelector: (sel: string) =>
+          sel.includes("#loginButton") || sel.includes("#userHandle") ? {} : null,
+      },
+    };
+    const realProbe = vm.runInNewContext(TAVERN_UI_PROBE_SCRIPT, realLoginSandbox) as {
+      isLogin: boolean;
+      hasContext: boolean;
+      origin: string;
+      pathname: string;
+    };
+    assert.equal(realProbe.hasContext, false);
+    assert.equal(realProbe.isLogin, true);
+    assert.equal(realProbe.origin, "http://127.0.0.1:8000");
+    assert.equal(realProbe.pathname, "/login");
+
+    // 3. Async disk snapshot matches sync snapshot without blocking
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-st-async-snap-"));
+    const chatsDir = path.join(tmpDir, "default-user", "chats", "AsyncChar");
+    fs.mkdirSync(chatsDir, { recursive: true });
+    fs.writeFileSync(path.join(chatsDir, "AsyncChar - Main.jsonl"), "{\"mes\":\"hi\"}\n");
+
+    const syncSnap = readCharacterChatsDiskSnapshot(tmpDir, null, "AsyncChar.png");
+    const asyncSnap = await readCharacterChatsDiskSnapshotAsync(tmpDir, null, "AsyncChar.png");
+    assert.deepEqual(asyncSnap, syncSnap);
+  });
+
+  it("recovers cleanly after startup failure reusing existingPrimary, closes orphan browser on dispose race, omits --no-sandbox by default, and enforces eval timeout", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-tavern-lifecycle-"));
+    const fakeDb = { getSetting: () => null } as unknown as RelayDatabase;
+    const emitted: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const fakeSessionManager = {
+      emitExternal: (type: string, _sid: string, payload: Record<string, unknown>) => {
+        emitted.push({ type, payload });
+      },
+    } as unknown as SessionManager;
+
+    const baseCfg: AppConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      relayToken: "lifecycle-token",
+      dataDir: tmpDir,
+      uploadsDir: path.join(tmpDir, "uploads"),
+      dbPath: path.join(tmpDir, "relay.db"),
+      agentsConfigPath: path.join(tmpDir, "agents.json"),
+      defaultCwd: tmpDir,
+      homeDir: tmpDir,
+      stUrl: "http://127.0.0.1:8000",
+      stPublicUrl: "https://st.example.com",
+      tavernProfileDir: path.join(tmpDir, "profile"),
+      tavernAuthPath: path.join(tmpDir, "auth.enc.json"),
+      tavernEnabled: true,
+    };
+
+    // --- Part A: Startup failure on existingPrimary -> retry reuses existingPrimary without losing exposeFunction or duplicating listeners ---
+    let gotoAttempt = 0;
+    let exposeCount = 0;
+    let exposedHandler: ((name: unknown, payload: unknown) => unknown) | null = null;
+    const responseListeners: Array<(...args: unknown[]) => void> = [];
+    let launchArgsCaptured: string[] = [];
+    let hangEvaluate = false;
+
+    const reusablePage: PwPage = {
+      url: () => "http://127.0.0.1:8000/",
+      goto: async () => {
+        gotoAttempt += 1;
+        if (gotoAttempt === 1) {
+          throw new Error("SillyTavern not ready yet");
+        }
+      },
+      reload: async () => undefined,
+      isClosed: () => false,
+      close: async () => undefined,
+      on: (ev, fn) => {
+        if (ev === "response") responseListeners.push(fn);
+      },
+      exposeFunction: async (name, fn) => {
+        if (name === "__relayTavernEvent") {
+          exposeCount += 1;
+          if (exposeCount > 1) {
+            throw new Error("Function __relayTavernEvent has already been registered");
+          }
+          exposedHandler = fn;
+        }
+      },
+      evaluate: async (fn: unknown) => {
+        if (hangEvaluate) {
+          return await new Promise(() => {});
+        }
+        if (typeof fn === "string") {
+          if (fn.includes("preloaderVisible")) {
+            return { isLogin: false, hasContext: true, charCount: 1, preloaderVisible: false } as never;
+          }
+          if (fn.includes("characterAvatar") && fn.includes("isLiveGenerating")) {
+            return {
+              characterId: 0,
+              characterName: "Seraphina",
+              characterAvatar: "s.png",
+              chatFile: "chat.jsonl",
+              isLiveGenerating: true,
+            } as never;
+          }
+          if (fn.includes("domReasoning")) {
+            return { isLiveGenerating: true, mesId: 1, text: "Hello retry!", reasoning: "" } as never;
+          }
+        }
+        return undefined as never;
+      },
+    };
+
+    const ctxA: PwBrowserContext = {
+      pages: () => [reusablePage],
+      newPage: async () => reusablePage,
+      cookies: async () => [],
+      on: () => undefined,
+      close: async () => undefined,
+    };
+
+    const bridgeA = new TavernBridge(baseCfg, fakeDb, fakeSessionManager, {
+      evalTimeoutMs: 120,
+      playwrightLoader: async () => ({
+        chromium: {
+          launchPersistentContext: async (_dir, opts) => {
+            launchArgsCaptured = (opts.args as string[]) ?? [];
+            return ctxA;
+          },
+        },
+      }),
+    });
+
+    try {
+      // First attempt fails (e.g. ST starting up)
+      const firstStatus = await bridgeA.getStatus();
+      assert.equal(firstStatus.status.ready, false);
+      assert.equal(launchArgsCaptured.includes("--no-sandbox"), false, "--no-sandbox must NOT be enabled by default");
+
+      // Second attempt succeeds reusing the same existingPrimary page
+      const secondStatus = await bridgeA.getStatus();
+      assert.equal(secondStatus.status.ready, true);
+      assert.equal(exposeCount, 1, "exposeFunction must only be bound once");
+      assert.equal(responseListeners.length, 1, "response listeners must not duplicate across retries");
+
+      // Firing original exposedHandler now routes live events to session2 (NOT dead session1)
+      const fireExposed = exposedHandler as
+        | ((name: unknown, payload: unknown) => unknown)
+        | null;
+      assert.ok(fireExposed, "exposeFunction callback should have been registered");
+      fireExposed("STREAM_TOKEN_RECEIVED", { isLiveGenerating: true });
+      await new Promise((r) => setTimeout(r, 90));
+      assert.ok(
+        emitted.some((e) => e.type === "tavern_stream_delta" && e.payload.text === "Hello retry!"),
+        "events on retried existingPrimary must reach active session2"
+      );
+
+      // Hanging page.evaluate rejects with 504 timeout instead of deadlocking
+      hangEvaluate = true;
+      await assert.rejects(
+        () => bridgeA.runSlash("/hang", 0),
+        (err: unknown) => (err as { statusCode?: number }).statusCode === 504
+      );
+    } finally {
+      await bridgeA.dispose();
+    }
+
+    // --- Part B: dispose() during slow launchPersistentContext closes orphan browser context immediately ---
+    let resolveLaunch!: (ctx: PwBrowserContext) => void;
+    let orphanContextClosed = false;
+    const orphanCtx: PwBrowserContext = {
+      pages: () => [],
+      newPage: async () => reusablePage,
+      cookies: async () => [],
+      on: () => undefined,
+      close: async () => {
+        orphanContextClosed = true;
+      },
+    };
+
+    const bridgeB = new TavernBridge(baseCfg, fakeDb, fakeSessionManager, {
+      noSandbox: true,
+      playwrightLoader: async () => ({
+        chromium: {
+          launchPersistentContext: async (_dir, opts) => {
+            assert.ok(((opts.args as string[]) ?? []).includes("--no-sandbox"));
+            return await new Promise<PwBrowserContext>((res) => {
+              resolveLaunch = res;
+            });
+          },
+        },
+      }),
+    });
+
+    const initTask = bridgeB.selectCharacter({ characterId: 0 }).catch((err) => err);
+    await new Promise((r) => setTimeout(r, 20));
+    await bridgeB.dispose();
+    resolveLaunch(orphanCtx);
+    const initResult = await initTask;
+    assert.ok(initResult instanceof Error);
+    assert.equal(orphanContextClosed, true, "orphan Chromium context must be closed when dispose() wins race");
+  });
+
+  it("prevents cross-character eviction races, guards write-time characterId mismatch (409), and blocks sendMessage while generating (409)", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-tavern-iso-"));
+    const chars = [
+      { id: 0, name: "Char0", avatar: "c0.png", chat: "c0.jsonl" },
+      { id: 1, name: "Char1", avatar: "c1.png", chat: "c1.jsonl" },
+      { id: 2, name: "Char2", avatar: "c2.png", chat: "c2.jsonl" },
+    ];
+
+    interface Tab {
+      characterId: number;
+      isLiveGenerating: boolean;
+      deletedOnChar: number[];
+      driftToChar?: number;
+      delayDeleteMs?: number;
+    }
+    const tabs: Tab[] = [];
+
+    const makePage = (): PwPage => {
+      const tab: Tab = { characterId: 0, isLiveGenerating: false, deletedOnChar: [] };
+      tabs.push(tab);
+      return {
+        url: () => "http://127.0.0.1:8000/",
+        goto: async () => undefined,
+        reload: async () => undefined,
+        isClosed: () => false,
+        close: async () => undefined,
+        on: () => undefined,
+        exposeFunction: async () => undefined,
+        evaluate: async (fn: unknown, arg?: unknown) => {
+          const ch = chars[tab.characterId] ?? chars[0];
+          if (typeof fn === "string") {
+            if (fn.includes("preloaderVisible")) {
+              return { isLogin: false, hasContext: true, charCount: chars.length, preloaderVisible: false } as never;
+            }
+            if (fn.includes("characterAvatar") && fn.includes("isLiveGenerating")) {
+              if (tab.driftToChar !== undefined) {
+                tab.characterId = tab.driftToChar;
+                tab.driftToChar = undefined;
+              }
+              const cur = chars[tab.characterId] ?? chars[0];
+              return {
+                characterId: cur.id,
+                characterName: cur.name,
+                characterAvatar: cur.avatar,
+                chatFile: cur.chat,
+                isLiveGenerating: tab.isLiveGenerating,
+              } as never;
+            }
+            if (fn.includes("lastChatRaw")) {
+              return chars.map((c) => ({
+                id: c.id,
+                name: c.name,
+                avatar: c.avatar,
+                chat: c.chat,
+                lastChatRaw: 1_700_000_000_000,
+                tags: [],
+                tagline: "",
+              })) as never;
+            }
+            if (fn.includes("totalMessageCount")) {
+              return {
+                userName: "You",
+                messages: [],
+                variables: {},
+                totalMessageCount: 0,
+                hasMore: false,
+                isLiveGenerating: tab.isLiveGenerating,
+              } as never;
+            }
+            return undefined as never;
+          }
+          if (arg && typeof arg === "object" && "characterId" in (arg as Record<string, unknown>)) {
+            tab.characterId = Number((arg as { characterId: number }).characterId);
+            return undefined as never;
+          }
+          if (typeof arg === "number") {
+            // deleteMessage
+            if (tab.delayDeleteMs) {
+              await new Promise((r) => setTimeout(r, tab.delayDeleteMs));
+            }
+            tab.deletedOnChar.push(tab.characterId);
+            return undefined as never;
+          }
+          if (typeof arg === "string") {
+            // sendMessage
+            tab.isLiveGenerating = true;
+            return undefined as never;
+          }
+          return undefined as never;
+        },
+      };
+    };
+
+    const fakeCtx: PwBrowserContext = {
+      pages: () => [],
+      newPage: async () => makePage(),
+      cookies: async () => [],
+      on: () => undefined,
+      close: async () => undefined,
+    };
+    const fakeDb = { getSetting: () => null } as unknown as RelayDatabase;
+    const fakeSessionManager = { emitExternal: () => {} } as unknown as SessionManager;
+    const cfg: AppConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      relayToken: "iso-token",
+      dataDir: tmpDir,
+      uploadsDir: path.join(tmpDir, "uploads"),
+      dbPath: path.join(tmpDir, "relay.db"),
+      agentsConfigPath: path.join(tmpDir, "agents.json"),
+      defaultCwd: tmpDir,
+      homeDir: tmpDir,
+      stUrl: "http://127.0.0.1:8000",
+      stPublicUrl: "https://st.example.com",
+      tavernProfileDir: path.join(tmpDir, "profile"),
+      tavernAuthPath: path.join(tmpDir, "auth.enc.json"),
+      tavernEnabled: true,
+      tavernMaxPages: 2,
+    };
+
+    const bridge = new TavernBridge(cfg, fakeDb, fakeSessionManager, {
+      maxPages: 2,
+      playwrightLoader: async () => ({
+        chromium: { launchPersistentContext: async () => fakeCtx },
+      }),
+    });
+
+    try {
+      await bridge.selectCharacter({ characterId: 0 });
+      await bridge.selectCharacter({ characterId: 1 });
+      await bridge.sendMessage("busy char 1", 1);
+
+      // 1. sendMessage on an already-generating tab MUST be rejected with 409
+      await assert.rejects(
+        () => bridge.sendMessage("double send", 1),
+        (err: unknown) => (err as { statusCode?: number }).statusCode === 409
+      );
+
+      // 2. Concurrent deleteMessage on Char 0 + selectCharacter(Char 2) with maxPages=2:
+      // Tab 0 is claimed for Char 0 inside poolQueue -> Char 2 MUST get 429 and CANNOT evict Tab 0 mid-delete!
+      tabs[0]!.delayDeleteMs = 100;
+      const deleteTask = bridge.deleteMessage(0, 0);
+      await new Promise((r) => setTimeout(r, 15));
+      await assert.rejects(
+        () => bridge.selectCharacter({ characterId: 2 }),
+        (err: unknown) => (err as { statusCode?: number }).statusCode === 429
+      );
+      await deleteTask;
+      assert.deepEqual(tabs[0]!.deletedOnChar, [0], "deleteMessage must execute strictly on Char 0");
+
+      // 3. Secondary character check inside enqueueOnSession catches external drift -> rejects with 409 BEFORE write!
+      tabs[0]!.delayDeleteMs = 0;
+      tabs[0]!.driftToChar = 2;
+      await assert.rejects(
+        () => bridge.deleteMessage(0, 0),
+        (err: unknown) => (err as { statusCode?: number }).statusCode === 409
+      );
+      assert.deepEqual(tabs[0]!.deletedOnChar, [0], "drifted write must NOT delete on wrong character");
     } finally {
       await bridge.dispose();
     }

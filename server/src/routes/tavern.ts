@@ -4,6 +4,31 @@ import type { AppConfig } from "../config.js";
 import { sanitizeStAssetPath } from "../tavern/dom-extractor.js";
 import type { TavernBridgeLike, TavernSwipeDirection } from "../tavern/types.js";
 
+const MAX_TAVERN_ASSET_BYTES = 20 * 1024 * 1024; // 20 MB cap on proxied ST assets
+const TAVERN_ASSET_FETCH_TIMEOUT_MS = 15_000;
+
+const DANGEROUS_ASSET_MIMES = new Set([
+  "text/html",
+  "application/xhtml+xml",
+  "image/svg+xml",
+  "text/xml",
+  "application/xml",
+  "application/javascript",
+  "text/javascript",
+]);
+
+const DANGEROUS_ASSET_EXTS = new Set([
+  ".html",
+  ".htm",
+  ".xhtml",
+  ".shtml",
+  ".svg",
+  ".svgz",
+  ".xml",
+  ".xsl",
+  ".swf",
+]);
+
 function inferMimeType(assetPath: string): string {
   const clean = assetPath.split("?")[0].toLowerCase();
   const ext = path.extname(clean);
@@ -80,17 +105,83 @@ function resolveAssetCacheSeconds(safePath: string): number {
   return 3600;
 }
 
-function parseOptionalCharacterId(raw: unknown): number | undefined {
-  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
-    return Math.trunc(raw);
+/**
+ * Strictly parses a non-negative integer from path/query/body.
+ * Rejects trailing junk (e.g. "5?characterId=2" or "12abc"), floats, negatives, and non-numeric types.
+ */
+function parseStrictNonNegativeInt(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
   }
-  if (typeof raw === "string" && /^\d+$/.test(raw.trim())) {
-    const parsed = Number.parseInt(raw.trim(), 10);
-    if (Number.isFinite(parsed) && parsed >= 0) {
-      return parsed;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+
+function parseOptionalStrictCharacterId(
+  raw: unknown
+): { ok: true; value: number | undefined } | { ok: false } {
+  if (raw === undefined || raw === null || raw === "") {
+    return { ok: true, value: undefined };
+  }
+  const parsed = parseStrictNonNegativeInt(raw);
+  if (parsed === null) {
+    return { ok: false };
+  }
+  return { ok: true, value: parsed };
+}
+
+function encodeAttachmentDisposition(safePath: string): string {
+  const pathname = safePath.split("?")[0] || "";
+  const base = path.basename(pathname).replace(/[\r\n"\\]/g, "_") || "asset.bin";
+  return `attachment; filename*=UTF-8''${encodeURIComponent(base)}`;
+}
+
+async function readResponseWithLimit(
+  upstream: Response,
+  maxBytes: number
+): Promise<{ ok: true; buffer: Buffer } | { ok: false }> {
+  const declaredLen = upstream.headers.get("content-length");
+  if (declaredLen && /^\d+$/.test(declaredLen.trim())) {
+    const num = Number(declaredLen.trim());
+    if (Number.isFinite(num) && num > maxBytes) {
+      try {
+        await upstream.body?.cancel();
+      } catch {
+        // ignore
+      }
+      return { ok: false };
     }
   }
-  return undefined;
+
+  if (!upstream.body) {
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    return buf.byteLength <= maxBytes ? { ok: true, buffer: buf } : { ok: false };
+  }
+
+  const reader = upstream.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return { ok: false };
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return { ok: true, buffer: Buffer.concat(chunks, total) };
 }
 
 export function registerTavernRoutes(
@@ -102,14 +193,16 @@ export function registerTavernRoutes(
     return bridge.getStatus();
   });
 
-  app.post<{ Body: { handle?: string; password?: string } }>(
+  app.post<{ Body: { handle?: unknown; password?: unknown } }>(
     "/api/tavern/login",
     async (req, reply) => {
-      const handle = req.body?.handle?.trim();
-      if (!handle) {
-        return reply.code(400).send({ error: "handle is required" });
+      if (typeof req.body?.handle !== "string" || !req.body.handle.trim()) {
+        return reply.code(400).send({ error: "handle must be a non-empty string" });
       }
-      return bridge.login(handle, String(req.body?.password ?? ""));
+      if (req.body.password !== undefined && typeof req.body.password !== "string") {
+        return reply.code(400).send({ error: "password must be a string" });
+      }
+      return bridge.login(req.body.handle.trim(), req.body.password ?? "");
     }
   );
 
@@ -122,8 +215,8 @@ export function registerTavernRoutes(
   });
 
   app.get<{ Params: { id: string } }>("/api/tavern/characters/:id/chats", async (req, reply) => {
-    const id = Number.parseInt(req.params.id, 10);
-    if (!Number.isFinite(id) || id < 0) {
+    const id = parseStrictNonNegativeInt(req.params.id);
+    if (id === null) {
       return reply.code(400).send({ error: "Invalid character id" });
     }
     return bridge.listCharacterChats(id);
@@ -131,16 +224,19 @@ export function registerTavernRoutes(
 
   app.post<{
     Body: {
-      characterId?: number;
-      chatFile?: string;
-      createNew?: boolean;
-      knownChatFile?: string;
+      characterId?: unknown;
+      chatFile?: unknown;
+      createNew?: unknown;
+      knownChatFile?: unknown;
       knownHashes?: Record<string, unknown>;
     };
   }>("/api/tavern/select", async (req, reply) => {
-    const characterId = req.body?.characterId;
-    if (typeof characterId !== "number" || !Number.isFinite(characterId) || characterId < 0) {
-      return reply.code(400).send({ error: "characterId is required" });
+    const characterId = parseStrictNonNegativeInt(req.body?.characterId);
+    if (characterId === null) {
+      return reply.code(400).send({ error: "characterId must be a non-negative integer" });
+    }
+    if (req.body?.chatFile !== undefined && typeof req.body.chatFile !== "string") {
+      return reply.code(400).send({ error: "chatFile must be a string" });
     }
     const knownChatFile =
       typeof req.body?.knownChatFile === "string" && req.body.knownChatFile.trim()
@@ -148,7 +244,7 @@ export function registerTavernRoutes(
         : undefined;
     const knownHashes = sanitizeKnownHashes(req.body?.knownHashes);
     return bridge.selectCharacter({
-      characterId: Math.trunc(characterId),
+      characterId,
       chatFile: req.body?.chatFile,
       createNew: Boolean(req.body?.createNew),
       knownChatFile,
@@ -158,14 +254,31 @@ export function registerTavernRoutes(
 
   app.get<{ Querystring: { characterId?: string; limit?: string; before?: string } }>(
     "/api/tavern/current",
-    async (req) => {
-      const characterId = parseOptionalCharacterId(req.query?.characterId);
-      const rawLimit = req.query?.limit ? Number.parseInt(req.query.limit, 10) : NaN;
-      const rawBefore = req.query?.before ? Number.parseInt(req.query.before, 10) : NaN;
-      const limit =
-        Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(200, Math.max(1, rawLimit)) : undefined;
-      const beforeMesId =
-        Number.isFinite(rawBefore) && rawBefore >= 0 ? rawBefore : undefined;
+    async (req, reply) => {
+      const parsedChar = parseOptionalStrictCharacterId(req.query?.characterId);
+      if (!parsedChar.ok) {
+        return reply.code(400).send({ error: "Invalid characterId" });
+      }
+
+      let limit: number | undefined;
+      if (req.query?.limit !== undefined && req.query.limit !== "") {
+        const parsedLimit = parseStrictNonNegativeInt(req.query.limit);
+        if (parsedLimit === null || parsedLimit <= 0) {
+          return reply.code(400).send({ error: "Invalid limit" });
+        }
+        limit = Math.min(200, parsedLimit);
+      }
+
+      let beforeMesId: number | undefined;
+      if (req.query?.before !== undefined && req.query.before !== "") {
+        const parsedBefore = parseStrictNonNegativeInt(req.query.before);
+        if (parsedBefore === null) {
+          return reply.code(400).send({ error: "Invalid before parameter" });
+        }
+        beforeMesId = parsedBefore;
+      }
+
+      const characterId = parsedChar.value;
       return bridge.getCurrentState(
         characterId !== undefined || limit !== undefined || beforeMesId !== undefined
           ? { characterId, limit, beforeMesId }
@@ -174,95 +287,120 @@ export function registerTavernRoutes(
     }
   );
 
-  app.post<{ Body: { text?: string; characterId?: number } }>(
+  app.post<{ Body: { text?: unknown; characterId?: unknown } }>(
     "/api/tavern/send",
     async (req, reply) => {
-      const text = req.body?.text ?? "";
-      if (!text.trim()) {
-        return reply.code(400).send({ error: "text is required" });
+      if (typeof req.body?.text !== "string" || !req.body.text.trim()) {
+        return reply.code(400).send({ error: "text must be a non-empty string" });
       }
-      const characterId = parseOptionalCharacterId(req.body?.characterId);
-      const res = await bridge.sendMessage(text, characterId);
+      const parsedChar = parseOptionalStrictCharacterId(req.body?.characterId);
+      if (!parsedChar.ok) {
+        return reply.code(400).send({ error: "Invalid characterId" });
+      }
+      const res = await bridge.sendMessage(req.body.text, parsedChar.value);
       return reply.code(202).send(res);
     }
   );
 
-  app.post<{ Body?: { characterId?: number } }>("/api/tavern/stop", async (req) => {
-    const characterId = parseOptionalCharacterId(req.body?.characterId);
-    return bridge.stopGeneration(characterId);
+  app.post<{ Body?: { characterId?: unknown } }>("/api/tavern/stop", async (req, reply) => {
+    const parsedChar = parseOptionalStrictCharacterId(req.body?.characterId);
+    if (!parsedChar.ok) {
+      return reply.code(400).send({ error: "Invalid characterId" });
+    }
+    return bridge.stopGeneration(parsedChar.value);
   });
 
-  app.post<{ Body?: { characterId?: number } }>("/api/tavern/regenerate", async (req, reply) => {
-    const characterId = parseOptionalCharacterId(req.body?.characterId);
-    const res = await bridge.regenerate(characterId);
+  app.post<{ Body?: { characterId?: unknown } }>("/api/tavern/regenerate", async (req, reply) => {
+    const parsedChar = parseOptionalStrictCharacterId(req.body?.characterId);
+    if (!parsedChar.ok) {
+      return reply.code(400).send({ error: "Invalid characterId" });
+    }
+    const res = await bridge.regenerate(parsedChar.value);
     return reply.code(202).send(res);
   });
 
-  app.post<{ Body?: { characterId?: number } }>("/api/tavern/continue", async (req, reply) => {
-    const characterId = parseOptionalCharacterId(req.body?.characterId);
-    const res = await bridge.continueGeneration(characterId);
+  app.post<{ Body?: { characterId?: unknown } }>("/api/tavern/continue", async (req, reply) => {
+    const parsedChar = parseOptionalStrictCharacterId(req.body?.characterId);
+    if (!parsedChar.ok) {
+      return reply.code(400).send({ error: "Invalid characterId" });
+    }
+    const res = await bridge.continueGeneration(parsedChar.value);
     return reply.code(202).send(res);
   });
 
-  app.post<{ Body?: { characterId?: number } }>("/api/tavern/clear-error", async (req) => {
-    const characterId = parseOptionalCharacterId(req.body?.characterId);
-    return bridge.clearGenerationError(characterId);
+  app.post<{ Body?: { characterId?: unknown } }>("/api/tavern/clear-error", async (req, reply) => {
+    const parsedChar = parseOptionalStrictCharacterId(req.body?.characterId);
+    if (!parsedChar.ok) {
+      return reply.code(400).send({ error: "Invalid characterId" });
+    }
+    return bridge.clearGenerationError(parsedChar.value);
   });
 
   app.post<{
-    Body: { mesId?: number; direction?: TavernSwipeDirection; characterId?: number };
+    Body: { mesId?: unknown; direction?: unknown; characterId?: unknown };
   }>("/api/tavern/swipe", async (req, reply) => {
-    const mesId = req.body?.mesId;
+    const mesId = parseStrictNonNegativeInt(req.body?.mesId);
     const direction = req.body?.direction;
-    if (typeof mesId !== "number" || !Number.isFinite(mesId) || mesId < 0) {
-      return reply.code(400).send({ error: "mesId is required" });
+    if (mesId === null) {
+      return reply.code(400).send({ error: "mesId must be a non-negative integer" });
     }
     if (direction !== "left" && direction !== "right" && direction !== "new") {
       return reply.code(400).send({ error: "direction must be left, right, or new" });
     }
-    const characterId = parseOptionalCharacterId(req.body?.characterId);
-    return bridge.swipe(Math.trunc(mesId), direction, characterId);
+    const parsedChar = parseOptionalStrictCharacterId(req.body?.characterId);
+    if (!parsedChar.ok) {
+      return reply.code(400).send({ error: "Invalid characterId" });
+    }
+    return bridge.swipe(mesId, direction as TavernSwipeDirection, parsedChar.value);
   });
 
   app.patch<{
     Params: { mesId: string };
-    Body: { text?: string; characterId?: number };
+    Body: { text?: unknown; characterId?: unknown };
   }>("/api/tavern/messages/:mesId", async (req, reply) => {
-    const mesId = Number.parseInt(req.params.mesId, 10);
-    if (!Number.isFinite(mesId) || mesId < 0) {
+    const mesId = parseStrictNonNegativeInt(req.params.mesId);
+    if (mesId === null) {
       return reply.code(400).send({ error: "Invalid mesId" });
     }
     if (typeof req.body?.text !== "string") {
-      return reply.code(400).send({ error: "text is required" });
+      return reply.code(400).send({ error: "text must be a string" });
     }
-    const characterId = parseOptionalCharacterId(req.body?.characterId);
-    return bridge.editMessage(mesId, req.body.text, characterId);
+    const parsedChar = parseOptionalStrictCharacterId(req.body?.characterId);
+    if (!parsedChar.ok) {
+      return reply.code(400).send({ error: "Invalid characterId" });
+    }
+    return bridge.editMessage(mesId, req.body.text, parsedChar.value);
   });
 
   app.delete<{
     Params: { mesId: string };
     Querystring: { characterId?: string };
-    Body?: { characterId?: number };
+    Body?: { characterId?: unknown };
   }>("/api/tavern/messages/:mesId", async (req, reply) => {
-    const mesId = Number.parseInt(req.params.mesId, 10);
-    if (!Number.isFinite(mesId) || mesId < 0) {
+    const mesId = parseStrictNonNegativeInt(req.params.mesId);
+    if (mesId === null) {
       return reply.code(400).send({ error: "Invalid mesId" });
     }
-    const characterId = parseOptionalCharacterId(
-      req.query?.characterId ?? req.body?.characterId
-    );
-    return bridge.deleteMessage(mesId, characterId);
+    const rawCharId =
+      req.query?.characterId !== undefined ? req.query.characterId : req.body?.characterId;
+    const parsedChar = parseOptionalStrictCharacterId(rawCharId);
+    if (!parsedChar.ok) {
+      return reply.code(400).send({ error: "Invalid characterId" });
+    }
+    return bridge.deleteMessage(mesId, parsedChar.value);
   });
 
-  app.post<{ Body: { command?: string; characterId?: number } }>(
+  app.post<{ Body: { command?: unknown; characterId?: unknown } }>(
     "/api/tavern/slash",
     async (req, reply) => {
-      const command = req.body?.command ?? "";
-      if (!command.trim()) {
-        return reply.code(400).send({ error: "command is required" });
+      if (typeof req.body?.command !== "string" || !req.body.command.trim()) {
+        return reply.code(400).send({ error: "command must be a non-empty string" });
       }
-      const characterId = parseOptionalCharacterId(req.body?.characterId);
-      return bridge.runSlash(command, characterId);
+      const parsedChar = parseOptionalStrictCharacterId(req.body?.characterId);
+      if (!parsedChar.ok) {
+        return reply.code(400).send({ error: "Invalid characterId" });
+      }
+      return bridge.runSlash(req.body.command, parsedChar.value);
     }
   );
 
@@ -283,32 +421,65 @@ export function registerTavernRoutes(
       headers.Cookie = cookieHeader;
     }
 
-    const upstream = await fetch(targetUrl, {
-      method: "GET",
-      headers,
-      redirect: "manual",
-    });
+    let upstream: Response;
+    try {
+      upstream = await fetch(targetUrl, {
+        method: "GET",
+        headers,
+        redirect: "manual",
+        signal: AbortSignal.timeout(TAVERN_ASSET_FETCH_TIMEOUT_MS),
+      });
+    } catch (err) {
+      const name = err instanceof Error ? err.name : "";
+      if (name === "TimeoutError" || name === "AbortError") {
+        return reply.code(504).send({ error: "Upstream asset request timed out" });
+      }
+      return reply.code(502).send({ error: "Upstream asset request failed" });
+    }
 
     if (upstream.status >= 300 && upstream.status < 400) {
+      try {
+        await upstream.body?.cancel();
+      } catch {
+        // ignore
+      }
       return reply.code(401).send({ error: "Tavern session requires login" });
     }
 
     if (!upstream.ok) {
+      try {
+        await upstream.body?.cancel();
+      } catch {
+        // ignore
+      }
       return reply.code(upstream.status).send({ error: `Upstream asset error (${upstream.status})` });
     }
 
+    const bodyResult = await readResponseWithLimit(upstream, MAX_TAVERN_ASSET_BYTES);
+    if (!bodyResult.ok) {
+      return reply.code(413).send({ error: "Upstream asset exceeds maximum allowed size" });
+    }
+
     const cleanPath = safePath.split("?")[0].toLowerCase();
+    const ext = path.extname(cleanPath);
     let contentType = upstream.headers.get("content-type") || inferMimeType(safePath);
     if (cleanPath.endsWith(".js") || cleanPath.endsWith(".mjs")) {
       contentType = "application/javascript; charset=utf-8";
     } else if (cleanPath.endsWith(".css")) {
       contentType = "text/css; charset=utf-8";
     }
-    const cacheSeconds = resolveAssetCacheSeconds(safePath);
-    const buf = Buffer.from(await upstream.arrayBuffer());
+    const baseMime = contentType.split(";")[0]!.trim().toLowerCase();
+    const isDangerous =
+      DANGEROUS_ASSET_MIMES.has(baseMime) || DANGEROUS_ASSET_EXTS.has(ext);
 
+    const cacheSeconds = resolveAssetCacheSeconds(safePath);
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("Content-Security-Policy", "default-src 'none'; sandbox");
+    if (isDangerous) {
+      reply.header("Content-Disposition", encodeAttachmentDisposition(safePath));
+    }
     reply.header("Content-Type", contentType);
     reply.header("Cache-Control", `private, max-age=${cacheSeconds}`);
-    return reply.send(buf);
+    return reply.send(bodyResult.buffer);
   });
 }
