@@ -366,7 +366,7 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
     func userContentController(
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage,
-        replyHandler: @escaping (Any?, String?) -> Void
+        replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void
     ) {
         guard let body = message.body as? [String: Any],
               let action = body["action"] as? String else {

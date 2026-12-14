@@ -174,13 +174,14 @@ final class ParkTests: XCTestCase {
         XCTAssertEqual(srtCues[1].text, "第二句带标签")
     }
 
+    @MainActor
     func testBundledChineseTagTranslatorAndJSRuntimeSetup() async throws {
         let translator = ParkTagTranslator.loadFromBundle()
         let translated = translator.translate(tag: "sole female", namespace: "female", sourceKey: "nhentai")
         XCTAssertNotEqual(translated, "")
 
         // Verify live WebKit park_runtime.js loads non-tavern novel & comic plugins cleanly
-        let catalog = await MainActor.run { ParkJSRuntime.shared.loadCatalogIndex() }
+        let catalog = ParkJSRuntime.shared.loadCatalogIndex()
         let cool18Entry = try XCTUnwrap(catalog.first(where: { $0.key == "cool18" }))
         let cool18Manifest = try await ParkJSRuntime.shared.manifest(for: cool18Entry)
         XCTAssertEqual(cool18Manifest.key, "cool18")
