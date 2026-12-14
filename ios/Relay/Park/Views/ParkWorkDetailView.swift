@@ -16,6 +16,7 @@ struct ParkVideoLaunchContext: Identifiable, Hashable, Sendable {
 struct ParkWorkDetailView: View {
     let initialItem: ParkWorkItem
 
+    @Environment(\.dismiss) private var dismiss
     @Environment(ParkStore.self) private var parkStore
     @State private var detail: ParkWorkDetail?
     @State private var isLoading = true
@@ -597,6 +598,7 @@ struct ParkWorkDetailView: View {
                                         filtersOverride: tag.filters,
                                         forceSiteKey: detail.item.sourceKey
                                     )
+                                    dismiss()
                                 } label: {
                                     HStack(spacing: 4) {
                                         Text(tag.displayName)

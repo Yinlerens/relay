@@ -7,6 +7,8 @@ import UIKit
 private final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControllerDelegate {
     let player = AVPlayer()
     var pipController: AVPictureInPictureController?
+    var isPiPActive = false
+    var preferredRate: Float = 1.0
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
@@ -53,6 +55,9 @@ private final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControl
                         self.player.seek(to: target)
                     }
                     self.player.play()
+                    if self.preferredRate != 1.0 {
+                        self.player.rate = self.preferredRate
+                    }
                 case .failed:
                     self.onStreamFailed?(errDesc ?? "视频流加载失败")
                 default:
@@ -92,6 +97,10 @@ private final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControl
     }
 
     func stop() {
+        if let pip = pipController, pip.isPictureInPictureActive {
+            pip.stopPictureInPicture()
+        }
+        isPiPActive = false
         player.pause()
         cleanupObservers()
         player.replaceCurrentItem(with: nil)
@@ -107,19 +116,27 @@ private final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControl
             timeObserver = nil
         }
     }
-}
 
-private struct ParkPlayerSurfaceRepresentable: UIViewRepresentable {
-    let coordinator: ParkAVPlayerCoordinator
+    // MARK: - AVPictureInPictureControllerDelegate
 
-    func makeUIView(context: Context) -> TgPlayerLayerUIView {
-        let view = TgPlayerLayerUIView()
-        view.backgroundColor = .black
-        coordinator.attach(layer: view.playerLayer)
-        return view
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor [weak self] in
+            self?.isPiPActive = true
+        }
     }
 
-    func updateUIView(_ uiView: TgPlayerLayerUIView, context: Context) {}
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
+        Task { @MainActor [weak self] in
+            self?.isPiPActive = false
+        }
+    }
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        completionHandler(true)
+    }
 }
 
 struct ParkVideoPlayerView: View {
@@ -146,6 +163,8 @@ struct ParkVideoPlayerView: View {
     @State private var playbackRate: Float = 1.0
     @State private var isHolding2x = false
     @State private var showControls = true
+    @State private var streamSwitchTask: Task<Void, Never>?
+    @State private var isDismissed = false
 
     var body: some View {
         ZStack {
@@ -167,13 +186,18 @@ struct ParkVideoPlayerView: View {
         }
         .statusBarHidden(!showControls && webVideoFallback == nil)
         .onAppear {
-            TgOrientationLock.unlockForPlayer()
+            isDismissed = false
+            RelayOrientationLock.unlockForPlayer()
             wireCoordinatorCallbacks()
         }
         .onDisappear {
+            isDismissed = true
+            streamSwitchTask?.cancel()
+            streamSwitchTask = nil
             savePlaybackProgress()
+            parkStore.flushPendingLibrarySaves()
             coordinator.stop()
-            TgOrientationLock.restorePortrait()
+            RelayOrientationLock.restorePortrait()
         }
         .task {
             await resolveAndStart()
@@ -182,8 +206,14 @@ struct ParkVideoPlayerView: View {
 
     private var nativePlayerBody: some View {
         ZStack {
-            ParkPlayerSurfaceRepresentable(coordinator: coordinator)
-                .ignoresSafeArea()
+            RelayPlayerLayerView(
+                player: coordinator.player,
+                videoGravity: .resizeAspect,
+                onLayerReady: { layer in
+                    coordinator.attach(layer: layer)
+                }
+            )
+            .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture {
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -344,6 +374,7 @@ struct ParkVideoPlayerView: View {
                 ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
                     Button {
                         playbackRate = rate
+                        coordinator.preferredRate = rate
                         if isPlaying { coordinator.player.rate = rate }
                     } label: {
                         HStack {
@@ -372,7 +403,7 @@ struct ParkVideoPlayerView: View {
             }
 
             Button {
-                TgOrientationLock.toggleLandscape()
+                RelayOrientationLock.toggleLandscape()
             } label: {
                 Image(systemName: "rotate.right")
                     .font(.system(size: 15, weight: .semibold))
@@ -503,8 +534,17 @@ struct ParkVideoPlayerView: View {
     }
 
     private func switchToStream(index: Int, keepPosition: Bool) {
-        guard streams.indices.contains(index),
+        guard !isDismissed,
+              streams.indices.contains(index),
               let streamURL = URL(string: streams[index].url) else { return }
+        do {
+            try ParkNetworkSecurity.validatePublicURL(streamURL, sourceKey: workItem.sourceKey)
+        } catch {
+            isBuffering = false
+            errorMessage = error.localizedDescription
+            return
+        }
+
         activeStreamIndex = index
         errorMessage = nil
         isBuffering = true
@@ -517,8 +557,13 @@ struct ParkVideoPlayerView: View {
             return 0
         }()
 
-        Task {
-            let headers = await buildPlaybackHeaders(for: streams[index], url: streamURL)
+        let selectedStream = streams[index]
+        let desiredRate = playbackRate
+        streamSwitchTask?.cancel()
+        streamSwitchTask = Task { @MainActor in
+            let headers = await buildPlaybackHeaders(for: selectedStream, url: streamURL)
+            guard !Task.isCancelled, !isDismissed else { return }
+            coordinator.preferredRate = desiredRate
             coordinator.loadStream(url: streamURL, headers: headers, resumeSeconds: savedResume)
             isPlaying = true
         }

@@ -833,6 +833,7 @@
         subscription: !!(def.subscription && typeof def.subscription.normalize === 'function' && typeof def.subscription.posts === 'function'),
         album: !!(def.subscription && typeof def.subscription.media === 'function'),
         subscriptionUpdates: !!(def.updateSubscriptions && typeof def.updateSubscriptions.check === 'function'),
+        feed: typeof def.feed === 'function',
         search: typeof def.search === 'function',
         detail: typeof def.detail === 'function',
         tavernAsset: typeof def.tavernAsset === 'function',

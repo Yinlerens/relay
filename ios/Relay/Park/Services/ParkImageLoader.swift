@@ -3,39 +3,111 @@ import Foundation
 import SwiftUI
 import UIKit
 
-/// Downloads, caches, optionally AES-CBC decrypts (`imageDecrypt`), and horizontally unscrambles (`unscramble-strips`)
-/// remote images for all Park plugins on-device.
-actor ParkImageLoader {
+/// Guards image downloads against HTTP redirects pointing to loopback/private/metadata/Relay addresses
+/// and strips auth/cookie headers on cross-host redirects.
+private final class ParkImageRedirectGuardDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        guard let nextURL = request.url,
+              (try? ParkNetworkSecurity.validatePublicURL(nextURL)) != nil else {
+            completionHandler(nil)
+            return
+        }
+        if let prevScheme = response.url?.scheme?.lowercased(),
+           prevScheme == "https",
+           nextURL.scheme?.lowercased() != "https" {
+            completionHandler(nil)
+            return
+        }
+        var sanitized = request
+        if response.url?.host?.lowercased() != nextURL.host?.lowercased() {
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(sanitized)
+    }
+}
+
+/// Downloads, caches (via `SharedImageDiskCache` with LRU quota & `generation` safety), optionally
+/// AES-CBC decrypts (`imageDecrypt`), and horizontally unscrambles (`unscramble-strips`) remote images
+/// for all Park plugins off the main thread.
+final class ParkImageLoader: Sendable {
     static let shared = ParkImageLoader()
 
-    private let memoryCache: NSCache<NSString, UIImage> = {
-        let c = NSCache<NSString, UIImage>()
-        c.countLimit = 220
-        c.totalCostLimit = 120 * 1024 * 1024
-        return c
-    }()
-
-    private let diskDirectory: URL
+    private let cache: SharedImageDiskCache
     private let session: URLSession
-    private var inFlight: [String: Task<UIImage, Error>] = [:]
 
-    init() {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        self.diskDirectory = caches.appendingPathComponent("RelayParkImages", isDirectory: true)
-        try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+    init(
+        directoryName: String = "RelayParkImages",
+        customDirectory: URL? = nil,
+        memoryCountLimit: Int = 180,
+        memoryCostLimit: Int = 96 * 1024 * 1024,
+        diskByteLimit: Int64 = 200 * 1024 * 1024
+    ) {
+        self.cache = SharedImageDiskCache(
+            directoryName: directoryName,
+            customDirectory: customDirectory,
+            memoryCountLimit: memoryCountLimit,
+            memoryCostLimit: memoryCostLimit,
+            diskByteLimit: diskByteLimit,
+            pruneTargetRatio: 0.80,
+            pruneWriteBytesThreshold: 4 * 1024 * 1024,
+            maxDownloadBytes: 25 * 1024 * 1024,
+            fileExtension: "img"
+        )
 
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 22
         cfg.timeoutIntervalForResource = 40
         cfg.httpShouldSetCookies = false
-        self.session = URLSession(configuration: cfg)
+        cfg.httpCookieAcceptPolicy = .never
+        self.session = URLSession(
+            configuration: cfg,
+            delegate: ParkImageRedirectGuardDelegate(),
+            delegateQueue: nil
+        )
     }
 
-    func clearCache() {
-        memoryCache.removeAllObjects()
-        try? FileManager.default.removeItem(at: diskDirectory)
-        try? FileManager.default.createDirectory(at: diskDirectory, withIntermediateDirectories: true)
+    deinit {
+        session.finishTasksAndInvalidate()
+    }
+
+    @MainActor
+    static func registerWithCacheCoordinator() {
+        SharedCacheCoordinator.shared.register(
+            id: "park.images",
+            usageBytes: { await ParkImageLoader.shared.diskUsageBytes() },
+            clear: { await ParkImageLoader.shared.clearCache() }
+        )
+    }
+
+    func clearCache() async {
+        await cache.clear()
+    }
+
+    func diskUsageBytes() async -> Int64 {
+        await cache.diskUsageBytes()
+    }
+
+    /// Fast synchronous L1 memory lookup so SwiftUI cells can render cached covers without flicker.
+    func cachedImage(
+        urlString: String,
+        sourceKey: String,
+        decrypt: ParkImageDecryptSpec? = nil,
+        unscrambleSegments: Int = 0
+    ) -> UIImage? {
+        let cacheId = Self.cacheIdentifier(
+            urlString: urlString,
+            sourceKey: sourceKey,
+            decrypt: decrypt,
+            segments: unscrambleSegments
+        )
+        return cache.cachedImage(forKey: cacheId)
     }
 
     func loadImage(
@@ -49,8 +121,12 @@ actor ParkImageLoader {
         if urlString.hasPrefix("data:image"),
            let comma = urlString.firstIndex(of: ",") {
             let b64 = String(urlString[urlString.index(after: comma)...])
-            if let data = Data(base64Encoded: b64), let img = UIImage(data: data) {
-                return img
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let data = Data(base64Encoded: b64) else { return nil }
+                return await SharedImageDiskCache.decodeImageForDisplay(data)
+            }.value
+            if let decoded {
+                return decoded
             }
         }
 
@@ -60,62 +136,51 @@ actor ParkImageLoader {
             decrypt: decrypt,
             segments: unscrambleSegments
         )
-        if let mem = memoryCache.object(forKey: cacheId as NSString) {
+        if let mem = cache.cachedImage(forKey: cacheId) {
             return mem
         }
 
-        let diskFile = diskDirectory.appendingPathComponent("\(cacheId).img")
-        if FileManager.default.fileExists(atPath: diskFile.path),
-           let diskData = try? Data(contentsOf: diskFile),
-           let diskImg = UIImage(data: diskData) {
-            let cost = Int(diskImg.size.width * diskImg.size.height * 4)
-            memoryCache.setObject(diskImg, forKey: cacheId as NSString, cost: cost)
-            return diskImg
+        let session = self.session
+        var candidates = [urlString]
+        for fb in fallbacks where !fb.isEmpty && !candidates.contains(fb) {
+            candidates.append(fb)
         }
+        let candidateList = candidates
 
-        if let running = inFlight[cacheId] {
-            return try await running.value
-        }
-
-        let task = Task<UIImage, Error> {
-            var candidates = [urlString]
-            for fb in fallbacks where !fb.isEmpty && !candidates.contains(fb) {
-                candidates.append(fb)
-            }
-
+        return try await cache.load(cacheKey: cacheId) {
             var lastError: Error = URLError(.badURL)
-            for candidate in candidates {
+            for candidate in candidateList {
+                try Task.checkCancellation()
                 guard let url = URL(string: candidate) else { continue }
                 do {
-                    let rawData = try await downloadBytes(url: url, sourceKey: sourceKey, headers: headers)
-                    let decoded = try Self.decodeAndTransform(
+                    try ParkNetworkSecurity.validatePublicURL(url, sourceKey: sourceKey)
+                    let rawData = try await Self.downloadBytes(
+                        session: session,
+                        url: url,
+                        sourceKey: sourceKey,
+                        headers: headers
+                    )
+                    return try await Self.decodeTransformAndPrepare(
                         rawData: rawData,
                         decrypt: decrypt,
                         unscrambleSegments: unscrambleSegments
                     )
-                    // Persist final transformed PNG/JPEG to disk cache
-                    if let outData = (unscrambleSegments > 1 ? decoded.pngData() : decoded.jpegData(compressionQuality: 0.92)) ?? decoded.pngData() {
-                        try? outData.write(to: diskFile, options: .atomic)
-                    }
-                    return decoded
                 } catch {
                     lastError = error
                 }
             }
             throw lastError
         }
-
-        inFlight[cacheId] = task
-        defer { inFlight.removeValue(forKey: cacheId) }
-
-        let finalImage = try await task.value
-        let cost = Int(finalImage.size.width * finalImage.size.height * 4)
-        memoryCache.setObject(finalImage, forKey: cacheId as NSString, cost: cost)
-        return finalImage
     }
 
-    private func downloadBytes(url: URL, sourceKey: String, headers: [String: String]) async throws -> Data {
+    private static func downloadBytes(
+        session: URLSession,
+        url: URL,
+        sourceKey: String,
+        headers: [String: String]
+    ) async throws -> Data {
         var req = URLRequest(url: url, timeoutInterval: 22)
+        req.httpShouldHandleCookies = false
         let ua = await ParkNetwork.shared.effectiveUserAgent(for: sourceKey)
         var hasUA = false
         var hasCookie = false
@@ -144,14 +209,47 @@ actor ParkImageLoader {
 
     // MARK: - AES-CBC Image Decryption & JMComic Horizontal Strip Reassembly
 
-    nonisolated static func decodeAndTransform(
+    /// Decodes, optionally decrypts / unscrambles, prepares for GPU display off-actor, and produces
+    /// compact disk bytes (original bytes when untransformed; JPEG 0.88 for unscrambled strips instead of lossless PNG).
+    static func decodeTransformAndPrepare(
+        rawData: Data,
+        decrypt: ParkImageDecryptSpec?,
+        unscrambleSegments: Int
+    ) async throws -> SharedImageDiskCache.LoadedImage {
+        var baseImage: UIImage? = UIImage(data: rawData)
+        var persistableData: Data = rawData
+
+        // Matches `remote_image.rs`: if rawData is already a valid plaintext image, keep it; else decrypt via AES-CBC.
+        if baseImage == nil,
+           let decrypt,
+           decrypt.type.lowercased() == "aes-cbc" {
+            let decrypted = try ParkCrypto.aesCbcDecryptBytes(data: rawData, key: decrypt.key, iv: decrypt.iv)
+            baseImage = UIImage(data: decrypted)
+            persistableData = decrypted
+        }
+
+        guard let unwrapped = baseImage else {
+            throw ParkPluginError(code: "PARSE", message: "无法解码图片格式")
+        }
+
+        if unscrambleSegments > 1 {
+            let restored = try unscrambleStrips(unwrapped, segments: unscrambleSegments)
+            let compressedDiskData = restored.jpegData(compressionQuality: 0.88) ?? restored.pngData()
+            let prepared = await restored.byPreparingForDisplay() ?? restored
+            return SharedImageDiskCache.LoadedImage(image: prepared, diskData: compressedDiskData)
+        }
+
+        let prepared = await unwrapped.byPreparingForDisplay() ?? unwrapped
+        return SharedImageDiskCache.LoadedImage(image: prepared, diskData: persistableData)
+    }
+
+    static func decodeAndTransform(
         rawData: Data,
         decrypt: ParkImageDecryptSpec?,
         unscrambleSegments: Int
     ) throws -> UIImage {
         var baseImage: UIImage? = UIImage(data: rawData)
 
-        // Matches `remote_image.rs`: if rawData is already valid plaintext image, keep it; else decrypt via AES-CBC
         if baseImage == nil,
            let decrypt,
            decrypt.type.lowercased() == "aes-cbc" {
@@ -171,7 +269,7 @@ actor ParkImageLoader {
 
     /// Reassembles an image cut into `segments` reversed horizontal strips (JMComic `unscramble-strips`).
     /// Exact port of `native/park-media/src/images.rs` lines 125-137.
-    nonisolated static func unscrambleStrips(_ image: UIImage, segments: Int) throws -> UIImage {
+    static func unscrambleStrips(_ image: UIImage, segments: Int) throws -> UIImage {
         guard segments > 1 else { return image }
         let normalized = normalizeOrientation(image)
         guard let cg = normalized.cgImage else { return image }
@@ -200,7 +298,7 @@ actor ParkImageLoader {
         }
     }
 
-    nonisolated private static func normalizeOrientation(_ image: UIImage) -> UIImage {
+    private static func normalizeOrientation(_ image: UIImage) -> UIImage {
         if image.imageOrientation == .up, let cg = image.cgImage {
             return UIImage(cgImage: cg, scale: 1.0, orientation: .up)
         }
@@ -215,7 +313,7 @@ actor ParkImageLoader {
         }
     }
 
-    nonisolated private static func cacheIdentifier(
+    static func cacheIdentifier(
         urlString: String,
         sourceKey: String,
         decrypt: ParkImageDecryptSpec?,
@@ -223,7 +321,7 @@ actor ParkImageLoader {
     ) -> String {
         let decPart = decrypt.map { "\($0.type):\($0.key):\($0.iv)" } ?? "plain"
         let raw = "\(sourceKey)|\(urlString)|\(decPart)|seg=\(segments)"
-        return ParkCrypto.sha256Hex(raw)
+        return SharedImageDiskCache.sha256Hex(raw)
     }
 }
 
@@ -286,6 +384,16 @@ struct ParkRemoteImageView: View {
         .task(id: "\(urlString)|\(unscrambleSegments)|\(retrySeed)") {
             guard !urlString.isEmpty else {
                 failed = true
+                return
+            }
+            if let cached = ParkImageLoader.shared.cachedImage(
+                urlString: urlString,
+                sourceKey: sourceKey,
+                decrypt: decrypt,
+                unscrambleSegments: unscrambleSegments
+            ) {
+                uiImage = cached
+                failed = false
                 return
             }
             failed = false

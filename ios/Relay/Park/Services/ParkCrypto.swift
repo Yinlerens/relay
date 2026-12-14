@@ -3,7 +3,7 @@ import CryptoKit
 import Foundation
 import Security
 
-enum ParkCryptoError: LocalizedError {
+enum ParkCryptoError: LocalizedError, Equatable, Sendable {
     case invalidArguments(String)
     case unsupportedOperation(String)
     case cryptoFailed(String)
@@ -16,9 +16,29 @@ enum ParkCryptoError: LocalizedError {
     }
 }
 
+/// Strongly typed `Sendable` return payload for off-main-thread `ParkCrypto.executeTyped` calls.
+enum ParkCryptoResult: Sendable, Equatable {
+    case string(String)
+    case stringArray([String])
+    case intArray([Int])
+
+    var jsValue: Any {
+        switch self {
+        case .string(let value): return value
+        case .stringArray(let values): return values
+        case .intArray(let values): return values
+        }
+    }
+}
+
 enum ParkCrypto {
     /// Entry point for `Park.__native.crypto(op, args)` inside `park_runtime.js`.
     static func execute(op: String, args: [String: Any]) throws -> Any {
+        try executeTyped(op: op, args: args).jsValue
+    }
+
+    /// `Sendable`-friendly typed entry point safe to invoke inside detached background tasks.
+    static func executeTyped(op: String, args: [String: Any]) throws -> ParkCryptoResult {
         switch op {
         case "randomBytes":
             guard let length = ParkJSON.int(args["length"]), (1...65536).contains(length) else {
@@ -29,7 +49,7 @@ enum ParkCrypto {
             guard status == errSecSuccess else {
                 throw ParkCryptoError.cryptoFailed("系统随机数生成失败")
             }
-            return bytes.map { Int($0) }
+            return .intArray(bytes.map { Int($0) })
 
         case "digestBytes":
             guard let alg = ParkJSON.string(args["algorithm"]),
@@ -48,48 +68,48 @@ enum ParkCrypto {
             let data = Data(buffer)
             switch alg.lowercased() {
             case "sha1":
-                return Array(Insecure.SHA1.hash(data: data)).map { Int($0) }
+                return .intArray(Array(Insecure.SHA1.hash(data: data)).map { Int($0) })
             case "sha256":
-                return Array(SHA256.hash(data: data)).map { Int($0) }
+                return .intArray(Array(SHA256.hash(data: data)).map { Int($0) })
             default:
                 throw ParkCryptoError.invalidArguments("不支持的摘要算法 \(alg)")
             }
 
         case "md5Hex":
             if let batch = args["text"] as? [Any] {
-                return batch.map { item in
+                return .stringArray(batch.map { item in
                     md5Hex(ParkJSON.string(item) ?? "")
-                }
+                })
             }
             let text = ParkJSON.string(args["text"]) ?? ""
-            return md5Hex(text)
+            return .string(md5Hex(text))
 
         case "sha256Hex":
             let text = ParkJSON.string(args["text"]) ?? ""
-            return sha256Hex(text)
+            return .string(sha256Hex(text))
 
         case "hmacSha256Hex":
             guard let key = ParkJSON.string(args["key"]),
                   let text = ParkJSON.string(args["text"]) else {
                 throw ParkCryptoError.invalidArguments("HMAC-SHA256 参数无效")
             }
-            return hmacSha256Hex(key: key, text: text)
+            return .string(hmacSha256Hex(key: key, text: text))
 
         case "aesEcbDecrypt":
             guard let b64 = ParkJSON.string(args["base64"]),
                   let key = ParkJSON.string(args["key"]) else {
                 throw ParkCryptoError.invalidArguments("AES-ECB 参数无效")
             }
-            return try aesEcbDecrypt(base64: b64, key: key)
+            return .string(try aesEcbDecrypt(base64: b64, key: key))
 
         case "aesGcmEncrypt":
-            return try aesGcm(encrypt: true, args: args)
+            return .intArray(try aesGcm(encrypt: true, args: args))
 
         case "aesGcmDecrypt":
-            return try aesGcm(encrypt: false, args: args)
+            return .intArray(try aesGcm(encrypt: false, args: args))
 
         case "uuid":
-            return UUID().uuidString.lowercased()
+            return .string(UUID().uuidString.lowercased())
 
         default:
             throw ParkCryptoError.unsupportedOperation("不支持的加密操作: \(op)")
@@ -156,22 +176,33 @@ enum ParkCrypto {
             throw ParkCryptoError.cryptoFailed("AES-ECB 解密失败 (\(status))")
         }
 
-        var plain = Array(outBuffer.prefix(outMoved))
-        if let last = plain.last {
-            let pad = Int(last)
-            if pad >= 1 && pad <= 16 && plain.count >= pad {
-                let tail = plain.suffix(pad)
-                if tail.allSatisfy({ $0 == last }) {
-                    plain.removeLast(pad)
-                }
-            } else if last == 0 {
-                while plain.last == 0 { plain.removeLast() }
-            }
-        }
-        if let utf8 = String(bytes: plain, encoding: .utf8) {
+        let rawPlain = Array(outBuffer.prefix(outMoved))
+        let unpadded = try stripPKCS7Padding(rawPlain, blockSize: kCCBlockSizeAES128)
+        if let utf8 = String(bytes: unpadded, encoding: .utf8) {
             return utf8
         }
-        return String(decoding: plain, as: UTF8.self)
+        return String(decoding: unpadded, as: UTF8.self)
+    }
+
+    /// Strictly validates and removes PKCS#7 padding in constant time across all trailing `padLen` bytes.
+    /// Rejects zero padding, out-of-range padding lengths, and partial/malformed padding instead of heuristically truncating.
+    static func stripPKCS7Padding(_ bytes: [UInt8], blockSize: Int = kCCBlockSizeAES128) throws -> [UInt8] {
+        guard blockSize > 0, !bytes.isEmpty, bytes.count % blockSize == 0 else {
+            throw ParkCryptoError.cryptoFailed("AES-ECB PKCS7 明文块长度无效")
+        }
+        let padLen = Int(bytes[bytes.count - 1])
+        guard padLen >= 1, padLen <= blockSize, bytes.count >= padLen else {
+            throw ParkCryptoError.cryptoFailed("AES-ECB PKCS7 填充长度无效")
+        }
+        let padByte = UInt8(padLen)
+        var mismatch: UInt8 = 0
+        for idx in (bytes.count - padLen)..<bytes.count {
+            mismatch |= bytes[idx] ^ padByte
+        }
+        guard mismatch == 0 else {
+            throw ParkCryptoError.cryptoFailed("AES-ECB PKCS7 填充校验失败")
+        }
+        return Array(bytes.dropLast(padLen))
     }
 
     /// AES-CBC with PKCS#7 padding used by `imageDecrypt` (`feed51cg`, `drama91`, `huangdou`, etc.).
