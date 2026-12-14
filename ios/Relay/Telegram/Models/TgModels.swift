@@ -1,15 +1,6 @@
 import Foundation
 import SwiftUI
 
-private extension KeyedDecodingContainer {
-    func flexOptionalInt(_ key: Key) -> Int? {
-        if let i = try? decodeIfPresent(Int.self, forKey: key) { return i }
-        if let d = try? decodeIfPresent(Double.self, forKey: key) { return Int(d) }
-        if let s = try? decodeIfPresent(String.self, forKey: key), let i = Int(s) { return i }
-        return nil
-    }
-}
-
 // MARK: - Auth & Engine Status
 
 struct TgUserSummary: Codable, Hashable, Sendable, Identifiable {
