@@ -1,7 +1,203 @@
+import Foundation
+import os
+import UIKit
 import XCTest
 @testable import Relay
 
+// MARK: - Swift 6 Sendable URLProtocol Test Double
+
+private final class TgMockURLProtocol: URLProtocol {
+    typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+
+    private static let handlerLock = OSAllocatedUnfairLock<Handler?>(initialState: nil)
+    private let stoppedLock = OSAllocatedUnfairLock(initialState: false)
+
+    static func setHandler(_ handler: Handler?) {
+        handlerLock.withLock { $0 = handler }
+    }
+
+    static func makeSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [TgMockURLProtocol.self]
+        return URLSession(configuration: config)
+    }
+
+    static func readBody(from request: URLRequest) -> Data {
+        if let body = request.httpBody {
+            return body
+        }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let count = stream.read(&buffer, maxLength: buffer.count)
+            if count <= 0 { break }
+            data.append(buffer, count: count)
+        }
+        return data
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let handler = Self.handlerLock.withLock({ $0 }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        do {
+            let (response, data) = try handler(request)
+            guard !stoppedLock.withLock({ $0 }) else { return }
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+        } catch {
+            guard !stoppedLock.withLock({ $0 }) else { return }
+            client?.urlProtocol(self, didFailWithError: error)
+        }
+    }
+
+    override func stopLoading() {
+        stoppedLock.withLock { $0 = true }
+    }
+}
+
+private final class TgAsyncSignal: Sendable {
+    private struct State: Sendable {
+        var signaled = false
+        var continuation: CheckedContinuation<Void, Never>?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func signal() {
+        let cont = state.withLock { st -> CheckedContinuation<Void, Never>? in
+            st.signaled = true
+            let current = st.continuation
+            st.continuation = nil
+            return current
+        }
+        cont?.resume()
+    }
+
+    func wait() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let immediate = state.withLock { st -> Bool in
+                if st.signaled { return true }
+                st.continuation = cont
+                return false
+            }
+            if immediate {
+                cont.resume()
+            }
+        }
+    }
+}
+
+// MARK: - Telegram Module Unit Tests
+
 final class TgTests: XCTestCase {
+    override func tearDown() {
+        TgMockURLProtocol.setHandler(nil)
+        super.tearDown()
+    }
+
+    // MARK: - Helpers
+
+    private func makeIsolatedDefaults() -> (UserDefaults, String) {
+        let suite = "com.makima.relay.tg.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        return (defaults, suite)
+    }
+
+    private func makeMessage(
+        id: Int,
+        chatId: Int = -1001,
+        topicId: Int? = nil,
+        groupedId: String? = nil,
+        isOutgoing: Bool = false,
+        isService: Bool = false,
+        text: String = "msg",
+        dateMs: Double = 1_765_700_000_000.0,
+        media: TgMediaInfo? = nil
+    ) -> TgMessageSummary {
+        TgMessageSummary(
+            id: id,
+            chatId: chatId,
+            topicId: topicId,
+            groupedId: groupedId,
+            isOutgoing: isOutgoing,
+            isChannelPost: false,
+            isService: isService,
+            serviceText: isService ? "置顶了一条消息" : nil,
+            isPinned: false,
+            isEdited: false,
+            isContentProtected: false,
+            date: dateMs + Double(id * 1000),
+            views: nil,
+            forwards: nil,
+            senderId: isOutgoing ? 1 : 2,
+            senderName: isOutgoing ? "我" : "群友",
+            senderRank: nil,
+            senderAvatarUrl: nil,
+            forwardFromName: nil,
+            text: text,
+            entities: [],
+            replyTo: nil,
+            media: media,
+            inlineButtons: [],
+            reactions: [],
+            commentsCount: nil,
+            canGetComments: false
+        )
+    }
+
+    private func makeDialog(
+        chatId: Int,
+        title: String = "测试群",
+        isPinned: Bool = false,
+        unreadCount: Int = 0,
+        lastReadIngoingId: Int = 0,
+        lastMessage: TgMessageSummary? = nil
+    ) -> TgDialogSummary {
+        TgDialogSummary(
+            chatId: chatId,
+            peerType: "supergroup",
+            title: title,
+            username: nil,
+            avatarUrl: nil,
+            isSelf: false,
+            isPinned: isPinned,
+            isMuted: false,
+            isArchived: false,
+            isForum: false,
+            isVerified: false,
+            memberCount: 100,
+            unreadCount: unreadCount,
+            unreadMentionsCount: 0,
+            lastReadIngoingId: lastReadIngoingId,
+            lastReadOutgoingId: 0,
+            draftText: nil,
+            folderIds: [],
+            lastMessage: lastMessage,
+            updatedAt: lastMessage?.date ?? 1_765_700_000_000.0
+        )
+    }
+
+    private func makeTestPNGData() throws -> Data {
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 12, height: 12))
+        let img = renderer.image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 12, height: 12))
+        }
+        return try XCTUnwrap(img.pngData())
+    }
+
+    // MARK: - Home Tabs & Timeline Grouping
+
     func testHomeSectionHasFiveTabsIncludingTgMergedGamesAndSearch() {
         XCTAssertEqual(HomeSection.allCases, [.agent, .tavern, .tg, .games, .search])
         XCTAssertEqual(HomeSection.tg.title, "TG")
@@ -11,12 +207,11 @@ final class TgTests: XCTestCase {
     }
 
     func testTgTimelineGrouperMergesAlbumsAndInsertsDateHeaders() {
-        let baseMs = 1_765_700_000_000.0
         let photoMedia = TgMediaInfo(
             kind: "photo",
             isPlayableVideo: false,
             needsRemux: false,
-            ishevc: false,
+            isHevc: false,
             isRoundVideo: false,
             hasSpoiler: false,
             fileName: nil,
@@ -39,7 +234,7 @@ final class TgTests: XCTestCase {
             kind: "document",
             isPlayableVideo: true,
             needsRemux: true,
-            ishevc: true,
+            isHevc: true,
             isRoundVideo: false,
             hasSpoiler: false,
             fileName: "episode_01_4k_hevc.mkv",
@@ -61,42 +256,10 @@ final class TgTests: XCTestCase {
 
         XCTAssertEqual(videoMedia.videoBadgeText, "42:18 · 1.64 GB · MKV")
 
-        func makeMsg(id: Int, groupedId: String?, media: TgMediaInfo?, isService: Bool = false) -> TgMessageSummary {
-            TgMessageSummary(
-                id: id,
-                chatId: -1001,
-                topicId: nil,
-                groupedId: groupedId,
-                isOutgoing: false,
-                isChannelPost: true,
-                isService: isService,
-                serviceText: isService ? "置顶了一条消息" : nil,
-                isPinned: false,
-                isEdited: false,
-                isContentProtected: true,
-                date: baseMs + Double(id * 1000),
-                views: 12500,
-                forwards: 30,
-                senderId: -1001,
-                senderName: "测试频道",
-                senderRank: nil,
-                senderAvatarUrl: nil,
-                forwardFromName: nil,
-                text: id == 1 ? "合集标题" : "",
-                entities: [],
-                replyTo: nil,
-                media: media,
-                inlineButtons: [],
-                reactions: [TgReactionCount(emoji: "🔥", count: 8, chosen: true)],
-                commentsCount: 12,
-                canGetComments: true
-            )
-        }
-
         let rows = TgChatTimelineGrouper.buildRows(from: [
-            makeMsg(id: 3, groupedId: nil, media: nil, isService: true),
-            makeMsg(id: 1, groupedId: "99001", media: photoMedia),
-            makeMsg(id: 2, groupedId: "99001", media: videoMedia),
+            makeMessage(id: 3, groupedId: nil, isService: true, text: "", media: nil),
+            makeMessage(id: 1, groupedId: "99001", text: "合集标题", media: photoMedia),
+            makeMessage(id: 2, groupedId: "99001", text: "", media: videoMedia),
         ])
 
         XCTAssertEqual(rows.count, 3)
@@ -109,15 +272,522 @@ final class TgTests: XCTestCase {
         if case .service = rows[2] {} else { XCTFail("Expected trailing service pill") }
     }
 
-    func testTgStorePlaybackResumePersistenceAndAutoClearNearEnd() async {
-        await MainActor.run {
-            let store = TgStore()
-            store.savePlaybackPosition(chatId: -10088, messageId: 501, seconds: 1420, duration: 3600)
-            XCTAssertEqual(store.savedPosition(chatId: -10088, messageId: 501), 1420, accuracy: 0.01)
+    // MARK: - isHevc / Legacy ishevc Dual Compatibility
 
-            // Watching to within last 4s clears resume marker cleanly
-            store.savePlaybackPosition(chatId: -10088, messageId: 501, seconds: 3598, duration: 3600)
-            XCTAssertEqual(store.savedPosition(chatId: -10088, messageId: 501), 0)
+    func testTgMediaInfoDecodesCanonicalIsHevcAndLegacyIshevc() throws {
+        let canonicalJSON = Data(#"{"kind":"video","isPlayableVideo":true,"needsRemux":false,"isHevc":true,"duration":125}"#.utf8)
+        let canonical = try JSONDecoder().decode(TgMediaInfo.self, from: canonicalJSON)
+        XCTAssertTrue(canonical.isHevc)
+        XCTAssertTrue(canonical.ishevc)
+        XCTAssertEqual(canonical.videoBadgeText, "02:05 · HEVC")
+
+        let legacyJSON = Data(#"{"kind":"video","isPlayableVideo":true,"needsRemux":false,"ishevc":true}"#.utf8)
+        let legacy = try JSONDecoder().decode(TgMediaInfo.self, from: legacyJSON)
+        XCTAssertTrue(legacy.isHevc)
+        XCTAssertTrue(legacy.ishevc)
+
+        let reencoded = try JSONEncoder().encode(legacy)
+        let obj = try XCTUnwrap(try JSONSerialization.jsonObject(with: reencoded) as? [String: Any])
+        XCTAssertEqual(obj["isHevc"] as? Bool, true)
+    }
+
+    // MARK: - URLComponents + URLQueryItem Encoding (&, =, + injection prevention)
+
+    func testQueryItemEncodingEscapesAmpersandEqualsAndPlus() throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://relay.example.com/sub"))
+
+        let searchURL = try XCTUnwrap(TgStore.buildSearchDialogsURL(baseURL: baseURL, query: "C++ & a=b&evil=1"))
+        let searchComps = try XCTUnwrap(URLComponents(url: searchURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(searchComps.path, "/sub/api/tg/dialogs/search")
+        XCTAssertEqual(searchComps.queryItems?.count, 1)
+        XCTAssertEqual(searchComps.queryItems?.first(where: { $0.name == "q" })?.value, "C++ & a=b&evil=1")
+        let encodedSearchQuery = try XCTUnwrap(searchComps.percentEncodedQuery)
+        XCTAssertTrue(encodedSearchQuery.contains("%2B%2B"), "Expected `+` to be encoded as %2B: \(encodedSearchQuery)")
+        XCTAssertTrue(encodedSearchQuery.contains("%26"), "Expected `&` to be encoded as %26: \(encodedSearchQuery)")
+        XCTAssertTrue(encodedSearchQuery.contains("%3D"), "Expected `=` to be encoded as %3D: \(encodedSearchQuery)")
+        XCTAssertFalse(encodedSearchQuery.contains("+"), "Raw `+` must not leak unencoded into query: \(encodedSearchQuery)")
+
+        let filteredURL = try XCTUnwrap(TgStore.buildFilteredMessagesURL(
+            baseURL: baseURL,
+            chatId: -1001,
+            filter: "videos",
+            query: "foo=bar&baz+1",
+            offsetId: 55,
+            limit: 42
+        ))
+        let filterComps = try XCTUnwrap(URLComponents(url: filteredURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(filterComps.queryItems?.first(where: { $0.name == "q" })?.value, "foo=bar&baz+1")
+        XCTAssertEqual(filterComps.queryItems?.first(where: { $0.name == "filter" })?.value, "videos")
+        XCTAssertEqual(filterComps.queryItems?.first(where: { $0.name == "offsetId" })?.value, "55")
+        XCTAssertEqual(filterComps.queryItems?.first(where: { $0.name == "limit" })?.value, "42")
+
+        let uploadURL = try XCTUnwrap(TgStore.buildUploadURL(
+            baseURL: baseURL,
+            chatId: -1001,
+            caption: "1+1=2 & replyToMsgId=999&asDocument=0",
+            replyToMsgId: 12,
+            topicId: 7,
+            asDocument: true
+        ))
+        let uploadComps = try XCTUnwrap(URLComponents(url: uploadURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(uploadComps.queryItems?.first(where: { $0.name == "caption" })?.value, "1+1=2 & replyToMsgId=999&asDocument=0")
+        XCTAssertEqual(uploadComps.queryItems?.first(where: { $0.name == "replyToMsgId" })?.value, "12")
+        XCTAssertEqual(uploadComps.queryItems?.first(where: { $0.name == "topicId" })?.value, "7")
+        XCTAssertEqual(uploadComps.queryItems?.first(where: { $0.name == "asDocument" })?.value, "1")
+        XCTAssertFalse(uploadURL.absoluteString.contains("token="))
+    }
+
+    // MARK: - Descending Shared Media Pagination (offsetId = last?.id)
+
+    func testSharedMediaPaginationUsesLastItemIdForOlderPage() {
+        let page1 = [
+            makeMessage(id: 300),
+            makeMessage(id: 200),
+            makeMessage(id: 100),
+        ]
+
+        XCTAssertNil(TgSharedMediaPagination.nextPageOffsetId(for: page1, reset: true))
+        XCTAssertEqual(TgSharedMediaPagination.nextPageOffsetId(for: page1, reset: false), 100)
+
+        let page2Incoming = [
+            makeMessage(id: 100), // duplicate boundary item
+            makeMessage(id: 95),
+            makeMessage(id: 50),
+        ]
+        let merged = TgSharedMediaPagination.mergePage(existing: page1, incoming: page2Incoming, reset: false)
+        XCTAssertEqual(merged.items.map(\.id), [300, 200, 100, 95, 50])
+        XCTAssertEqual(merged.appendedCount, 2)
+        XCTAssertEqual(TgSharedMediaPagination.nextPageOffsetId(for: merged.items, reset: false), 50)
+    }
+
+    // MARK: - hasBootstrapped Guard & Automatic Bootstrap After Pairing
+
+    @MainActor
+    func testBootstrapIfNeededDoesNotLatchWhenAPIIsNilAndBootstrapsOncePaired() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = TgStore(userDefaults: defaults, registerCacheCoordinator: false)
+        store.relayAPIProvider = { nil }
+
+        await store.bootstrapIfNeeded()
+        XCTAssertFalse(store.hasBootstrapped, "hasBootstrapped must stay false when api is nil")
+
+        let callCount = OSAllocatedUnfairLock(initialState: 0)
+        let capturedAuth = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let capturedURL = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+        TgMockURLProtocol.setHandler { req in
+            callCount.withLock { $0 += 1 }
+            capturedAuth.withLock { $0 = req.value(forHTTPHeaderField: "Authorization") }
+            capturedURL.withLock { $0 = req.url?.absoluteString }
+            let json = Data(#"""
+            {"status":{"enabled":true,"state":"ready","hasCredentials":true},"folders":[],"dialogs":[]}
+            """#.utf8)
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, json)
         }
+
+        let api = RelayAPI(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.com")),
+            token: "primary-bearer-secret",
+            session: TgMockURLProtocol.makeSession()
+        )
+        store.relayAPIProvider = { api }
+
+        await store.bootstrapIfNeeded()
+        XCTAssertTrue(store.hasBootstrapped)
+        XCTAssertEqual(store.status?.state, "ready")
+        XCTAssertEqual(capturedAuth.withLock { $0 }, "Bearer primary-bearer-secret")
+        XCTAssertFalse(capturedURL.withLock { $0 }?.contains("token=") ?? true)
+        XCTAssertEqual(callCount.withLock { $0 }, 1)
+
+        // Second bootstrap call for same server should be a no-op
+        await store.bootstrapIfNeeded()
+        XCTAssertEqual(callCount.withLock { $0 }, 1)
+    }
+
+    // MARK: - loadMessages Incremental Merge
+
+    func testMergeRefreshedMessagesPreservesScrolledUpOlderHistory() {
+        let existing = [
+            makeMessage(id: 10, text: "oldest"),
+            makeMessage(id: 20, text: "older"),
+            makeMessage(id: 30, text: "before-edit"),
+            makeMessage(id: 40, text: "latest-old"),
+        ]
+        let incoming = [
+            makeMessage(id: 30, text: "after-edit"),
+            makeMessage(id: 40, text: "latest-old"),
+            makeMessage(id: 50, text: "brand-new"),
+        ]
+
+        let merged = TgStore.mergeRefreshedMessages(existing: existing, incoming: incoming, replaceAll: false)
+        XCTAssertTrue(merged.preservedOlderHistory)
+        XCTAssertEqual(merged.messages.map(\.id), [10, 20, 30, 40, 50])
+        XCTAssertEqual(merged.messages.first(where: { $0.id == 30 })?.text, "after-edit")
+
+        // Unfetchable gap replaces cleanly instead of leaving silent holes
+        let gapped = TgStore.mergeRefreshedMessages(
+            existing: [makeMessage(id: 10), makeMessage(id: 20)],
+            incoming: [makeMessage(id: 100), makeMessage(id: 101)],
+            replaceAll: false
+        )
+        XCTAssertFalse(gapped.preservedOlderHistory)
+        XCTAssertEqual(gapped.messages.map(\.id), [100, 101])
+    }
+
+    // MARK: - upsertIncomingMessage Deduplication & Active Chat Unread Guard
+
+    @MainActor
+    func testUpsertIncomingMessageDeduplicatesAndSkipsUnreadForActiveChat() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = TgStore(userDefaults: defaults, registerCacheCoordinator: false)
+        let chatA = -10010
+        let chatB = -10020
+        store.dialogs = [
+            makeDialog(chatId: chatA, title: "Chat A", unreadCount: 0),
+            makeDialog(chatId: chatB, title: "Chat B", unreadCount: 0),
+        ]
+        store.messagesByThread[TgStore.threadKey(chatId: chatA)] = []
+
+        // First incoming message in inactive chat A -> unread becomes 1
+        let m101 = makeMessage(id: 101, chatId: chatA, isOutgoing: false, text: "hello")
+        store.upsertIncomingMessage(m101)
+        XCTAssertEqual(store.dialog(for: chatA)?.unreadCount, 1)
+        XCTAssertEqual(store.messagesByThread[TgStore.threadKey(chatId: chatA)]?.map(\.id), [101])
+
+        // Duplicate delivery of the exact same message ID -> unread stays 1, no duplicate row
+        store.upsertIncomingMessage(m101)
+        XCTAssertEqual(store.dialog(for: chatA)?.unreadCount, 1)
+        XCTAssertEqual(store.messagesByThread[TgStore.threadKey(chatId: chatA)]?.map(\.id), [101])
+
+        // Outgoing message does not increment unread
+        let m102 = makeMessage(id: 102, chatId: chatA, isOutgoing: true, text: "reply")
+        store.upsertIncomingMessage(m102)
+        XCTAssertEqual(store.dialog(for: chatA)?.unreadCount, 1)
+
+        // Open chat A as the active thread: new incoming message must NOT increment unread
+        store.setActiveThread(chatId: chatA, topicId: nil)
+        let m103 = makeMessage(id: 103, chatId: chatA, isOutgoing: false, text: "while reading")
+        store.upsertIncomingMessage(m103)
+        XCTAssertEqual(store.dialog(for: chatA)?.unreadCount, 0)
+        XCTAssertEqual(store.dialog(for: chatA)?.lastMessage?.id, 103)
+
+        // Incoming message for inactive chat B still increments unread once (and dedupes on repeat)
+        let b201 = makeMessage(id: 201, chatId: chatB, isOutgoing: false, text: "ping B")
+        store.upsertIncomingMessage(b201)
+        store.upsertIncomingMessage(b201)
+        XCTAssertEqual(store.dialog(for: chatB)?.unreadCount, 1)
+    }
+
+    // MARK: - Short-Lived Scoped Media Ticket (?sig=) Without Main Token Leakage
+
+    @MainActor
+    func testResolvedStreamURLUsesScopedSigTicketCachesRefreshesAndNeverLeaksMainToken() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = TgStore(userDefaults: defaults, registerCacheCoordinator: false)
+        let mainToken = "super-secret-relay-token"
+        let t0 = Date(timeIntervalSince1970: 1_770_000_000)
+        let expiresAtMs = (t0.timeIntervalSince1970 + 180) * 1000.0
+
+        let ticketCalls = OSAllocatedUnfairLock(initialState: 0)
+        let capturedBodies = OSAllocatedUnfairLock<[Data]>(initialState: [])
+        let capturedAuthHeaders = OSAllocatedUnfairLock<[String?]>(initialState: [])
+
+        TgMockURLProtocol.setHandler { req in
+            let idx = ticketCalls.withLock { count -> Int in
+                count += 1
+                return count
+            }
+            capturedBodies.withLock { $0.append(TgMockURLProtocol.readBody(from: req)) }
+            capturedAuthHeaders.withLock { $0.append(req.value(forHTTPHeaderField: "Authorization")) }
+
+            let sig = "scoped_hmac_sig_v\(idx)"
+            let exp = idx == 1 ? expiresAtMs : ((t0.timeIntervalSince1970 + 360) * 1000.0)
+            let payload = Data(#"{"ok":true,"sig":"\#(sig)","scope":"tg:media:-10099:777","expiresAt":\#(exp)}"#.utf8)
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, payload)
+        }
+
+        let api = RelayAPI(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.com")),
+            token: mainToken,
+            session: TgMockURLProtocol.makeSession()
+        )
+        store.relayAPIProvider = { api }
+
+        // 1. Direct stream fetches ticket & uses ?sig= without ?token=
+        let streamURL = try await store.resolvedStreamURL(chatId: -10099, messageId: 777, forceRemux: false, now: t0)
+        XCTAssertEqual(streamURL.path, "/api/tg/stream/-10099/777")
+        let streamComps = try XCTUnwrap(URLComponents(url: streamURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(streamComps.queryItems?.first(where: { $0.name == "sig" })?.value, "scoped_hmac_sig_v1")
+        XCTAssertNil(streamComps.queryItems?.first(where: { $0.name == "token" }))
+        XCTAssertFalse(streamURL.absoluteString.contains(mainToken))
+        XCTAssertEqual(capturedAuthHeaders.withLock { $0.first ?? nil }, "Bearer \(mainToken)")
+
+        // Verify exact POST /api/tg/media-ticket JSON body contract: {"chatId": "<string>", "msgId": <int>}
+        let bodyData = try XCTUnwrap(capturedBodies.withLock { $0.first })
+        let bodyObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(bodyObj["chatId"] as? String, "-10099")
+        XCTAssertEqual(bodyObj["msgId"] as? Int, 777)
+
+        // 2. Remux seek within valid ticket window reuses cached sig (no extra POST)
+        let remuxURL = try await store.resolvedStreamURL(
+            chatId: -10099,
+            messageId: 777,
+            forceRemux: true,
+            startSeconds: 42.5,
+            now: t0.addingTimeInterval(20)
+        )
+        XCTAssertEqual(ticketCalls.withLock { $0 }, 1)
+        let remuxComps = try XCTUnwrap(URLComponents(url: remuxURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(remuxComps.path, "/api/tg/remux/-10099/777")
+        XCTAssertEqual(remuxComps.queryItems?.first(where: { $0.name == "start" })?.value, "42.50")
+        XCTAssertEqual(remuxComps.queryItems?.first(where: { $0.name == "sig" })?.value, "scoped_hmac_sig_v1")
+        XCTAssertFalse(remuxURL.absoluteString.contains(mainToken))
+
+        // 3. Approaching expiresAt (within 30s refresh window) automatically mints fresh ticket
+        let refreshedURL = try await store.resolvedStreamURL(
+            chatId: -10099,
+            messageId: 777,
+            forceRemux: false,
+            now: t0.addingTimeInterval(165)
+        )
+        XCTAssertEqual(ticketCalls.withLock { $0 }, 2)
+        let refreshedComps = try XCTUnwrap(URLComponents(url: refreshedURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(refreshedComps.queryItems?.first(where: { $0.name == "sig" })?.value, "scoped_hmac_sig_v2")
+
+        // 4. Download / small-media URLRequests carry Bearer header and never ?token=
+        let dlReq = try XCTUnwrap(store.authorizedMediaDownloadRequest(chatId: -10099, messageId: 777, forceRemux: false))
+        XCTAssertEqual(dlReq.value(forHTTPHeaderField: "Authorization"), "Bearer \(mainToken)")
+        XCTAssertFalse(dlReq.url?.absoluteString.contains("token=") ?? true)
+
+        let smallReq = try XCTUnwrap(store.authorizedSmallMediaRequest(chatId: -10099, messageId: 777, thumb: true))
+        XCTAssertEqual(smallReq.value(forHTTPHeaderField: "Authorization"), "Bearer \(mainToken)")
+        XCTAssertEqual(smallReq.url?.absoluteString, "https://relay.example.com/api/tg/media/-10099/777?thumb=1")
+
+        // 5. Loopback empty-token fallback works cleanly without ?token= or ?sig=
+        let loopbackAPI = RelayAPI(
+            baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:18661")),
+            token: "",
+            session: TgMockURLProtocol.makeSession()
+        )
+        store.relayAPIProvider = { loopbackAPI }
+        let plainURL = try await store.resolvedStreamURL(chatId: -10099, messageId: 777, forceRemux: false, now: t0)
+        XCTAssertEqual(plainURL.absoluteString, "http://127.0.0.1:18661/api/tg/stream/-10099/777")
+    }
+
+    // MARK: - Playback Resume Persistence & True LRU Eviction by updatedAt
+
+    @MainActor
+    func testTgStorePlaybackResumePersistenceAndAutoClearNearEnd() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = TgStore(userDefaults: defaults, registerCacheCoordinator: false)
+        store.savePlaybackPosition(chatId: -10088, messageId: 501, seconds: 1420, duration: 3600)
+        XCTAssertEqual(store.savedPosition(chatId: -10088, messageId: 501), 1420, accuracy: 0.01)
+
+        // Watching to within last 4s clears resume marker cleanly
+        store.savePlaybackPosition(chatId: -10088, messageId: 501, seconds: 3598, duration: 3600)
+        XCTAssertEqual(store.savedPosition(chatId: -10088, messageId: 501), 0)
+    }
+
+    @MainActor
+    func testPlaybackPositionEvictsLeastRecentlyUpdatedEntry() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = TgStore(userDefaults: defaults, maxPlaybackEntries: 3, registerCacheCoordinator: false)
+        let base = Date(timeIntervalSince1970: 1_770_000_000)
+
+        store.savePlaybackPosition(chatId: 1, messageId: 1, seconds: 10, duration: 300, now: base.addingTimeInterval(100))
+        store.savePlaybackPosition(chatId: 1, messageId: 2, seconds: 20, duration: 300, now: base.addingTimeInterval(200))
+        store.savePlaybackPosition(chatId: 1, messageId: 3, seconds: 30, duration: 300, now: base.addingTimeInterval(300))
+
+        // Refresh entry (1,1) so entry (1,2) becomes the oldest by updatedAt
+        store.savePlaybackPosition(chatId: 1, messageId: 1, seconds: 45, duration: 300, now: base.addingTimeInterval(400))
+
+        // Adding a 4th entry must evict (1,2) deterministically
+        store.savePlaybackPosition(chatId: 1, messageId: 4, seconds: 50, duration: 300, now: base.addingTimeInterval(500))
+
+        XCTAssertEqual(store.playbackPositions.count, 3)
+        XCTAssertEqual(store.savedPosition(chatId: 1, messageId: 2), 0, "Oldest entry by updatedAt should be evicted")
+        XCTAssertEqual(store.savedPosition(chatId: 1, messageId: 1), 45, accuracy: 0.01)
+        XCTAssertEqual(store.savedPosition(chatId: 1, messageId: 3), 30, accuracy: 0.01)
+        XCTAssertEqual(store.savedPosition(chatId: 1, messageId: 4), 50, accuracy: 0.01)
+    }
+
+    // MARK: - TgImageCache Bearer Auth & clear() Generation Write-Back Guard
+
+    func testTgImageCacheUsesBearerHeaderAndClearPreventsStaleWriteBack() async throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TgImageCacheTests-\(UUID().uuidString)", isDirectory: true)
+        let imgDir = tmpRoot.appendingPathComponent("images", isDirectory: true)
+        let fileDir = tmpRoot.appendingPathComponent("files", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let diskCache = SharedImageDiskCache(
+            directoryName: "unused",
+            customDirectory: imgDir,
+            memoryCountLimit: 32,
+            memoryCostLimit: 16 * 1024 * 1024,
+            diskByteLimit: 1024 * 1024
+        )
+        let fileCache = TgMediaFileCache(customDirectory: fileDir, diskByteLimit: 1024 * 1024)
+        let imageCache = TgImageCache(diskCache: diskCache, fileCache: fileCache)
+
+        let pngData = try makeTestPNGData()
+        let started = TgAsyncSignal()
+        let releaseGate = DispatchSemaphore(value: 0)
+        let capturedHeader = OSAllocatedUnfairLock<String?>(initialState: nil)
+        let capturedURL = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+        TgMockURLProtocol.setHandler { req in
+            capturedHeader.withLock { $0 = req.value(forHTTPHeaderField: "Authorization") }
+            capturedURL.withLock { $0 = req.url?.absoluteString }
+            started.signal()
+            _ = releaseGate.wait(timeout: .now() + 5)
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
+            return (resp, pngData)
+        }
+
+        let api = RelayAPI(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.com")),
+            token: "img-secret-tok",
+            session: TgMockURLProtocol.makeSession()
+        )
+
+        let fetchTask = Task {
+            await imageCache.image(relativePath: "/api/tg/media/-1001/9?thumb=1", api: api)
+        }
+
+        await started.wait()
+        // Trigger logout / clear while the fetch is still in flight
+        await imageCache.clear()
+        releaseGate.signal()
+        _ = await fetchTask.value
+
+        XCTAssertEqual(capturedHeader.withLock { $0 }, "Bearer img-secret-tok")
+        XCTAssertFalse(capturedURL.withLock { $0 }?.contains("token=") ?? true)
+        XCTAssertNil(imageCache.cachedImage(relativePath: "/api/tg/media/-1001/9?thumb=1", api: api))
+        let diskBytes = await imageCache.diskUsageBytes()
+        XCTAssertEqual(diskBytes, 0, "Stale in-flight image must not be written back after clear()")
+    }
+
+    // MARK: - TgMediaFileCache Disk Quota LRU Eviction
+
+    func testTgMediaFileCacheEnforcesDiskQuotaLRU() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TgMediaFileCacheTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fileCache = TgMediaFileCache(
+            customDirectory: tmpDir,
+            diskByteLimit: 2048,
+            pruneTargetRatio: 0.50
+        )
+
+        let payload = Data(repeating: 0xAB, count: 1000)
+        let f1 = try await fileCache.storeFile(data: payload, forKey: "old-video", fileExtension: "mp4")
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -300)],
+            ofItemAtPath: f1.path
+        )
+        let f2 = try await fileCache.storeFile(data: payload, forKey: "mid-video", fileExtension: "mp4")
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -100)],
+            ofItemAtPath: f2.path
+        )
+        let f3 = try await fileCache.storeFile(data: payload, forKey: "new-video", fileExtension: "mp4")
+
+        let usage = await fileCache.diskUsageBytes()
+        XCTAssertLessThanOrEqual(usage, 2048)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: f1.path), "Oldest file should be evicted by LRU quota")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: f3.path), "Newest file should remain cached")
+    }
+
+    func testTgMediaFileCacheClearCancelsInFlightDownloadAndLeavesEmptyDisk() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TgMediaFileCancelTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fileCache = TgMediaFileCache(customDirectory: tmpDir, diskByteLimit: 1024 * 1024)
+        let started = TgAsyncSignal()
+        let releaseGate = DispatchSemaphore(value: 0)
+        let payload = Data(repeating: 0x33, count: 4096)
+
+        TgMockURLProtocol.setHandler { req in
+            started.signal()
+            _ = releaseGate.wait(timeout: .now() + 5)
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "video/mp4"])!
+            return (resp, payload)
+        }
+
+        let session = TgMockURLProtocol.makeSession()
+        var req = URLRequest(url: try XCTUnwrap(URL(string: "https://relay.example.com/api/tg/stream/-1001/88")))
+        req.setValue("Bearer dl-secret", forHTTPHeaderField: "Authorization")
+
+        let dlTask = Task<URL, Error> {
+            try await fileCache.downloadTemporaryMedia(
+                request: req,
+                session: session,
+                expectedBytes: Double(payload.count),
+                fileExtension: "mp4"
+            )
+        }
+
+        await started.wait()
+        await fileCache.clear()
+        releaseGate.signal()
+
+        do {
+            let unexpectedURL = try await dlTask.value
+            try? FileManager.default.removeItem(at: unexpectedURL)
+            XCTFail("Expected in-flight download to be cancelled on clear()")
+        } catch {
+            // Expected cancellation (CancellationError or URLError.cancelled)
+        }
+
+        let activeCount = await fileCache.activeDownloadCount()
+        let usage = await fileCache.diskUsageBytes()
+        XCTAssertEqual(activeCount, 0)
+        XCTAssertEqual(usage, 0)
+    }
+
+    // MARK: - Streaming Multipart Upload File Assembly (Anti-OOM + Header Sanitization)
+
+    func testAssembleMultipartTempFileStreamsPayloadAndSanitizesHeaders() async throws {
+        let sourceURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tg_src_\(UUID().uuidString).mp4")
+        let payload = Data(repeating: 0x5A, count: 600 * 1024) // > 1 chunk (512 KB) to exercise multi-chunk streaming
+        try payload.write(to: sourceURL)
+        defer { try? FileManager.default.removeItem(at: sourceURL) }
+
+        let boundary = "RelayTgTestBoundary"
+        let assembled = try await TgStore.assembleMultipartTempFile(
+            sourceFileURL: sourceURL,
+            boundary: boundary,
+            fileName: "clip\"\r\nX-Injected: yes.mp4",
+            mimeType: "video/mp4\r\nX-Evil: 1"
+        )
+        defer { try? FileManager.default.removeItem(at: assembled.tempURL) }
+
+        let data = try Data(contentsOf: assembled.tempURL)
+        XCTAssertEqual(Int64(data.count), assembled.contentLength)
+        let prefixText = String(decoding: data.prefix(256), as: UTF8.self)
+        XCTAssertTrue(prefixText.contains("--\(boundary)\r\n"))
+        XCTAssertTrue(prefixText.contains("filename=\"clip_X-Injected: yes.mp4\""))
+        XCTAssertTrue(prefixText.contains("Content-Type: application/octet-stream\r\n\r\n"))
+        XCTAssertFalse(prefixText.contains("X-Evil"))
+
+        let suffixText = String(decoding: data.suffix(64), as: UTF8.self)
+        XCTAssertTrue(suffixText.hasSuffix("\r\n--\(boundary)--\r\n"))
+        XCTAssertTrue(data.range(of: payload) != nil)
     }
 }

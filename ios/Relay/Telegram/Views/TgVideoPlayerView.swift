@@ -1,70 +1,28 @@
 import AVFoundation
 import AVKit
+import Observation
 import Photos
 import SwiftUI
 import UIKit
 
-/// Global runtime flag consulted by `RelayAppDelegate` so only the fullscreen TG video player unlocks iPhone landscape.
-@MainActor
-enum TgOrientationLock {
-    static var allowLandscape = false
-
-    static func unlockForPlayer() {
-        allowLandscape = true
-        notifySystemRotation()
-    }
-
-    static func restorePortrait() {
-        allowLandscape = false
-        requestOrientation(.portrait)
-        notifySystemRotation()
-    }
-
-    static func toggleLandscape() {
-        guard let scene = activeWindowScene() else { return }
-        let isLandscape = scene.interfaceOrientation.isLandscape
-        requestOrientation(isLandscape ? .portrait : .landscapeRight)
-    }
-
-    static func requestOrientation(_ mask: UIInterfaceOrientationMask) {
-        guard let scene = activeWindowScene() else { return }
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
-    }
-
-    private static func notifySystemRotation() {
-        guard let scene = activeWindowScene() else { return }
-        for window in scene.windows {
-            window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
-        }
-    }
-
-    private static func activeWindowScene() -> UIWindowScene? {
-        UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }
-            ?? UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-    }
-}
-
-// MARK: - Bare Metal AVPlayerLayer Host + Native PiP Controller
-
-final class TgPlayerLayerUIView: UIView {
-    override static var layerClass: AnyClass { AVPlayerLayer.self }
-    var playerLayer: AVPlayerLayer { layer as! AVPlayerLayer }
-}
+// MARK: - Player Coordinator + Native PiP Controller
 
 @MainActor
 final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDelegate {
     let player = AVPlayer()
     var pipController: AVPictureInPictureController?
+    var desiredRate: Float = 1.0
+    private(set) var isPiPActive = false
+
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
-    private var bufferObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
 
     var onTimeUpdate: ((Double, Double, Double) -> Void)?
     var onBufferingChanged: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
+    var onPiPStopped: (() -> Void)?
+    var onRestoreFromPiP: (() -> Void)?
 
     override init() {
         super.init()
@@ -87,12 +45,13 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
         }
     }
 
-    func load(url: URL, initialSeekSeconds: Double, isDirectRange: Bool) {
+    func load(url: URL, initialSeekSeconds: Double, isDirectRange: Bool, playbackRate: Float) {
+        desiredRate = playbackRate
         cleanupItemObservers()
 
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
-        // Buffer 30s smoothly on phone side while 140 server maintains +32MB 8-connection sliding window
+        // Buffer 30s smoothly on device while Relay server maintains a multi-connection sliding window
         item.preferredForwardBufferDuration = 30
         player.replaceCurrentItem(with: item)
 
@@ -105,9 +64,15 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
                 case .readyToPlay:
                     if isDirectRange && initialSeekSeconds > 1.5 {
                         let target = CMTime(seconds: initialSeekSeconds, preferredTimescale: 600)
-                        self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+                        self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                            Task { @MainActor in
+                                guard let self else { return }
+                                self.player.playImmediately(atRate: self.desiredRate)
+                            }
+                        }
+                    } else {
+                        self.player.playImmediately(atRate: self.desiredRate)
                     }
-                    self.player.play()
                 case .failed:
                     self.onError?(errText ?? "视频流加载失败")
                 default:
@@ -131,8 +96,8 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
                 let durRaw = currentItem.duration.seconds
                 let dur = (durRaw.isFinite && durRaw > 0) ? durRaw : 0
                 var bufferedEnd: Double = 0
-                if let firstRange = currentItem.loadedTimeRanges.last?.timeRangeValue {
-                    let end = CMTimeGetSeconds(firstRange.start) + CMTimeGetSeconds(firstRange.duration)
+                if let lastRange = currentItem.loadedTimeRanges.last?.timeRangeValue {
+                    let end = CMTimeGetSeconds(lastRange.start) + CMTimeGetSeconds(lastRange.duration)
                     if end.isFinite { bufferedEnd = end }
                 }
                 self.onTimeUpdate?(cur, dur, bufferedEnd)
@@ -152,8 +117,6 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
     func cleanupItemObservers() {
         statusObservation?.invalidate()
         statusObservation = nil
-        bufferObservation?.invalidate()
-        bufferObservation = nil
         timeControlObservation?.invalidate()
         timeControlObservation = nil
         if let timeObserver {
@@ -167,22 +130,52 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
+
+    // MARK: - AVPictureInPictureControllerDelegate
+
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) {
+        MainActor.assumeIsolated {
+            self.isPiPActive = true
+        }
+    }
+
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(
+        _ pictureInPictureController: AVPictureInPictureController
+    ) {
+        MainActor.assumeIsolated {
+            self.isPiPActive = false
+            self.onPiPStopped?()
+        }
+    }
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error
+    ) {
+        MainActor.assumeIsolated {
+            self.isPiPActive = false
+        }
+    }
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        MainActor.assumeIsolated {
+            self.onRestoreFromPiP?()
+        }
+        completionHandler(true)
+    }
 }
 
-private struct TgPlayerSurfaceRepresentable: UIViewRepresentable {
-    let coordinator: TgVideoPlayerCoordinator
-    let fillScreen: Bool
-
-    func makeUIView(context: Context) -> TgPlayerLayerUIView {
-        let view = TgPlayerLayerUIView()
-        view.backgroundColor = .black
-        coordinator.attachLayer(view.playerLayer)
-        return view
-    }
-
-    func updateUIView(_ uiView: TgPlayerLayerUIView, context: Context) {
-        uiView.playerLayer.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
-    }
+/// Sendable `@MainActor` progress holder so background download progress updates cleanly under Swift 6.
+@MainActor
+@Observable
+private final class TgVideoDownloadState {
+    var isDownloading = false
+    var progress: Double = 0
 }
 
 // MARK: - Silky-Smooth Fullscreen Telegram Hardware Player
@@ -194,10 +187,16 @@ struct TgVideoPlayerView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var coordinator = TgVideoPlayerCoordinator()
+    @State private var downloadState = TgVideoDownloadState()
+
     @State private var isPlaying = true
     @State private var isBuffering = true
     @State private var showControls = true
     @State private var fillScreen = false
+    @State private var isViewVisible = false
+
+    /// Dynamically tracks whether the active stream is using FFmpeg remux (including mid-playback fallback).
+    @State private var usingRemux = false
 
     @State private var currentTime: Double = 0
     @State private var knownDuration: Double = 0
@@ -213,9 +212,10 @@ struct TgVideoPlayerView: View {
     @State private var isHoldFastForwarding = false
     @State private var errorMessage: String? = nil
 
-    @State private var isDownloadingToPhotos = false
-    @State private var downloadProgress: Double = 0
     @State private var controlsHideTask: Task<Void, Never>? = nil
+    @State private var streamLoadTask: Task<Void, Never>? = nil
+    @State private var streamGeneration: UInt64 = 0
+    @State private var downloadTask: Task<Void, Never>? = nil
 
     private var effectiveDuration: Double {
         max(knownDuration, target.media.duration ?? 0)
@@ -224,57 +224,63 @@ struct TgVideoPlayerView: View {
     private var displayedCurrentTime: Double {
         if isScrubbing { return scrubTarget }
         if let preview = gestureSeekPreview { return preview }
-        return target.media.needsRemux ? (remuxBaseOffset + currentTime) : currentTime
+        return usingRemux ? (remuxBaseOffset + currentTime) : currentTime
     }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            TgPlayerSurfaceRepresentable(coordinator: coordinator, fillScreen: fillScreen)
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture(count: 2) {
-                    togglePlayPause()
+            RelayPlayerLayerView(
+                player: coordinator.player,
+                videoGravity: fillScreen ? .resizeAspectFill : .resizeAspect,
+                onLayerReady: { layer in
+                    coordinator.attachLayer(layer)
                 }
-                .onTapGesture(count: 1) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showControls.toggle()
-                    }
-                    scheduleAutoHideControls()
+            )
+            .ignoresSafeArea()
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                togglePlayPause()
+            }
+            .onTapGesture(count: 1) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showControls.toggle()
                 }
-                .onLongPressGesture(minimumDuration: 0.32, pressing: { pressing in
-                    if pressing {
-                        if !isHoldFastForwarding && isPlaying {
-                            isHoldFastForwarding = true
-                            Haptics.selection()
-                            coordinator.player.rate = 2.0
-                        }
-                    } else if isHoldFastForwarding {
-                        isHoldFastForwarding = false
-                        if isPlaying {
-                            coordinator.player.rate = selectedRate
+                scheduleAutoHideControls()
+            }
+            .onLongPressGesture(minimumDuration: 0.32, pressing: { pressing in
+                if pressing {
+                    if !isHoldFastForwarding && isPlaying {
+                        isHoldFastForwarding = true
+                        Haptics.selection()
+                        coordinator.player.rate = 2.0
+                    }
+                } else if isHoldFastForwarding {
+                    isHoldFastForwarding = false
+                    if isPlaying {
+                        coordinator.player.rate = selectedRate
+                    }
+                }
+            }, perform: {})
+            .gesture(
+                DragGesture(minimumDistance: 24)
+                    .onChanged { value in
+                        guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                        let dur = max(effectiveDuration, 60)
+                        let delta = Double(value.translation.width / 320.0) * min(180.0, dur * 0.25)
+                        let base = usingRemux ? (remuxBaseOffset + currentTime) : currentTime
+                        gestureSeekPreview = min(max(0, base + delta), dur)
+                    }
+                    .onEnded { value in
+                        if let dest = gestureSeekPreview {
+                            gestureSeekPreview = nil
+                            seek(to: dest)
+                        } else if value.translation.height > 110 && abs(value.translation.width) < 60 {
+                            closePlayer()
                         }
                     }
-                }, perform: {})
-                .gesture(
-                    DragGesture(minimumDistance: 24)
-                        .onChanged { value in
-                            guard abs(value.translation.width) > abs(value.translation.height) else { return }
-                            let dur = max(effectiveDuration, 60)
-                            let delta = Double(value.translation.width / 320.0) * min(180.0, dur * 0.25)
-                            let base = target.media.needsRemux ? (remuxBaseOffset + currentTime) : currentTime
-                            gestureSeekPreview = min(max(0, base + delta), dur)
-                        }
-                        .onEnded { value in
-                            if let dest = gestureSeekPreview {
-                                gestureSeekPreview = nil
-                                seek(to: dest)
-                            } else if value.translation.height > 110 && abs(value.translation.width) < 60 {
-                                closePlayer()
-                            }
-                        }
-                )
+            )
 
             // Hold 2x speed pill
             if isHoldFastForwarding {
@@ -314,7 +320,7 @@ struct TgVideoPlayerView: View {
                         .padding(.horizontal, 24)
                     Button("重试（切换重封装流）") {
                         errorMessage = nil
-                        startStream(forceRemux: true, startAt: displayedCurrentTime)
+                        startStream(forceRemux: true, startAt: displayedCurrentTime, refreshTicket: true)
                     }
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white)
@@ -327,7 +333,7 @@ struct TgVideoPlayerView: View {
                     ProgressView()
                         .tint(.white)
                         .scaleEffect(1.25)
-                    Text("140 多通道加速拉流中…")
+                    Text("Relay 多通道加速拉流中…")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.white.opacity(0.8))
                 }
@@ -342,14 +348,17 @@ struct TgVideoPlayerView: View {
         }
         .statusBarHidden(!showControls)
         .onAppear {
-            TgOrientationLock.unlockForPlayer()
+            isViewVisible = true
+            RelayOrientationLock.unlockForPlayer()
             knownDuration = target.media.duration ?? 0
+            usingRemux = target.media.needsRemux
+
             coordinator.onTimeUpdate = { cur, dur, buf in
                 currentTime = cur
-                if dur > 0 && !target.media.needsRemux {
+                if dur > 0 && !usingRemux {
                     knownDuration = dur
                 }
-                bufferedTime = target.media.needsRemux ? (remuxBaseOffset + buf) : buf
+                bufferedTime = usingRemux ? (remuxBaseOffset + buf) : buf
             }
             coordinator.onBufferingChanged = { waiting in
                 isBuffering = waiting
@@ -358,20 +367,42 @@ struct TgVideoPlayerView: View {
                 isBuffering = false
                 errorMessage = msg
             }
+            coordinator.onRestoreFromPiP = {
+                if tg.activeVideo == nil {
+                    tg.activeVideo = target
+                }
+            }
+            coordinator.onPiPStopped = {
+                if !isViewVisible {
+                    tg.savePlaybackPosition(
+                        chatId: target.chatId,
+                        messageId: target.messageId,
+                        seconds: displayedCurrentTime,
+                        duration: effectiveDuration
+                    )
+                    coordinator.stop()
+                }
+            }
+
             let saved = tg.savedPosition(chatId: target.chatId, messageId: target.messageId)
-            startStream(forceRemux: target.media.needsRemux, startAt: saved)
+            startStream(forceRemux: target.media.needsRemux, startAt: saved, refreshTicket: false)
             scheduleAutoHideControls()
         }
         .onDisappear {
+            isViewVisible = false
             controlsHideTask?.cancel()
+            streamLoadTask?.cancel()
+            downloadTask?.cancel()
             tg.savePlaybackPosition(
                 chatId: target.chatId,
                 messageId: target.messageId,
                 seconds: displayedCurrentTime,
                 duration: effectiveDuration
             )
-            coordinator.stop()
-            TgOrientationLock.restorePortrait()
+            if !coordinator.isPiPActive {
+                coordinator.stop()
+            }
+            RelayOrientationLock.restorePortrait()
         }
     }
 
@@ -429,7 +460,7 @@ struct TgVideoPlayerView: View {
 
                 Button {
                     Haptics.tap()
-                    TgOrientationLock.toggleLandscape()
+                    RelayOrientationLock.toggleLandscape()
                 } label: {
                     Image(systemName: "rotate.right")
                         .font(.system(size: 15, weight: .semibold))
@@ -531,6 +562,7 @@ struct TgVideoPlayerView: View {
                         ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { rate in
                             Button {
                                 selectedRate = rate
+                                coordinator.desiredRate = rate
                                 if isPlaying { coordinator.player.rate = rate }
                             } label: {
                                 HStack {
@@ -549,12 +581,16 @@ struct TgVideoPlayerView: View {
                     }
 
                     Button {
-                        Task { await saveVideoToPhotoLibrary() }
+                        if downloadState.isDownloading {
+                            downloadTask?.cancel()
+                        } else {
+                            downloadTask = Task { await saveVideoToPhotoLibrary() }
+                        }
                     } label: {
                         HStack(spacing: 5) {
-                            if isDownloadingToPhotos {
+                            if downloadState.isDownloading {
                                 ProgressView().tint(.white).controlSize(.mini)
-                                Text("\(Int(downloadProgress * 100))%")
+                                Text("\(Int(downloadState.progress * 100))%")
                             } else {
                                 Image(systemName: "arrow.down.to.line")
                                 Text("存相册")
@@ -566,7 +602,6 @@ struct TgVideoPlayerView: View {
                         .padding(.vertical, 5)
                         .background(Capsule().fill(.white.opacity(0.18)))
                     }
-                    .disabled(isDownloadingToPhotos)
                 }
             }
             .padding(.horizontal, 18)
@@ -583,29 +618,44 @@ struct TgVideoPlayerView: View {
 
     // MARK: - Playback & Seek Actions
 
-    private func startStream(forceRemux: Bool, startAt: Double) {
+    private func startStream(forceRemux: Bool, startAt: Double, refreshTicket: Bool = false) {
+        streamLoadTask?.cancel()
+        streamGeneration &+= 1
+        let gen = streamGeneration
+
+        usingRemux = forceRemux
         isBuffering = true
         errorMessage = nil
-        if forceRemux {
-            remuxBaseOffset = max(0, startAt)
-            guard let url = tg.remuxStreamURL(
-                chatId: target.chatId,
-                messageId: target.messageId,
-                startSeconds: remuxBaseOffset
-            ) else {
-                errorMessage = "未配置服务端地址"
+        remuxBaseOffset = forceRemux ? max(0, startAt) : 0
+        currentTime = 0
+
+        let rate = selectedRate
+        let clampedStart = max(0, startAt)
+        streamLoadTask = Task {
+            do {
+                let url = try await tg.resolvedStreamURL(
+                    chatId: target.chatId,
+                    messageId: target.messageId,
+                    forceRemux: forceRemux,
+                    startSeconds: forceRemux ? clampedStart : 0,
+                    forceRefreshTicket: refreshTicket
+                )
+                guard !Task.isCancelled, gen == streamGeneration else { return }
+                coordinator.load(
+                    url: url,
+                    initialSeekSeconds: forceRemux ? 0 : clampedStart,
+                    isDirectRange: !forceRemux,
+                    playbackRate: rate
+                )
+                isPlaying = true
+            } catch is CancellationError {
                 return
+            } catch {
+                guard gen == streamGeneration else { return }
+                isBuffering = false
+                errorMessage = error.localizedDescription
             }
-            coordinator.load(url: url, initialSeekSeconds: 0, isDirectRange: false)
-        } else {
-            remuxBaseOffset = 0
-            guard let url = tg.directStreamURL(chatId: target.chatId, messageId: target.messageId) else {
-                errorMessage = "未配置服务端地址"
-                return
-            }
-            coordinator.load(url: url, initialSeekSeconds: startAt, isDirectRange: true)
         }
-        isPlaying = true
     }
 
     private func togglePlayPause() {
@@ -614,6 +664,7 @@ struct TgVideoPlayerView: View {
             coordinator.player.pause()
             isPlaying = false
         } else {
+            coordinator.desiredRate = selectedRate
             coordinator.player.playImmediately(atRate: selectedRate)
             isPlaying = true
         }
@@ -622,16 +673,20 @@ struct TgVideoPlayerView: View {
 
     private func seek(to seconds: Double) {
         let clamped = max(0, seconds)
-        if target.media.needsRemux {
-            // Instant FFmpeg -ss Range jump on 140 server
-            startStream(forceRemux: true, startAt: clamped)
+        if usingRemux {
+            // Instant FFmpeg -ss Range jump on Relay server
+            startStream(forceRemux: true, startAt: clamped, refreshTicket: false)
         } else {
             isBuffering = true
             let cm = CMTime(seconds: clamped, preferredTimescale: 600)
-            coordinator.player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+            let rate = selectedRate
+            let shouldResume = isPlaying
+            let playerCoordinator = coordinator
+            playerCoordinator.desiredRate = rate
+            playerCoordinator.player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
                 Task { @MainActor in
-                    if isPlaying {
-                        coordinator.player.rate = selectedRate
+                    if shouldResume {
+                        playerCoordinator.player.rate = rate
                     }
                 }
             }
@@ -656,56 +711,56 @@ struct TgVideoPlayerView: View {
     }
 
     private func saveVideoToPhotoLibrary() async {
-        guard let url = target.media.needsRemux
-            ? tg.remuxStreamURL(chatId: target.chatId, messageId: target.messageId, startSeconds: 0)
-            : tg.directStreamURL(chatId: target.chatId, messageId: target.messageId) else { return }
+        guard let request = tg.authorizedMediaDownloadRequest(
+            chatId: target.chatId,
+            messageId: target.messageId,
+            forceRemux: usingRemux,
+            startSeconds: 0
+        ) else {
+            tg.onBanner("未配置服务端地址", true)
+            return
+        }
 
-        isDownloadingToPhotos = true
-        downloadProgress = 0.05
-        defer { isDownloadingToPhotos = false }
+        let authStatus = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
+        guard authStatus == .authorized || authStatus == .limited else {
+            tg.onBanner("请在系统设置中允许 Relay 保存视频到相册", true)
+            return
+        }
+
+        let box = downloadState
+        box.isDownloading = true
+        box.progress = 0.02
+        defer {
+            box.isDownloading = false
+            box.progress = 0
+            downloadTask = nil
+        }
 
         do {
-            let (asyncBytes, response) = try await URLSession.shared.bytes(from: url)
-            let expected = max(Double(response.expectedContentLength), target.media.fileSize ?? 0)
-            let tempURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("relay_tg_\(target.chatId)_\(target.messageId).mp4")
-            try? FileManager.default.removeItem(at: tempURL)
-            FileManager.default.createFile(atPath: tempURL.path, contents: nil)
-            let handle = try FileHandle(forWritingTo: tempURL)
-
-            var received: Double = 0
-            var chunkBuffer = Data()
-            chunkBuffer.reserveCapacity(256 * 1024)
-
-            for try await byte in asyncBytes {
-                chunkBuffer.append(byte)
-                if chunkBuffer.count >= 256 * 1024 {
-                    try handle.write(contentsOf: chunkBuffer)
-                    received += Double(chunkBuffer.count)
-                    chunkBuffer.removeAll(keepingCapacity: true)
-                    if expected > 0 {
-                        downloadProgress = min(0.98, received / expected)
+            let session = tg.api?.session ?? .shared
+            let localFileURL = try await TgMediaFileCache.shared.downloadTemporaryMedia(
+                request: request,
+                session: session,
+                expectedBytes: target.media.fileSize ?? 0,
+                fileExtension: "mp4",
+                onProgress: { fraction in
+                    Task { @MainActor in
+                        box.progress = fraction
                     }
                 }
-            }
-            if !chunkBuffer.isEmpty {
-                try handle.write(contentsOf: chunkBuffer)
-            }
-            try handle.close()
+            )
+            defer { try? FileManager.default.removeItem(at: localFileURL) }
 
-            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard status == .authorized || status == .limited else {
-                try? FileManager.default.removeItem(at: tempURL)
-                tg.onBanner("请在系统设置中允许 Relay 保存视频到相册", true)
-                return
-            }
-
+            try Task.checkCancellation()
             try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: tempURL)
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: localFileURL)
             }
-            try? FileManager.default.removeItem(at: tempURL)
             Haptics.success()
             tg.onBanner("原画视频已保存到系统相册", false)
+        } catch is CancellationError {
+            return
+        } catch let urlErr as URLError where urlErr.code == .cancelled {
+            return
         } catch {
             tg.onBanner("保存失败：\(error.localizedDescription)", true)
         }

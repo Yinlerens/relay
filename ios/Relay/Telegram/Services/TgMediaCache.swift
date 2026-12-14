@@ -1,95 +1,440 @@
-import CryptoKit
+import Foundation
+import os
 import SwiftUI
 import UIKit
 
-/// Memory + disk cache for authenticated Telegram avatars, thumbnails, photos, and WebP stickers.
-actor TgImageCache {
-    static let shared = TgImageCache()
+/// Managed disk cache & background downloader for Telegram videos/documents.
+/// Enforces a bounded LRU disk quota and cancels all active downloads on `clear()` / logout.
+actor TgMediaFileCache {
+    static let shared = TgMediaFileCache()
 
-    private let memory = NSCache<NSString, UIImage>()
-    private var inFlight: [String: Task<UIImage?, Never>] = [:]
-    private let diskDir: URL
+    /// Thread-safe `URLSessionTaskDelegate` forwarding download progress off the MainActor.
+    private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let expectedBytesHint: Double
+        private let onProgressLock: OSAllocatedUnfairLock<(@Sendable (Double) -> Void)?>
+        private let observationLock = OSAllocatedUnfairLock<NSKeyValueObservation?>(initialState: nil)
 
-    init() {
-        memory.countLimit = 320
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-            ?? URL(fileURLWithPath: NSTemporaryDirectory())
-        let dir = caches.appendingPathComponent("TgMediaThumbs", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        diskDir = dir
+        init(expectedBytesHint: Double, onProgress: (@Sendable (Double) -> Void)?) {
+            self.expectedBytesHint = max(0, expectedBytesHint)
+            self.onProgressLock = OSAllocatedUnfairLock(initialState: onProgress)
+            super.init()
+        }
+
+        deinit {
+            invalidate()
+        }
+
+        func invalidate() {
+            onProgressLock.withLock { $0 = nil }
+            observationLock.withLockUnchecked { obs in
+                obs?.invalidate()
+                obs = nil
+            }
+        }
+
+        func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+            let hint = expectedBytesHint
+            let handlerLock = onProgressLock
+            let obs = task.progress.observe(\.completedUnitCount, options: [.new]) { progress, _ in
+                let completed = Double(progress.completedUnitCount)
+                let total = Double(progress.totalUnitCount)
+                let handler = handlerLock.withLock { $0 }
+                guard let handler else { return }
+                let denominator = total > 0 ? total : hint
+                if denominator > 0 {
+                    let fraction = min(0.99, max(0.01, completed / denominator))
+                    handler(fraction)
+                }
+            }
+            observationLock.withLockUnchecked { current in
+                current?.invalidate()
+                current = obs
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            invalidate()
+        }
     }
 
-    private func diskPath(for key: String) -> URL {
-        let digest = SHA256.hash(data: Data(key.utf8))
-        let hex = digest.map { String(format: "%02x", $0) }.joined()
-        return diskDir.appendingPathComponent(hex)
+    private let diskDirectory: URL
+    private let diskByteLimit: Int64
+    private let pruneTargetRatio: Double
+
+    private var generation: UInt64 = 0
+    private var activeDownloads: [UUID: Task<URL, Error>] = [:]
+    private var isPruning = false
+
+    init(
+        directoryName: String = "TgMediaFiles",
+        customDirectory: URL? = nil,
+        diskByteLimit: Int64 = 512 * 1024 * 1024,
+        pruneTargetRatio: Double = 0.80
+    ) {
+        if let customDirectory {
+            self.diskDirectory = customDirectory
+        } else {
+            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            self.diskDirectory = caches.appendingPathComponent(directoryName, isDirectory: true)
+        }
+        self.diskByteLimit = max(1024, diskByteLimit)
+        self.pruneTargetRatio = min(0.95, max(0.50, pruneTargetRatio))
+    }
+
+    /// Downloads a media stream to a managed file off the MainActor using `URLSession.download(for:delegate:)`.
+    /// Callers should remove the returned file once imported (e.g. into Photos); any leftovers remain quota-bounded.
+    func downloadTemporaryMedia(
+        request: URLRequest,
+        session: URLSession = .shared,
+        expectedBytes: Double = 0,
+        fileExtension: String = "mp4",
+        onProgress: (@Sendable (Double) -> Void)? = nil
+    ) async throws -> URL {
+        let capturedGen = generation
+        let downloadId = UUID()
+        let dir = diskDirectory
+        let safeExt = Self.sanitizeExtension(fileExtension)
+
+        let task = Task.detached(priority: .userInitiated) { () async throws -> URL in
+            try Task.checkCancellation()
+            let delegate = DownloadProgressDelegate(
+                expectedBytesHint: expectedBytes,
+                onProgress: onProgress
+            )
+            defer { delegate.invalidate() }
+
+            let (tempURL, response) = try await session.download(for: request, delegate: delegate)
+            var moved = false
+            defer {
+                if !moved {
+                    try? FileManager.default.removeItem(at: tempURL)
+                }
+            }
+
+            guard let http = response as? HTTPURLResponse else {
+                throw RelayAPIError.transport("无效的媒体下载响应")
+            }
+            if http.statusCode == 401 {
+                throw RelayAPIError.unauthorized
+            }
+            guard (200..<300).contains(http.statusCode) else {
+                throw RelayAPIError.server(
+                    status: http.statusCode,
+                    message: HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+                )
+            }
+            try Task.checkCancellation()
+
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: dir.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            let destURL = dir.appendingPathComponent("dl_\(downloadId.uuidString).\(safeExt)")
+            if fm.fileExists(atPath: destURL.path) {
+                try? fm.removeItem(at: destURL)
+            }
+            try fm.moveItem(at: tempURL, to: destURL)
+            moved = true
+            return destURL
+        }
+
+        activeDownloads[downloadId] = task
+        defer { activeDownloads.removeValue(forKey: downloadId) }
+
+        let destURL = try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+
+        guard generation == capturedGen, !Task.isCancelled else {
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: destURL)
+            }.value
+            throw CancellationError()
+        }
+
+        Task { await self.pruneIfNeeded() }
+        return destURL
+    }
+
+    /// Stores a file payload under the managed disk directory, enforcing generation checks and LRU quota pruning.
+    func storeFile(
+        data: Data,
+        forKey key: String,
+        fileExtension: String = "bin"
+    ) async throws -> URL {
+        let capturedGen = generation
+        let dir = diskDirectory
+        let safeExt = Self.sanitizeExtension(fileExtension)
+        let hashed = SharedImageDiskCache.sha256Hex(key)
+        let destURL = dir.appendingPathComponent("\(hashed).\(safeExt)")
+
+        try await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: dir.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            try data.write(to: destURL, options: [.atomic])
+        }.value
+
+        guard generation == capturedGen else {
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: destURL)
+            }.value
+            throw CancellationError()
+        }
+
+        await pruneIfNeeded()
+        return destURL
+    }
+
+    func activeDownloadCount() -> Int {
+        activeDownloads.count
+    }
+
+    func diskUsageBytes() async -> Int64 {
+        let dir = diskDirectory
+        return await Task.detached(priority: .utility) {
+            Self.computeDirectoryBytes(at: dir)
+        }.value
+    }
+
+    func pruneIfNeeded() async {
+        guard !isPruning else { return }
+        isPruning = true
+        defer { isPruning = false }
+        let dir = diskDirectory
+        let limit = diskByteLimit
+        let ratio = pruneTargetRatio
+        await Task.detached(priority: .utility) {
+            Self.pruneDirectory(at: dir, limitBytes: limit, targetRatio: ratio)
+        }.value
+    }
+
+    /// Cancels all active downloads, bumps `generation` to prevent late write-backs, and wipes disk storage.
+    func clear() async {
+        generation &+= 1
+        let tasks = Array(activeDownloads.values)
+        activeDownloads.removeAll()
+        for task in tasks {
+            task.cancel()
+        }
+        let dir = diskDirectory
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            try? fm.removeItem(at: dir)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }.value
+    }
+
+    private nonisolated static func sanitizeExtension(_ ext: String) -> String {
+        let cleaned = ext.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        return cleaned.isEmpty ? "bin" : String(cleaned.prefix(12)).lowercased()
+    }
+
+    private nonisolated static func computeDirectoryBytes(at dir: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true else { continue }
+            total += Int64(vals.fileSize ?? 0)
+        }
+        return total
+    }
+
+    private nonisolated static func pruneDirectory(at dir: URL, limitBytes: Int64, targetRatio: Double) {
+        struct Entry {
+            let url: URL
+            let size: Int64
+            let mtime: Date
+        }
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        var entries: [Entry] = []
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true else { continue }
+            let size = Int64(vals.fileSize ?? 0)
+            total += size
+            entries.append(Entry(url: fileURL, size: size, mtime: vals.contentModificationDate ?? .distantPast))
+        }
+        guard total > limitBytes else { return }
+        let target = Int64(Double(limitBytes) * targetRatio)
+        entries.sort { $0.mtime < $1.mtime }
+        for entry in entries {
+            guard total > target else { break }
+            try? fm.removeItem(at: entry.url)
+            total -= entry.size
+        }
+    }
+}
+
+/// Memory + LRU disk cache for authenticated Telegram avatars, thumbnails, photos, and WebP stickers.
+/// Built on `SharedImageDiskCache` (off-actor I/O & display decoding, `inFlight` deduplication,
+/// `generation` guard preventing post-logout write-back, and Bearer-header-only authentication).
+actor TgImageCache {
+    static let shared = TgImageCache()
+    static let defaultMaxImageBytes: Int = 25 * 1024 * 1024
+
+    private let diskCache: SharedImageDiskCache
+    private let fileCache: TgMediaFileCache
+    private let maxImageBytes: Int
+
+    init(
+        diskCache: SharedImageDiskCache = SharedImageDiskCache(
+            directoryName: "TgMediaThumbs",
+            memoryCountLimit: 320,
+            memoryCostLimit: 96 * 1024 * 1024,
+            diskByteLimit: 150 * 1024 * 1024,
+            maxDownloadBytes: TgImageCache.defaultMaxImageBytes,
+            fileExtension: "img"
+        ),
+        fileCache: TgMediaFileCache = .shared,
+        maxImageBytes: Int = TgImageCache.defaultMaxImageBytes
+    ) {
+        self.diskCache = diskCache
+        self.fileCache = fileCache
+        self.maxImageBytes = max(1024 * 1024, maxImageBytes)
+    }
+
+    /// Idempotently registers Telegram image & local media caches with `SharedCacheCoordinator.shared`.
+    @MainActor
+    static func registerWithSharedCoordinator() {
+        SharedCacheCoordinator.shared.register(
+            id: "tg.images",
+            usageBytes: { await TgImageCache.shared.totalDiskUsageBytes() },
+            clear: { await TgImageCache.shared.clear() }
+        )
+    }
+
+    nonisolated static func cacheKey(for api: RelayAPI, relativePath: String) -> String {
+        "\(api.cacheScopeKey)|\(relativePath)"
+    }
+
+    /// Fast synchronous L1 memory-cache lookup for SwiftUI views.
+    nonisolated func cachedImage(relativePath: String, api: RelayAPI?) -> UIImage? {
+        guard let api, !relativePath.isEmpty else { return nil }
+        return diskCache.cachedImage(forKey: Self.cacheKey(for: api, relativePath: relativePath))
     }
 
     func image(relativePath: String, api: RelayAPI?) async -> UIImage? {
         guard let api, !relativePath.isEmpty else { return nil }
-        let cacheKey = "\(api.baseURL.absoluteString)|\(relativePath)"
-        if let hit = memory.object(forKey: cacheKey as NSString) {
-            return hit
-        }
+        let key = Self.cacheKey(for: api, relativePath: relativePath)
+        let maxBytes = self.maxImageBytes
 
-        let fileURL = diskPath(for: cacheKey)
-        if let diskData = try? Data(contentsOf: fileURL),
-           let decoded = UIImage(data: diskData) {
-            memory.setObject(decoded, forKey: cacheKey as NSString)
-            return decoded
-        }
-
-        if let existing = inFlight[cacheKey] {
-            return await existing.value
-        }
-
-        let task = Task<UIImage?, Never> {
+        return try? await diskCache.load(cacheKey: key) {
             guard let fullURL = Self.resolveURL(baseURL: api.baseURL, relativePath: relativePath) else {
-                return nil
+                throw SharedImageCacheError.invalidURL
             }
             var req = URLRequest(url: fullURL)
             req.timeoutInterval = 30
             if !api.token.isEmpty {
                 req.setValue("Bearer \(api.token)", forHTTPHeaderField: "Authorization")
             }
-            guard let (data, resp) = try? await URLSession.shared.data(for: req),
-                  let http = resp as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode),
-                  !data.isEmpty,
-                  let img = UIImage(data: data) else {
-                return nil
+            let (data, resp) = try await api.session.data(for: req)
+            guard let http = resp as? HTTPURLResponse else {
+                throw SharedImageCacheError.httpStatus(0)
             }
-            try? data.write(to: fileURL, options: .atomic)
-            return img
+            guard (200..<300).contains(http.statusCode) else {
+                throw SharedImageCacheError.httpStatus(http.statusCode)
+            }
+            if http.expectedContentLength > Int64(maxBytes) || data.count > maxBytes {
+                throw SharedImageCacheError.payloadTooLarge(limitBytes: maxBytes)
+            }
+            guard let decoded = await SharedImageDiskCache.decodeImageForDisplay(data) else {
+                throw SharedImageCacheError.decodeFailed
+            }
+            return SharedImageDiskCache.LoadedImage(image: decoded, diskData: data)
         }
-
-        inFlight[cacheKey] = task
-        let result = await task.value
-        inFlight.removeValue(forKey: cacheKey)
-        if let result {
-            memory.setObject(result, forKey: cacheKey as NSString)
-        }
-        return result
     }
 
-    func clear() {
-        memory.removeAllObjects()
-        try? FileManager.default.removeItem(at: diskDir)
-        try? FileManager.default.createDirectory(at: diskDir, withIntermediateDirectories: true)
+    func diskUsageBytes() async -> Int64 {
+        await diskCache.diskUsageBytes()
     }
 
-    nonisolated static func resolveURL(baseURL: URL, relativePath: String, queryToken: String? = nil) -> URL? {
-        var baseStr = baseURL.absoluteString
-        while baseStr.hasSuffix("/") { baseStr.removeLast() }
-        let pathStr = relativePath.hasPrefix("/") ? relativePath : "/\(relativePath)"
-        guard var comps = URLComponents(string: baseStr + pathStr) else { return nil }
-        if let queryToken, !queryToken.isEmpty {
-            var items = comps.queryItems ?? []
-            if !items.contains(where: { $0.name == "token" }) {
-                items.append(URLQueryItem(name: "token", value: queryToken))
-            }
-            comps.queryItems = items
+    func totalDiskUsageBytes() async -> Int64 {
+        let images = await diskCache.diskUsageBytes()
+        let files = await fileCache.diskUsageBytes()
+        return images + files
+    }
+
+    func pruneIfNeeded() async {
+        await diskCache.pruneIfNeeded()
+        await fileCache.pruneIfNeeded()
+    }
+
+    /// Cancels all in-flight image fetches and local media downloads, bumps cache generations,
+    /// and clears both image and local video/file disk caches.
+    func clear() async {
+        await diskCache.clear()
+        await fileCache.clear()
+    }
+
+    /// Joins `relativePath` and optional `queryItems` onto `baseURL` via `URLComponents` + `URLQueryItem`.
+    /// Encodes `&`, `=`, and `+` (`%2B`) safely and never appends long-lived bearer tokens to query strings.
+    nonisolated static func resolveURL(
+        baseURL: URL,
+        relativePath: String,
+        queryItems: [URLQueryItem]? = nil
+    ) -> URL? {
+        let pathPart: String
+        let inlineQuery: String?
+        if let qIdx = relativePath.firstIndex(of: "?") {
+            pathPart = String(relativePath[..<qIdx])
+            inlineQuery = String(relativePath[relativePath.index(after: qIdx)...])
+        } else {
+            pathPart = relativePath
+            inlineQuery = nil
         }
+
+        guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+
+        let basePath = comps.path.hasSuffix("/")
+            ? String(comps.path.dropLast())
+            : comps.path
+        let normalizedRel = pathPart.hasPrefix("/") ? pathPart : "/\(pathPart)"
+        comps.path = basePath + normalizedRel
+
+        var mergedItems: [URLQueryItem] = []
+        if let inlineQuery, !inlineQuery.isEmpty {
+            var qComps = URLComponents()
+            qComps.percentEncodedQuery = inlineQuery
+            if let existing = qComps.queryItems {
+                mergedItems.append(contentsOf: existing)
+            }
+        }
+        if let queryItems, !queryItems.isEmpty {
+            mergedItems.append(contentsOf: queryItems)
+        }
+        if !mergedItems.isEmpty {
+            comps.queryItems = mergedItems
+            // RFC 3986 leaves `+` unencoded in query items, whereas Fastify/form-urlencoded treats `+` as space.
+            if let encoded = comps.percentEncodedQuery {
+                comps.percentEncodedQuery = encoded.replacingOccurrences(of: "+", with: "%2B")
+            }
+        } else {
+            comps.queryItems = nil
+        }
+
         return comps.url
     }
 }
@@ -105,6 +450,10 @@ struct TgPeerAvatarView: View {
     var api: RelayAPI?
 
     @State private var image: UIImage? = nil
+
+    private var loadTaskId: String {
+        "\(api?.cacheScopeKey ?? "")|\(avatarPath ?? "")"
+    }
 
     var body: some View {
         ZStack {
@@ -142,12 +491,18 @@ struct TgPeerAvatarView: View {
         .frame(width: size, height: size)
         .clipShape(Circle())
         .overlay(Circle().stroke(Palette.hairline, lineWidth: 0.5))
-        .task(id: avatarPath) {
+        .task(id: loadTaskId) {
             guard !isSelf, let avatarPath, !avatarPath.isEmpty else {
                 image = nil
                 return
             }
-            image = await TgImageCache.shared.image(relativePath: avatarPath, api: api)
+            if let hit = TgImageCache.shared.cachedImage(relativePath: avatarPath, api: api) {
+                image = hit
+                return
+            }
+            let fetched = await TgImageCache.shared.image(relativePath: avatarPath, api: api)
+            guard !Task.isCancelled else { return }
+            image = fetched
         }
     }
 }
@@ -161,6 +516,10 @@ struct TgRemoteImageView: View {
 
     @State private var image: UIImage? = nil
     @State private var isLoading = false
+
+    private var loadTaskId: String {
+        "\(api?.cacheScopeKey ?? "")|\(relativePath ?? "")"
+    }
 
     var body: some View {
         ZStack {
@@ -181,13 +540,21 @@ struct TgRemoteImageView: View {
                 }
             }
         }
-        .task(id: relativePath) {
+        .task(id: loadTaskId) {
             guard let relativePath, !relativePath.isEmpty else {
                 image = nil
+                isLoading = false
+                return
+            }
+            if let hit = TgImageCache.shared.cachedImage(relativePath: relativePath, api: api) {
+                image = hit
+                isLoading = false
                 return
             }
             isLoading = true
-            image = await TgImageCache.shared.image(relativePath: relativePath, api: api)
+            let fetched = await TgImageCache.shared.image(relativePath: relativePath, api: api)
+            guard !Task.isCancelled else { return }
+            image = fetched
             isLoading = false
         }
     }

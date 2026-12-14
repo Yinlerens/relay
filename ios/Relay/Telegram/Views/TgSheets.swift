@@ -3,6 +3,38 @@ import SafariServices
 import SwiftUI
 import UIKit
 
+// MARK: - Shared Media Descending Pagination Helper
+
+enum TgSharedMediaPagination {
+    /// Descending shared-media lists are newest-first, so the next older page starts at `last?.id`.
+    static func nextPageOffsetId(for descendingItems: [TgMessageSummary], reset: Bool) -> Int? {
+        reset ? nil : descendingItems.last?.id
+    }
+
+    /// Merges a newly fetched page into an existing descending list while deduplicating by message ID.
+    static func mergePage(
+        existing: [TgMessageSummary],
+        incoming: [TgMessageSummary],
+        reset: Bool
+    ) -> (items: [TgMessageSummary], appendedCount: Int) {
+        let desc = incoming.sorted { $0.id > $1.id }
+        if reset {
+            var seen = Set<Int>()
+            let unique = desc.filter { seen.insert($0.id).inserted }
+            return (unique, unique.count)
+        }
+        var seen = Set(existing.map(\.id))
+        var merged = existing
+        var appended = 0
+        for msg in desc where seen.insert(msg.id).inserted {
+            merged.append(msg)
+            appended += 1
+        }
+        merged.sort { $0.id > $1.id }
+        return (merged, appended)
+    }
+}
+
 // MARK: - Chat Profile & 3-Column Shared Media Grid (Videos / Photos / Files / Search)
 
 struct TgProfileMediaSheet: View {
@@ -259,9 +291,10 @@ struct TgProfileMediaSheet: View {
             hasMore = false
             return
         }
+        guard reset || !isLoading else { return }
         isLoading = true
         defer { isLoading = false }
-        let offset = reset ? nil : items.first?.id
+        let offset = TgSharedMediaPagination.nextPageOffsetId(for: items, reset: reset)
         let filterParam: String? = (tab == .search) ? nil : tab.rawValue
         do {
             let res = try await tg.fetchFilteredMessages(
@@ -271,17 +304,17 @@ struct TgProfileMediaSheet: View {
                 offsetId: offset,
                 limit: 42
             )
+            guard !Task.isCancelled else { return }
             // Show newest first inside shared media grid
-            let desc = res.messages.sorted { $0.id > $1.id }
-            if reset {
-                items = desc
-            } else {
-                let seen = Set(items.map(\.id))
-                items.append(contentsOf: desc.filter { !seen.contains($0.id) })
-            }
-            hasMore = res.hasMore
+            let merged = TgSharedMediaPagination.mergePage(
+                existing: items,
+                incoming: res.messages,
+                reset: reset
+            )
+            items = merged.items
+            hasMore = reset ? res.hasMore : (res.hasMore && merged.appendedCount > 0)
         } catch {
-            if reset { items = [] }
+            if reset && !Task.isCancelled { items = [] }
         }
     }
 }

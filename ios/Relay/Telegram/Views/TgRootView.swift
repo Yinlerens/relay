@@ -23,7 +23,7 @@ struct TgRootView: View {
                 } else if tg.isLoadingDialogs {
                     VStack(spacing: 14) {
                         ProgressView()
-                        Text("正在连接 140 Telegram 中枢…")
+                        Text("正在连接 Relay Telegram 中枢…")
                             .font(.system(size: 14))
                             .foregroundStyle(Palette.textSecondary)
                     }
@@ -103,20 +103,20 @@ struct TgRootView: View {
                 }
             }
         }
-        .task {
+        .task(id: tg.api?.cacheScopeKey ?? "") {
             await tg.bootstrapIfNeeded()
         }
-        .onChange(of: searchText) { _, newValue in
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        .task(id: searchText) {
+            let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed.count >= 2 else {
                 globalResults = []
                 return
             }
-            Task {
-                try? await Task.sleep(for: .milliseconds(280))
-                guard searchText.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
-                globalResults = await tg.searchGlobalDialogs(query: trimmed)
-            }
+            try? await Task.sleep(for: .milliseconds(280))
+            guard !Task.isCancelled else { return }
+            let results = await tg.searchGlobalDialogs(query: trimmed)
+            guard !Task.isCancelled else { return }
+            globalResults = results
         }
         .sheet(isPresented: $showAccountSheet) {
             TgEngineSheet()
@@ -469,7 +469,7 @@ struct TgLoginView: View {
                     Text("连接 Telegram 云端中枢")
                         .font(RelayFont.display(23, weight: .bold))
                         .foregroundStyle(Palette.textPrimary)
-                    Text("Session 加密托管在你的 140 服务器（日常同源出口 IP），享受 24 小时免同步秒开 + 8 路并发 2GB+ 原画视频加速。")
+                    Text("Session 加密托管在你的 Relay 服务器，享受 24 小时免同步秒开 + 8 路并发 2GB+ 原画视频加速。")
                         .font(.system(size: 13.5))
                         .foregroundStyle(Palette.textSecondary)
                         .multilineTextAlignment(.center)
@@ -660,7 +660,7 @@ struct TgLoginView: View {
     private var apiCredentialsCard: some View {
         DisclosureGroup("高级：自定义 my.telegram.org API 凭证（可选）", isExpanded: $showApiDisclosure) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("留空默认使用官方开源桌面版内置凭证；如你在 my.telegram.org 申请了个人专属 api_id / api_hash，填入后将仅加密保存在 140 本地。")
+                Text("留空默认使用官方开源桌面版内置凭证；如你在 my.telegram.org 申请了个人专属 api_id / api_hash，填入后将仅加密保存在 Relay 服务端本地。")
                     .font(.system(size: 12.5))
                     .foregroundStyle(Palette.textSecondary)
                     .padding(.top, 6)
@@ -703,7 +703,7 @@ struct TgLoginView: View {
     }
 }
 
-// MARK: - 140 Stream Engine & Account Management Sheet
+// MARK: - Relay Stream Engine & Account Management Sheet
 
 struct TgEngineSheet: View {
     @Environment(TgStore.self) private var tg
@@ -746,7 +746,7 @@ struct TgEngineSheet: View {
                 }
 
                 if let st = tg.status {
-                    Section("140 视频并发加速引擎") {
+                    Section("Relay 视频并发加速引擎") {
                         LabeledContent("每 DC 并发下载通道", value: "\(st.downloadPoolSize) 路常驻连接")
                         LabeledContent("当前活跃推流", value: "\(st.activeStreams) 路")
                         LabeledContent("MKV/非标零转码重封装", value: st.ffmpegAvailable ? "FFmpeg 已就绪" : "未检测到 FFmpeg")
@@ -781,7 +781,7 @@ struct TgEngineSheet: View {
             .task {
                 await tg.loadStatus()
             }
-            .confirmationDialog("确定退出 140 上的 Telegram 会话？", isPresented: $confirmLogout, titleVisibility: .visible) {
+            .confirmationDialog("确定退出 Relay 服务端上的 Telegram 会话？", isPresented: $confirmLogout, titleVisibility: .visible) {
                 Button("退出登录", role: .destructive) {
                     Task {
                         await tg.logout()

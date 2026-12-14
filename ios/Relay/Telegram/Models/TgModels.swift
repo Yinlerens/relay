@@ -197,7 +197,7 @@ struct TgMediaInfo: Codable, Hashable, Sendable {
     var kind: String
     var isPlayableVideo: Bool
     var needsRemux: Bool
-    var ishevc: Bool
+    var isHevc: Bool
     var isRoundVideo: Bool
     var hasSpoiler: Bool
     var fileName: String?
@@ -215,6 +215,120 @@ struct TgMediaInfo: Codable, Hashable, Sendable {
     var remuxUrl: String?
     var webpage: TgWebPageInfo?
     var poll: TgPollInfo?
+
+    /// Backwards-compatible alias for legacy `ishevc` property name.
+    var ishevc: Bool {
+        get { isHevc }
+        set { isHevc = newValue }
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, isPlayableVideo, needsRemux, isHevc, ishevc, isRoundVideo, hasSpoiler
+        case fileName, mimeType, fileSize, width, height, duration, dcId
+        case stickerEmoji, isAnimatedSticker, thumbUrl, mediaUrl, streamUrl, remuxUrl
+        case webpage, poll
+    }
+
+    init(
+        kind: String,
+        isPlayableVideo: Bool = false,
+        needsRemux: Bool = false,
+        isHevc: Bool = false,
+        isRoundVideo: Bool = false,
+        hasSpoiler: Bool = false,
+        fileName: String? = nil,
+        mimeType: String? = nil,
+        fileSize: Double? = nil,
+        width: Int? = nil,
+        height: Int? = nil,
+        duration: Double? = nil,
+        dcId: Int? = nil,
+        stickerEmoji: String? = nil,
+        isAnimatedSticker: Bool = false,
+        thumbUrl: String? = nil,
+        mediaUrl: String? = nil,
+        streamUrl: String? = nil,
+        remuxUrl: String? = nil,
+        webpage: TgWebPageInfo? = nil,
+        poll: TgPollInfo? = nil
+    ) {
+        self.kind = kind
+        self.isPlayableVideo = isPlayableVideo
+        self.needsRemux = needsRemux
+        self.isHevc = isHevc
+        self.isRoundVideo = isRoundVideo
+        self.hasSpoiler = hasSpoiler
+        self.fileName = fileName
+        self.mimeType = mimeType
+        self.fileSize = fileSize
+        self.width = width
+        self.height = height
+        self.duration = duration
+        self.dcId = dcId
+        self.stickerEmoji = stickerEmoji
+        self.isAnimatedSticker = isAnimatedSticker
+        self.thumbUrl = thumbUrl
+        self.mediaUrl = mediaUrl
+        self.streamUrl = streamUrl
+        self.remuxUrl = remuxUrl
+        self.webpage = webpage
+        self.poll = poll
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = c.flexString(.kind, default: "document")
+        isPlayableVideo = c.flexBool(.isPlayableVideo)
+        needsRemux = c.flexBool(.needsRemux)
+        // Prefer canonical `isHevc` while staying compatible with legacy `ishevc` cached/older payloads.
+        if c.contains(.isHevc) {
+            isHevc = c.flexBool(.isHevc)
+        } else {
+            isHevc = c.flexBool(.ishevc)
+        }
+        isRoundVideo = c.flexBool(.isRoundVideo)
+        hasSpoiler = c.flexBool(.hasSpoiler)
+        fileName = c.flexOptionalString(.fileName)
+        mimeType = c.flexOptionalString(.mimeType)
+        fileSize = c.flexOptionalDouble(.fileSize)
+        width = c.flexOptionalInt(.width)
+        height = c.flexOptionalInt(.height)
+        duration = c.flexOptionalDouble(.duration)
+        dcId = c.flexOptionalInt(.dcId)
+        stickerEmoji = c.flexOptionalString(.stickerEmoji)
+        isAnimatedSticker = c.flexBool(.isAnimatedSticker)
+        thumbUrl = c.flexOptionalString(.thumbUrl)
+        mediaUrl = c.flexOptionalString(.mediaUrl)
+        streamUrl = c.flexOptionalString(.streamUrl)
+        remuxUrl = c.flexOptionalString(.remuxUrl)
+        webpage = try? c.decodeIfPresent(TgWebPageInfo.self, forKey: .webpage)
+        poll = try? c.decodeIfPresent(TgPollInfo.self, forKey: .poll)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(isPlayableVideo, forKey: .isPlayableVideo)
+        try c.encode(needsRemux, forKey: .needsRemux)
+        try c.encode(isHevc, forKey: .isHevc)
+        try c.encode(isRoundVideo, forKey: .isRoundVideo)
+        try c.encode(hasSpoiler, forKey: .hasSpoiler)
+        try c.encodeIfPresent(fileName, forKey: .fileName)
+        try c.encodeIfPresent(mimeType, forKey: .mimeType)
+        try c.encodeIfPresent(fileSize, forKey: .fileSize)
+        try c.encodeIfPresent(width, forKey: .width)
+        try c.encodeIfPresent(height, forKey: .height)
+        try c.encodeIfPresent(duration, forKey: .duration)
+        try c.encodeIfPresent(dcId, forKey: .dcId)
+        try c.encodeIfPresent(stickerEmoji, forKey: .stickerEmoji)
+        try c.encode(isAnimatedSticker, forKey: .isAnimatedSticker)
+        try c.encodeIfPresent(thumbUrl, forKey: .thumbUrl)
+        try c.encodeIfPresent(mediaUrl, forKey: .mediaUrl)
+        try c.encodeIfPresent(streamUrl, forKey: .streamUrl)
+        try c.encodeIfPresent(remuxUrl, forKey: .remuxUrl)
+        try c.encodeIfPresent(webpage, forKey: .webpage)
+        try c.encodeIfPresent(poll, forKey: .poll)
+    }
 
     var aspectRatio: CGFloat {
         guard let w = width, let h = height, w > 0, h > 0 else {
@@ -239,7 +353,7 @@ struct TgMediaInfo: Codable, Hashable, Sendable {
         if let sz = formattedFileSize { parts.append(sz) }
         if needsRemux, let ext = fileName.flatMap({ URL(fileURLWithPath: $0).pathExtension.uppercased() }), !ext.isEmpty {
             parts.append(ext)
-        } else if ishevc {
+        } else if isHevc {
             parts.append("HEVC")
         }
         return parts.isEmpty ? "视频" : parts.joined(separator: " · ")
@@ -388,6 +502,48 @@ struct TgCallbackAnswerResponse: Codable, Sendable {
     var url: String?
 }
 
+/// Short-lived scoped HMAC media ticket returned by `POST /api/tg/media-ticket`.
+struct TgMediaTicketResponse: Codable, Hashable, Sendable {
+    var ok: Bool
+    var sig: String
+    var scope: String?
+    /// Expiration timestamp in Unix epoch milliseconds.
+    var expiresAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case ok, sig, scope, expiresAt
+    }
+
+    init(ok: Bool = true, sig: String, scope: String? = nil, expiresAt: Double) {
+        self.ok = ok
+        self.sig = sig
+        self.scope = scope
+        self.expiresAt = expiresAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = c.flexBool(.ok, default: true)
+        sig = c.flexString(.sig)
+        scope = c.flexOptionalString(.scope)
+        expiresAt = c.flexDouble(.expiresAt)
+    }
+
+    /// Normalized expiration timestamp in milliseconds since 1970 (tolerates seconds if ever returned).
+    var expiresAtMilliseconds: Double {
+        if expiresAt > 0 && expiresAt < 10_000_000_000 {
+            return expiresAt * 1000.0
+        }
+        return expiresAt
+    }
+}
+
+/// Timestamped playback resume entry supporting true LRU eviction by `updatedAt`.
+struct TgPlaybackPositionEntry: Codable, Hashable, Sendable {
+    var seconds: Double
+    var updatedAt: Double
+}
+
 struct WSTgStatusPayload: Codable, Sendable {
     var status: TgStatus
 }
@@ -524,38 +680,30 @@ enum TgFormatters {
 
     static func formatDialogTime(_ date: Date) -> String {
         let cal = Calendar.current
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "zh_CN")
         if cal.isDateInToday(date) {
-            fmt.dateFormat = "HH:mm"
+            return SharedDateFormatters.formatDate(date, format: "HH:mm", timeZone: .current, localeIdentifier: "en_US_POSIX")
         } else if cal.isDateInYesterday(date) {
             return "昨天"
         } else if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
-            fmt.dateFormat = "M/d"
+            return SharedDateFormatters.formatDate(date, format: "M/d", timeZone: .current, localeIdentifier: "zh_Hans_CN")
         } else {
-            fmt.dateFormat = "yy/M/d"
+            return SharedDateFormatters.formatDate(date, format: "yy/M/d", timeZone: .current, localeIdentifier: "zh_Hans_CN")
         }
-        return fmt.string(from: date)
     }
 
     static func formatMessageTime(_ date: Date) -> String {
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm"
-        return fmt.string(from: date)
+        SharedDateFormatters.formatDate(date, format: "HH:mm", timeZone: .current, localeIdentifier: "en_US_POSIX")
     }
 
     static func formatDayPill(_ date: Date) -> String {
         let cal = Calendar.current
         if cal.isDateInToday(date) { return "今天" }
         if cal.isDateInYesterday(date) { return "昨天" }
-        let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "zh_CN")
         if cal.component(.year, from: date) == cal.component(.year, from: Date()) {
-            fmt.dateFormat = "M月d日"
+            return SharedDateFormatters.formatDate(date, format: "M月d日", timeZone: .current, localeIdentifier: "zh_Hans_CN")
         } else {
-            fmt.dateFormat = "yyyy年M月d日"
+            return SharedDateFormatters.formatDate(date, format: "yyyy年M月d日", timeZone: .current, localeIdentifier: "zh_Hans_CN")
         }
-        return fmt.string(from: date)
     }
 
     /// Classic 7-color Telegram peer palette based on peerId.
