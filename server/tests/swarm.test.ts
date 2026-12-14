@@ -564,8 +564,10 @@ describe("Relay Swarm Backend", () => {
     assert.ok(Array.isArray(bootRes.json.swarms));
     assert.equal(bootRes.json.swarms.length, 1);
 
-    // 3. /internal/mcp/* security isolation checks
+    // 3. /internal/mcp/* scoped HMAC & loopback security isolation checks
     const mcpUrl = `${baseUrl}/internal/mcp/swarms/${swarm.id}/members/coordinator`;
+    const coordScopedToken = server.swarmManager.issueMemberToken(swarm.id, "coordinator");
+
     const noTokenRes = await fetch(mcpUrl, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -573,11 +575,22 @@ describe("Relay Swarm Backend", () => {
     });
     assert.equal(noTokenRes.status, 403);
 
-    const xffRes = await fetch(mcpUrl, {
+    // Raw global secret MUST be rejected on /internal/mcp/*
+    const rawGlobalRes = await fetch(mcpUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "x-relay-internal-token": server.internalMcpToken,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    assert.equal(rawGlobalRes.status, 403);
+
+    const xffRes = await fetch(mcpUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-relay-internal-token": coordScopedToken,
         "x-forwarded-for": "203.0.113.5",
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
@@ -588,34 +601,51 @@ describe("Relay Swarm Backend", () => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "x-relay-internal-token": server.internalMcpToken,
+        "x-relay-internal-token": coordScopedToken,
         "x-real-ip": "203.0.113.5",
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
     });
     assert.equal(xRealIpRes.status, 403);
 
-    // Valid internal token: GET -> 405, DELETE -> 204, notification -> 202
+    const rfcForwardedRes = await fetch(mcpUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-relay-internal-token": coordScopedToken,
+        forwarded: "for=203.0.113.5",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+    });
+    assert.equal(rfcForwardedRes.status, 403);
+
+    // Valid scoped token: GET -> 405, DELETE -> 204, notification -> 202
     const mcpGetRes = await fetch(mcpUrl, {
       method: "GET",
-      headers: { "x-relay-internal-token": server.internalMcpToken },
+      headers: { "x-relay-internal-token": coordScopedToken },
     });
     assert.equal(mcpGetRes.status, 405);
 
     const mcpDelRes = await fetch(mcpUrl, {
       method: "DELETE",
-      headers: { "x-relay-internal-token": server.internalMcpToken },
+      headers: { "x-relay-internal-token": coordScopedToken },
     });
     assert.equal(mcpDelRes.status, 204);
 
-    const mcpCall = async (memberName: string, body: Record<string, unknown>) => {
+    const mcpCall = async (
+      memberName: string,
+      body: Record<string, unknown> | Array<Record<string, unknown>>,
+      tokenOverride?: string
+    ) => {
+      const scopedToken =
+        tokenOverride ?? server!.swarmManager.issueMemberToken(swarm.id, memberName);
       const res = await fetch(
         `${baseUrl}/internal/mcp/swarms/${swarm.id}/members/${memberName}`,
         {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "x-relay-internal-token": server!.internalMcpToken,
+            "x-relay-internal-token": scopedToken,
           },
           body: JSON.stringify(body),
         }
@@ -623,6 +653,18 @@ describe("Relay Swarm Backend", () => {
       const text = await res.text();
       return { status: res.status, json: text ? JSON.parse(text) : null };
     };
+
+    // JSON-RPC batch array request support
+    const batchRes = await mcpCall("coordinator", [
+      { jsonrpc: "2.0", id: "b1", method: "ping" },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      { jsonrpc: "2.0", id: "b2", method: "server/discover" },
+    ]);
+    assert.equal(batchRes.status, 200);
+    assert.deepEqual(batchRes.json, [
+      { jsonrpc: "2.0", id: "b1", result: {} },
+      { jsonrpc: "2.0", id: "b2", result: {} },
+    ]);
 
     const notifRes = await mcpCall("coordinator", {
       jsonrpc: "2.0",
@@ -703,6 +745,20 @@ describe("Relay Swarm Backend", () => {
       "swarm_read_board",
       "swarm_status",
     ]);
+
+    // Verify worker-a scoped token CANNOT call coordinator endpoint (privilege escalation blocked)
+    const workerScopedToken = server.swarmManager.issueMemberToken(swarm.id, "worker-a");
+    const escalateRes = await mcpCall(
+      "coordinator",
+      {
+        jsonrpc: "2.0",
+        id: 50,
+        method: "tools/call",
+        params: { name: "swarm_add", arguments: { name: "evil", brief: "nope" } },
+      },
+      workerScopedToken
+    );
+    assert.equal(escalateRes.status, 403);
 
     // Verify worker tools/list has exactly 3 tools and denies swarm_add
     const workerToolsRes = await mcpCall("worker-a", {
@@ -823,6 +879,27 @@ describe("Relay Swarm Backend", () => {
       "killed"
     );
     assert.equal(fs.existsSync(addedPayload.member.worktreePath), false);
+    const remainingBranches = execFileSync(
+      "git",
+      ["-C", gitRepoDir, "branch", "--list", "relay-swarm/*"],
+      { encoding: "utf8" }
+    ).trim();
+    assert.equal(remainingBranches, "", "relay-swarm/* git branch should be deleted on killWorker");
+
+    // Completed swarm rejects addWorker and postBoard with 409
+    const addOnCompleted = await api(`/api/swarms/${swarm.id}/workers`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "late-worker", brief: "should fail" }),
+    });
+    assert.equal(addOnCompleted.status, 409);
+
+    const postOnCompleted = await api(`/api/swarms/${swarm.id}/board`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: "should fail" }),
+    });
+    assert.equal(postOnCompleted.status, 409);
 
     const killedToolsRes = await mcpCall("worker-a", {
       jsonrpc: "2.0",
@@ -865,5 +942,223 @@ describe("Relay Swarm Backend", () => {
       return check.status === 404;
     });
     assert.equal(server.db.getSession(addedPayload.member.sessionId), null);
+  });
+
+  it("prevents addWorker races, cleans up disconnected swarm_wait waiters, preserves read cursor, avoids coordinator wake on peer mentions, and enforces caps", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-swarm-hardening-"));
+    const dataDir = path.join(tmpDir, "data");
+    const uploadsDir = path.join(dataDir, "uploads");
+    const gitRepoDir = path.join(tmpDir, "repo");
+    const mockScriptPath = path.join(tmpDir, "mock-swarm-hardening.cjs");
+
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    fs.mkdirSync(gitRepoDir, { recursive: true });
+    execFileSync("git", ["init"], { cwd: gitRepoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.email", "test@relay.local"], { cwd: gitRepoDir, stdio: "ignore" });
+    execFileSync("git", ["config", "user.name", "Relay Test"], { cwd: gitRepoDir, stdio: "ignore" });
+    fs.writeFileSync(path.join(gitRepoDir, "README.md"), "# repo\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: gitRepoDir, stdio: "ignore" });
+    execFileSync("git", ["commit", "-m", "init"], { cwd: gitRepoDir, stdio: "ignore" });
+
+    // Peer-messaging mock script
+    fs.writeFileSync(
+      mockScriptPath,
+      `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let sessionMcp = null;
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+async function callMcp(method, params) {
+  const headers = { "Content-Type": "application/json" };
+  for (const h of sessionMcp.headers || []) headers[h.name] = h.value;
+  const res = await fetch(sessionMcp.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  return res.json();
+}
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    sessionMcp = (msg.params?.mcpServers || [])[0] || null;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-" + Math.random().toString(36).slice(2, 8) } });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = (msg.params?.prompt || []).map((b) => b.text || "").join(" ");
+    if (text.includes("ACTION:PEER_HANDOFF")) {
+      await callMcp("tools/call", { name: "swarm_post", arguments: { text: "@peer-b ACTION:LONG_SLEEP please review this diff" } });
+    } else if (text.includes("ACTION:LONG_SLEEP")) {
+      await new Promise((r) => setTimeout(r, 800));
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+      `,
+      "utf8"
+    );
+
+    const token = "swarm-hardening-token";
+    const config: AppConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      relayToken: token,
+      swarmMaxWorkers: 2,
+      dataDir,
+      uploadsDir,
+      dbPath: path.join(dataDir, "relay.db"),
+      agentsConfigPath: path.join(tmpDir, "agents.json"),
+      defaultCwd: gitRepoDir,
+      homeDir: tmpDir,
+      stUrl: "http://127.0.0.1:8000",
+      stPublicUrl: "http://127.0.0.1:8000",
+      tavernProfileDir: path.join(dataDir, "tp"),
+      tavernAuthPath: path.join(dataDir, "ta.json"),
+      tavernEnabled: false,
+    };
+
+    const agents: AgentProfile[] = [
+      {
+        id: "agy",
+        name: "Agy",
+        subtitle: "Coord",
+        icon: "sparkles",
+        accent: "indigo",
+        command: process.execPath,
+        args: [mockScriptPath],
+      },
+      {
+        id: "codebuddy",
+        name: "CB",
+        subtitle: "Worker",
+        icon: "cpu",
+        accent: "emerald",
+        command: process.execPath,
+        args: [mockScriptPath],
+      },
+    ];
+
+    server = await createRelayServer(config, agents);
+    const { baseUrl } = await server.listen();
+
+    const { swarm, session: coordSession } = await server.swarmManager.createSwarm({
+      title: "Concurrency Swarm",
+      cwd: gitRepoDir,
+    });
+
+    // 1. Empty prompt on coordinator returns 400 and does NOT leave coordinator stuck in "working"
+    await assert.rejects(
+      () => server!.manager.startPrompt(coordSession.id, { text: "   " }),
+      (err: Error & { statusCode?: number }) => err.statusCode === 400
+    );
+    assert.equal(server.swarmManager.getSwarmMember(swarm.id, "coordinator")?.state, "waiting");
+
+    // 2. Concurrent same-name addWorker: one succeeds with intact worktree, other rejects 409 without deleting winner's worktree
+    const [r1, r2] = await Promise.allSettled([
+      server.swarmManager.addWorker(swarm.id, {
+        name: "peer-a",
+        brief: "ACTION:LONG_SLEEP first",
+        workspace: "worktree",
+      }),
+      server.swarmManager.addWorker(swarm.id, {
+        name: "peer-a",
+        brief: "ACTION:LONG_SLEEP duplicate",
+        workspace: "worktree",
+      }),
+    ]);
+    const fulfilled = [r1, r2].filter((r) => r.status === "fulfilled");
+    const rejected = [r1, r2].filter((r) => r.status === "rejected");
+    assert.equal(fulfilled.length, 1);
+    assert.equal(rejected.length, 1);
+    const winner = (fulfilled[0] as PromiseFulfilledResult<Awaited<ReturnType<typeof server.swarmManager.addWorker>>>).value;
+    assert.ok(winner.member.worktreePath && fs.existsSync(winner.member.worktreePath));
+    assert.equal((rejected[0] as PromiseRejectedResult).reason?.statusCode, 409);
+
+    // 3. Disconnected MCP swarm_wait immediately removes waiter
+    const coordToken = server.swarmManager.issueMemberToken(swarm.id, "coordinator");
+    const abortCtrl = new AbortController();
+    const waitFetch = fetch(
+      `${baseUrl}/internal/mcp/swarms/${swarm.id}/members/coordinator`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-relay-internal-token": coordToken,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 77,
+          method: "tools/call",
+          params: {
+            name: "swarm_wait",
+            arguments: { since: 100, mentionsOnly: true, timeoutSeconds: 60 },
+          },
+        }),
+        signal: abortCtrl.signal,
+      }
+    ).catch(() => null);
+
+    await waitFor(() => server!.swarmManager.hasActiveWaiter(swarm.id, "coordinator"));
+    assert.equal(server.swarmManager.hasActiveWaiter(swarm.id, "coordinator"), true);
+    abortCtrl.abort();
+    await waitFetch;
+    await waitFor(() => !server!.swarmManager.hasActiveWaiter(swarm.id, "coordinator"));
+    assert.equal(server.swarmManager.hasActiveWaiter(swarm.id, "coordinator"), false);
+
+    // Wait for peer-a to settle
+    await waitFor(() => !server!.manager.isSessionRunning(winner.member.sessionId));
+
+    // 4. Add second worker peer-b -> hits maxWorkers=2; third worker rejected with 409
+    const peerB = await server.swarmManager.addWorker(swarm.id, {
+      name: "peer-b",
+      brief: "standby",
+      workspace: "inherit",
+    });
+    await waitFor(() => !server!.manager.isSessionRunning(peerB.member.sessionId));
+    await assert.rejects(
+      () => server!.swarmManager.addWorker(swarm.id, { name: "peer-c", brief: "over limit" }),
+      (err: Error & { statusCode?: number }) => err.statusCode === 409
+    );
+
+    // 5. readBoard pagination cursor does NOT skip unread messages past limit
+    await server.swarmManager.postBoard(swarm.id, { sender: "user", text: "msg 1" });
+    await server.swarmManager.postBoard(swarm.id, { sender: "user", text: "msg 2" });
+    await server.swarmManager.postBoard(swarm.id, { sender: "user", text: "msg 3" });
+    const totalHead = server.db.getSwarmHeadSeq(swarm.id);
+    server.db.updateSwarmMember(swarm.id, "coordinator", { lastReadSeq: 0 });
+    const page1 = server.swarmManager.readBoard(swarm.id, "coordinator", { since: 0, limit: 2 });
+    assert.equal(page1.messages.length, 2);
+    const cursorAfterPage1 = server.swarmManager.getSwarmMember(swarm.id, "coordinator")!.lastReadSeq;
+    assert.equal(cursorAfterPage1, page1.messages[1]!.seq);
+    assert.ok(cursorAfterPage1 < totalHead);
+
+    // 6. Worker peer-to-peer @peer-b message wakes peer-b and does NOT wake idle coordinator
+    await waitFor(() => !server!.manager.isSessionRunning(coordSession.id));
+    const coordMsgsBefore = server.db.listMessages(coordSession.id).length;
+    await server.manager.startPrompt(winner.member.sessionId, {
+      text: "ACTION:PEER_HANDOFF",
+      source: "swarm",
+    });
+    await waitFor(() => !server!.manager.isSessionRunning(winner.member.sessionId));
+    await waitFor(() => server!.manager.isSessionRunning(peerB.member.sessionId));
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(
+      server.db.listMessages(coordSession.id).length,
+      coordMsgsBefore,
+      "peer-to-peer worker mention must not wake idle coordinator"
+    );
+    await server.swarmManager.killWorker(swarm.id, "peer-b", { removeWorktree: false });
+
+    // 7. Batch listSwarms returns accurate totals & headSeq
+    const allSwarms = server.db.listSwarms();
+    assert.equal(allSwarms.length, 1);
+    assert.equal(allSwarms[0]!.headSeq, server.db.getSwarmHeadSeq(swarm.id));
+    assert.equal(allSwarms[0]!.members.length, 3);
   });
 });

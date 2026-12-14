@@ -2,6 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import type { RelayDatabase } from "../db.js";
 
+export function normalizeDiskPathForPlatform(
+  filePath: string,
+  platform: NodeJS.Platform = process.platform
+): string {
+  const resolved = path.resolve(filePath);
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
 /** Deletes upload DB rows and disk files for `candidateIds` that are no longer referenced by any message. */
 export function cleanupUploadsByIds(db: RelayDatabase, candidateIds: Iterable<string>): number {
   const unique = Array.from(new Set(candidateIds)).filter(Boolean);
@@ -56,7 +64,7 @@ export function cleanupOrphanUploads(
         removedRecords++;
       }
     } else if (resolvedPath) {
-      knownPaths.add(resolvedPath);
+      knownPaths.add(normalizeDiskPathForPlatform(resolvedPath));
     }
   }
 
@@ -71,7 +79,7 @@ export function cleanupOrphanUploads(
     for (const entry of entries) {
       if (!entry.isFile()) continue;
       const fullPath = path.resolve(uploadsDir, entry.name);
-      if (knownPaths.has(fullPath)) continue;
+      if (knownPaths.has(normalizeDiskPathForPlatform(fullPath))) continue;
       try {
         const stat = fs.statSync(fullPath);
         if (now - stat.mtimeMs >= maxAgeMs) {

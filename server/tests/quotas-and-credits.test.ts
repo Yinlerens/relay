@@ -3,12 +3,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
+import Fastify from "fastify";
 import { accumulateUsageFromMeta, mergeUsageStats } from "../src/acp/manager.js";
 import type { UsageStats } from "../src/acp/types.js";
+import type { AppConfig } from "../src/config.js";
 import { RelayDatabase } from "../src/db.js";
-import { parseJsonFromStdout, scanCodeBuddyQuotas } from "../src/routes/quotas.js";
+import {
+  parseJsonFromStdout,
+  registerQuotaRoutes,
+  resolveAgyBinary,
+  scanCodeBuddyQuotas,
+  type AntigravityQuotaInfo,
+  type CachedJsonlFileSummary,
+} from "../src/routes/quotas.js";
 
-describe("CodeBuddy credit tracking & DB aggregation", () => {
+describe("CodeBuddy credit tracking, async quota scanning & DB aggregation", () => {
   let tmpDir: string | null = null;
   let db: RelayDatabase | null = null;
 
@@ -25,7 +34,6 @@ describe("CodeBuddy credit tracking & DB aggregation", () => {
     const seen = new Set<string>();
     let usage: UsageStats | null = null;
 
-    // First call with messageId
     usage = accumulateUsageFromMeta(usage, seen, {
       "codebuddy.ai/messageId": "msg-1",
       usage: {
@@ -39,7 +47,6 @@ describe("CodeBuddy credit tracking & DB aggregation", () => {
       },
     });
 
-    // Duplicate messageId should be ignored
     usage = accumulateUsageFromMeta(usage, seen, {
       "codebuddy.ai/messageId": "msg-1",
       usage: {
@@ -51,7 +58,6 @@ describe("CodeBuddy credit tracking & DB aggregation", () => {
       },
     });
 
-    // Second distinct call via requestId fallback
     usage = accumulateUsageFromMeta(usage, seen, {
       "codebuddy.ai/requestId": "req-2",
       usage: {
@@ -75,10 +81,8 @@ describe("CodeBuddy credit tracking & DB aggregation", () => {
       originalCredits: 0.7,
     });
 
-    // Merge when res.usage is null -> preserves full CodeBuddy turn usage
     assert.deepEqual(mergeUsageStats(null, usage), usage);
 
-    // Merge when res.usage is present -> preserves res.usage tokens and turn credits
     const merged = mergeUsageStats(
       { inputTokens: 2000, outputTokens: 300, totalTokens: 2300 },
       usage
@@ -173,22 +177,28 @@ describe("CodeBuddy credit tracking & DB aggregation", () => {
     assert.ok(single);
     assert.equal(single.totalCredits, 0.4);
 
+    // Updating assistant message usage recomputes sessions.total_credits accurately
+    db.updateMessage("a2", {
+      usage: { inputTokens: 200, outputTokens: 30, credits: 0.3544, originalCredits: 0.3544 },
+    });
+    assert.equal(db.getSession("sess-1")?.totalCredits, 0.5);
+
     const list = db.listSessions();
     assert.equal(list.length, 2);
-    assert.equal(list.find((s) => s.id === "sess-1")?.totalCredits, 0.4);
+    assert.equal(list.find((s) => s.id === "sess-1")?.totalCredits, 0.5);
     assert.equal(list.find((s) => s.id === "sess-empty")?.totalCredits, 0);
   });
 
-  it("scans CodeBuddy JSONL logs with UTC+8 boundaries and parses agy stdout cleanly", () => {
+  it("streams CodeBuddy JSONL logs asynchronously with configurable timezone, file cache, and Windows binary resolution", async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-quota-scan-"));
     const projDir = path.join(tmpDir, "home-ubuntu");
     fs.mkdirSync(projDir, { recursive: true });
 
     // Fixed reference time: 2026-11-25 11:00:00 +08:00 (2026-11-25T03:00:00Z)
     const nowMs = Date.parse("2026-11-25T03:00:00Z");
-    const todayTs = Date.parse("2026-11-24T16:05:00Z"); // 2026-11-25 00:05 +08:00 (today)
-    const yesterdayMonthTs = Date.parse("2026-11-24T15:55:00Z"); // 2026-11-24 23:55 +08:00 (this month, not today)
-    const prevMonthTs = Date.parse("2026-10-31T15:50:00Z"); // 2026-10-31 23:50 +08:00 (last month)
+    const todayTs = Date.parse("2026-11-24T16:05:00Z"); // 2026-11-25 00:05 +08:00 (today in UTC+8)
+    const yesterdayMonthTs = Date.parse("2026-11-24T15:55:00Z"); // 2026-11-24 23:55 +08:00 (this month, not today in UTC+8)
+    const prevMonthTs = Date.parse("2026-10-31T15:50:00Z"); // 2026-10-31 23:50 +08:00 (last month in UTC+8)
 
     const lines = [
       JSON.stringify({
@@ -211,7 +221,7 @@ describe("CodeBuddy credit tracking & DB aggregation", () => {
             total_tokens: 2000,
             credit: 1.5,
             original_credit: 1.5,
-            quota: { model: "hy4-flash", percent: 0, reset_at: "1795500000" }, // older ts; should NOT overwrite
+            quota: { model: "hy4-flash", percent: 0, reset_at: "1795500000" },
           },
         },
       }),
@@ -228,27 +238,127 @@ describe("CodeBuddy credit tracking & DB aggregation", () => {
       }),
       "not-valid-json",
     ];
-    fs.writeFileSync(path.join(projDir, "session.jsonl"), lines.join("\n"), "utf8");
+    const jsonlPath = path.join(projDir, "session.jsonl");
+    fs.writeFileSync(jsonlPath, lines.join("\n"), "utf8");
 
-    const res = scanCodeBuddyQuotas(tmpDir, nowMs);
+    const fileCache = new Map<string, CachedJsonlFileSummary>();
+    const res = await scanCodeBuddyQuotas(tmpDir, nowMs, {
+      tzOffsetMinutes: 480,
+      fileCache,
+    });
     assert.equal(res.available, true);
     assert.equal(res.todayCredits, 0);
     assert.equal(res.monthCredits, 1.5);
     assert.equal(res.totalCredits, 3.5);
     assert.equal(res.totalSavedCredits, 0.44);
-    assert.equal(res.byModel[0].modelId, "deepseek-v4.1-flash");
-    assert.equal(res.byModel[0].credits, 3.5);
-    assert.equal(res.byModel[0].calls, 2);
-    assert.equal(res.byModel[0].totalTokens, 5000);
-    assert.equal(res.byModel[1].modelId, "hy4flash-free");
-    assert.equal(res.byModel[1].savedCredits, 0.44);
+    assert.equal(res.byModel[0]!.modelId, "deepseek-v4.1-flash");
+    assert.equal(res.byModel[0]!.credits, 3.5);
+    assert.equal(res.byModel[0]!.calls, 2);
+    assert.equal(res.byModel[0]!.totalTokens, 5000);
+    assert.equal(res.byModel[1]!.modelId, "hy4flash-free");
+    assert.equal(res.byModel[1]!.savedCredits, 0.44);
     assert.deepEqual(res.rateQuotas, [
       { model: "hy4-flash", percent: 5, resetAt: 1795618937000 },
     ]);
+    assert.equal(fileCache.size, 1);
+
+    // Same file cached, evaluated in UTC (tzOffsetMinutes=0) -> yesterdayMonthTs (Nov 24 15:55Z) is still not Nov 25 UTC,
+    // while prevMonthTs (Oct 31 15:50Z) is Oct -> verify cache supports dynamic timezone boundaries cleanly
+    const resUtc = await scanCodeBuddyQuotas(tmpDir, Date.parse("2026-11-24T20:00:00Z"), {
+      tzOffsetMinutes: 0,
+      fileCache,
+    });
+    assert.equal(resUtc.todayCredits, 1.5);
+
+    // Windows executable resolution prefers agy.exe / agy.cmd
+    const localBin = path.join(tmpDir, ".local", "bin");
+    fs.mkdirSync(localBin, { recursive: true });
+    const fakeCmd = path.join(localBin, "agy.cmd");
+    fs.writeFileSync(fakeCmd, "@echo off\r\n", "utf8");
+    assert.equal(resolveAgyBinary(tmpDir, "win32"), fakeCmd);
 
     const parsed = parseJsonFromStdout(
       '[warn] debug line\n{"status":"SUCCESS","command":{"data":{"remaining_credits":0}}}\n[info] bye\n'
     );
     assert.equal(parsed.status, "SUCCESS");
+  });
+
+  it("deduplicates concurrent /api/quotas calls, serves TTL cache, and handles errors gracefully", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-quota-route-"));
+    const config: AppConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      relayToken: "tok",
+      dataDir: tmpDir,
+      uploadsDir: path.join(tmpDir, "uploads"),
+      dbPath: path.join(tmpDir, "relay.db"),
+      agentsConfigPath: path.join(tmpDir, "agents.json"),
+      defaultCwd: tmpDir,
+      homeDir: tmpDir,
+      stUrl: "http://127.0.0.1:8000",
+      stPublicUrl: "http://127.0.0.1:8000",
+      tavernProfileDir: path.join(tmpDir, "tp"),
+      tavernAuthPath: path.join(tmpDir, "ta.json"),
+      tavernEnabled: false,
+    };
+
+    let fetchCount = 0;
+    const mockFetchAgy = async (): Promise<AntigravityQuotaInfo> => {
+      fetchCount += 1;
+      await new Promise((r) => setTimeout(r, 60));
+      if (fetchCount === 2) {
+        return {
+          available: false,
+          error: "agy CLI unavailable",
+          description: "",
+          remainingCredits: 0,
+          upgradeUri: null,
+          groups: [],
+        };
+      }
+      return {
+        available: true,
+        error: null,
+        description: "Pro",
+        remainingCredits: 42,
+        upgradeUri: null,
+        groups: [],
+      };
+    };
+
+    const app = Fastify();
+    registerQuotaRoutes(app, config, { fetchAntigravity: mockFetchAgy });
+    try {
+      // Concurrent cold requests share single-flight fetch
+      const [r1, r2, r3] = await Promise.all([
+        app.inject({ method: "GET", url: "/api/quotas" }),
+        app.inject({ method: "GET", url: "/api/quotas" }),
+        app.inject({ method: "GET", url: "/api/quotas" }),
+      ]);
+      assert.equal(r1.statusCode, 200);
+      assert.equal(r2.statusCode, 200);
+      assert.equal(r3.statusCode, 200);
+      assert.equal(fetchCount, 1);
+      assert.equal((r1.json() as { antigravity: { remainingCredits: number } }).antigravity.remainingCredits, 42);
+
+      // Cached hit does not re-fetch
+      const rCached = await app.inject({ method: "GET", url: "/api/quotas" });
+      assert.equal(rCached.statusCode, 200);
+      assert.equal(fetchCount, 1);
+
+      // Explicit refresh=1 bypasses cache and surfaces degraded agy info cleanly
+      const rRefresh = await app.inject({ method: "GET", url: "/api/quotas?refresh=1" });
+      assert.equal(rRefresh.statusCode, 200);
+      assert.equal(fetchCount, 2);
+      const body = rRefresh.json() as {
+        antigravity: { available: boolean; error: string | null };
+        codebuddy: { available: boolean };
+      };
+      assert.equal(body.antigravity.available, false);
+      assert.match(body.antigravity.error ?? "", /unavailable/);
+      assert.equal(body.codebuddy.available, true);
+    } finally {
+      await app.close();
+    }
   });
 });

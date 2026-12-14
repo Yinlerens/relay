@@ -11,7 +11,8 @@ import type {
 } from "../db.js";
 import { sendBarkNotification } from "../utils/bark.js";
 import { cleanupUploadsByIds } from "../utils/uploads-cleanup.js";
-import { AcpClient } from "./client.js";
+import { AcpClient, type AcpPermissionAuditEntry } from "./client.js";
+import { RelayEventBus, type WsEventEnvelope } from "./event-bus.js";
 import type {
   AcpConfigOption,
   AcpConfigOptionChoice,
@@ -27,12 +28,7 @@ import type {
   UsageStats,
 } from "./types.js";
 
-export interface WsEventEnvelope {
-  type: string;
-  sessionId: string;
-  payload: unknown;
-  ts: number;
-}
+export { RelayEventBus, type WsEventEnvelope } from "./event-bus.js";
 
 export type SessionLaunchHook = (
   session: SessionSummary,
@@ -63,6 +59,12 @@ export interface TurnFinishedEvent {
 export type TurnFinishedHook = (ev: TurnFinishedEvent) => void | Promise<void>;
 export type SessionDeletedHook = (session: SessionSummary) => void | Promise<void>;
 
+export interface SessionManagerOptions {
+  eventBus?: RelayEventBus;
+  cancelGraceMs?: number;
+  onPermissionAudit?: (entry: AcpPermissionAuditEntry) => void;
+}
+
 interface WorkerEntry {
   sessionId: string;
   acpSessionId: string;
@@ -79,6 +81,7 @@ interface PreparedPromptBlock {
 
 interface ActiveTurn {
   sessionId: string;
+  cwd: string;
   assistantMessageId: string;
   content: string;
   thinking: string;
@@ -92,12 +95,16 @@ interface ActiveTurn {
   acceptingUpdates: boolean;
   sawToolSinceLastText: boolean;
   lastFlushAt: number;
+  cancelGraceTimer: NodeJS.Timeout | null;
 }
 
 const IDLE_TTL_MS = 30 * 60_000;
 const MODEL_PROBE_TTL_MS = 10 * 60_000;
+const DEFAULT_CANCEL_GRACE_MS = 10_000;
 const MAX_TURN_IMAGES = 12;
 const MAX_TURN_IMAGE_BYTES = 25 * 1024 * 1024;
+const MAX_PROMPT_ATTACHMENTS = 16;
+const MAX_PROMPT_ATTACHMENTS_TOTAL_BYTES = 50 * 1024 * 1024;
 
 const IMAGE_EXT_TO_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -116,6 +123,107 @@ const MIME_TO_IMAGE_EXT: Record<string, string> = {
   "image/gif": ".gif",
   "image/bmp": ".bmp",
 };
+
+const SAFE_PROMPT_IMAGE_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/webp",
+  "image/gif",
+  "image/bmp",
+]);
+
+function httpError(statusCode: number, message: string): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
+}
+
+function normalizeForPlatformCompare(p: string): string {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function canonicalizeNearestExisting(targetPath: string): string {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    // Walk up until we find an existing ancestor so symlinked roots are still resolved.
+    const pending: string[] = [];
+    let current = resolved;
+    while (true) {
+      const parent = path.dirname(current);
+      if (parent === current) {
+        return resolved;
+      }
+      pending.unshift(path.basename(current));
+      current = parent;
+      try {
+        const realAncestor = fs.realpathSync(current);
+        return path.join(realAncestor, ...pending);
+      } catch {
+        // continue walking up
+      }
+    }
+  }
+}
+
+export function isPathInsideDir(candidatePath: string, rootDir: string): boolean {
+  const normRoot = normalizeForPlatformCompare(canonicalizeNearestExisting(rootDir));
+  const normTarget = normalizeForPlatformCompare(canonicalizeNearestExisting(candidatePath));
+  const rel = path.relative(normRoot, normTarget);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+const FORBIDDEN_SYSTEM_DIRS_POSIX = ["/etc", "/proc", "/sys", "/dev", "/boot"];
+const FORBIDDEN_SYSTEM_DIRS_WIN = ["c:\\windows\\system32", "c:\\windows\\syswow64"];
+
+export function resolveAndValidateCwd(rawCwd: string | undefined, config: AppConfig): string {
+  const trimmed = (rawCwd ?? "").trim();
+  if (trimmed.includes("\0")) {
+    throw httpError(400, "Invalid cwd: contains null byte");
+  }
+  if (/^\\\\[?.]\\/.test(trimmed)) {
+    throw httpError(400, "Invalid cwd: device paths are not allowed");
+  }
+
+  const resolved = trimmed
+    ? path.isAbsolute(trimmed)
+      ? path.resolve(trimmed)
+      : path.resolve(config.defaultCwd, trimmed)
+    : path.resolve(config.defaultCwd);
+
+  const parsedRoot = path.parse(resolved).root;
+  if (normalizeForPlatformCompare(resolved) === normalizeForPlatformCompare(parsedRoot)) {
+    throw httpError(400, "Invalid cwd: filesystem root directory is not allowed");
+  }
+
+  const canonical = canonicalizeNearestExisting(resolved);
+  const canonicalNorm = normalizeForPlatformCompare(canonical);
+  const forbiddenDirs =
+    process.platform === "win32" ? FORBIDDEN_SYSTEM_DIRS_WIN : FORBIDDEN_SYSTEM_DIRS_POSIX;
+  for (const forbidden of forbiddenDirs) {
+    const fNorm = normalizeForPlatformCompare(forbidden);
+    if (canonicalNorm === fNorm || canonicalNorm.startsWith(`${fNorm}${path.sep}`)) {
+      throw httpError(400, `Invalid cwd: system directory is not allowed (${resolved})`);
+    }
+  }
+
+  if (config.allowedCwdRoots && config.allowedCwdRoots.length > 0) {
+    const allowedRoots = [
+      ...config.allowedCwdRoots,
+      config.defaultCwd,
+      path.join(config.dataDir, "worktrees"),
+    ];
+    const allowed = allowedRoots.some((root) => isPathInsideDir(canonical, root));
+    if (!allowed) {
+      throw httpError(400, "Invalid cwd: outside configured allowed workspace roots");
+    }
+  }
+
+  return resolved;
+}
 
 export function roundCredits(value: number): number {
   return Math.round(value * 10_000) / 10_000;
@@ -180,7 +288,10 @@ export function accumulateUsageFromMeta(
   const acc: UsageStats = usage ? { ...usage } : {};
   let touched = false;
 
-  const addInt = (targetKey: "inputTokens" | "outputTokens" | "cachedReadTokens" | "thoughtTokens" | "totalTokens", rawVal: unknown) => {
+  const addInt = (
+    targetKey: "inputTokens" | "outputTokens" | "cachedReadTokens" | "thoughtTokens" | "totalTokens",
+    rawVal: unknown
+  ) => {
     if (typeof rawVal === "number" && Number.isFinite(rawVal)) {
       acc[targetKey] = (acc[targetKey] ?? 0) + rawVal;
       touched = true;
@@ -445,24 +556,44 @@ function extractCommands(raw: unknown): AcpSlashCommand[] {
 }
 
 export class SessionManager {
+  readonly eventBus: RelayEventBus;
   private readonly workers = new Map<string, WorkerEntry>();
+  private readonly pendingWorkers = new Map<string, Promise<WorkerEntry>>();
+  private readonly loadingSessions = new Set<string>();
+  private readonly deletedSessions = new Set<string>();
+  private readonly startingTurns = new Set<string>();
   private readonly activeTurns = new Map<string, ActiveTurn>();
-  private readonly listeners = new Set<(ev: WsEventEnvelope) => void>();
-  private sessionLaunchHook: SessionLaunchHook | null = null;
-  private beforePromptHook: BeforePromptHook | null = null;
+  private primaryLaunchHook: SessionLaunchHook | null = null;
+  private readonly extraLaunchHooks = new Set<SessionLaunchHook>();
+  private primaryBeforePromptHook: BeforePromptHook | null = null;
+  private readonly extraBeforePromptHooks = new Set<BeforePromptHook>();
   private readonly turnFinishedListeners = new Set<TurnFinishedHook>();
   private readonly sessionDeletedListeners = new Set<SessionDeletedHook>();
   private readonly modelProbeCache = new Map<
     string,
     { models: AcpModelInfo[]; defaultModelId: string | null; fetchedAt: number }
   >();
+  private readonly pendingModelProbes = new Map<
+    string,
+    Promise<{ agentId: string; models: AcpModelInfo[]; defaultModelId: string | null }>
+  >();
+  private readonly cancelGraceMs: number;
+  private readonly onPermissionAudit?: (entry: AcpPermissionAuditEntry) => void;
   private disposed = false;
 
   constructor(
     private readonly config: AppConfig,
     private readonly db: RelayDatabase,
-    private agents: AgentProfile[]
-  ) {}
+    private agents: AgentProfile[],
+    options?: SessionManagerOptions
+  ) {
+    this.eventBus = options?.eventBus ?? new RelayEventBus();
+    this.cancelGraceMs =
+      typeof options?.cancelGraceMs === "number" && options.cancelGraceMs > 0
+        ? options.cancelGraceMs
+        : DEFAULT_CANCEL_GRACE_MS;
+    this.onPermissionAudit = options?.onPermissionAudit;
+  }
 
   setAgents(agents: AgentProfile[]): void {
     this.agents = agents;
@@ -485,16 +616,29 @@ export class SessionManager {
   }
 
   subscribe(fn: (ev: WsEventEnvelope) => void): () => void {
-    this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
+    return this.eventBus.subscribe(fn);
   }
 
   setSessionLaunchHook(hook: SessionLaunchHook | null): void {
-    this.sessionLaunchHook = hook;
+    this.primaryLaunchHook = hook;
+  }
+
+  addSessionLaunchHook(hook: SessionLaunchHook): () => void {
+    this.extraLaunchHooks.add(hook);
+    return () => {
+      this.extraLaunchHooks.delete(hook);
+    };
   }
 
   setBeforePromptHook(hook: BeforePromptHook | null): void {
-    this.beforePromptHook = hook;
+    this.primaryBeforePromptHook = hook;
+  }
+
+  addBeforePromptHook(hook: BeforePromptHook): () => void {
+    this.extraBeforePromptHooks.add(hook);
+    return () => {
+      this.extraBeforePromptHooks.delete(hook);
+    };
   }
 
   onTurnFinished(hook: TurnFinishedHook): () => void {
@@ -512,14 +656,56 @@ export class SessionManager {
   }
 
   private emit(type: string, sessionId: string, payload: unknown): void {
-    const ev: WsEventEnvelope = { type, sessionId, payload, ts: Date.now() };
-    for (const fn of this.listeners) {
-      try {
-        fn(ev);
-      } catch {
-        // ignore listener failure
+    this.eventBus.emit(type, sessionId, payload);
+  }
+
+  private runSessionLaunchHooks(
+    session: SessionSummary,
+    agent: AgentProfile
+  ): AcpSessionLaunchOptions | undefined {
+    const hooks: SessionLaunchHook[] = [];
+    if (this.primaryLaunchHook) hooks.push(this.primaryLaunchHook);
+    for (const h of this.extraLaunchHooks) hooks.push(h);
+    if (hooks.length === 0) return undefined;
+
+    const mcpServers: NonNullable<AcpSessionLaunchOptions["mcpServers"]> = [];
+    let meta: Record<string, unknown> | undefined;
+
+    for (const hook of hooks) {
+      const res = hook(session, agent);
+      if (!res) continue;
+      if (Array.isArray(res.mcpServers) && res.mcpServers.length > 0) {
+        mcpServers.push(...res.mcpServers);
+      }
+      if (res.meta && Object.keys(res.meta).length > 0) {
+        meta = { ...(meta ?? {}), ...res.meta };
       }
     }
+
+    if (mcpServers.length === 0 && !meta) return undefined;
+    return {
+      ...(mcpServers.length > 0 ? { mcpServers } : {}),
+      ...(meta ? { meta } : {}),
+    };
+  }
+
+  private runBeforePromptHooks(
+    session: SessionSummary,
+    input: { text: string; source: "user" | "swarm" }
+  ): BeforePromptResult | undefined {
+    const hooks: BeforePromptHook[] = [];
+    if (this.primaryBeforePromptHook) hooks.push(this.primaryBeforePromptHook);
+    for (const h of this.extraBeforePromptHooks) hooks.push(h);
+    if (hooks.length === 0) return undefined;
+
+    const notes: string[] = [];
+    for (const hook of hooks) {
+      const res = hook(session, input);
+      if (res?.prefixSystemNote && res.prefixSystemNote.trim()) {
+        notes.push(res.prefixSystemNote);
+      }
+    }
+    return notes.length > 0 ? { prefixSystemNote: notes.join("\n\n") } : undefined;
   }
 
   private notifyTurnFinished(ev: TurnFinishedEvent): void {
@@ -537,27 +723,27 @@ export class SessionManager {
     }
   }
 
-  private notifySessionDeleted(session: SessionSummary): void {
+  private async notifySessionDeleted(session: SessionSummary): Promise<void> {
+    const pending: Promise<unknown>[] = [];
     for (const hook of this.sessionDeletedListeners) {
       try {
         const res = hook(session);
-        if (res && typeof (res as Promise<void>).catch === "function") {
-          (res as Promise<void>).catch(() => {
-            // ignore hook failure
-          });
+        if (res && typeof (res as Promise<void>).then === "function") {
+          pending.push(res);
         }
       } catch {
         // ignore hook failure
       }
+    }
+    if (pending.length > 0) {
+      await Promise.allSettled(pending);
     }
   }
 
   private findAgent(agentId: string): AgentProfile {
     const found = this.agents.find((a) => a.id === agentId);
     if (!found) {
-      const err = new Error(`Unknown agent: ${agentId}`) as Error & { statusCode?: number };
-      err.statusCode = 404;
-      throw err;
+      throw httpError(404, `Unknown agent: ${agentId}`);
     }
     return found;
   }
@@ -598,30 +784,49 @@ export class SessionManager {
       };
     }
 
-    const client = new AcpClient(agent.command, agent.args, agent.env);
-    client.start(this.config.defaultCwd);
-    try {
-      await client.initialize();
-      const res = await client.newSession(this.config.defaultCwd);
-      const cfg = extractConfigOptions(res.configOptions);
-      const extracted = extractEffectiveModels(res.models, cfg);
-      const defaultModelId = resolvePreferredDefaultModelId(
-        agent,
-        extracted.availableModels,
-        extracted.currentModelId
-      );
-      this.modelProbeCache.set(agent.id, {
-        models: extracted.availableModels,
-        defaultModelId,
-        fetchedAt: Date.now(),
+    const inFlight = this.pendingModelProbes.get(agent.id);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const probePromise = (async () => {
+      const client = new AcpClient(agent.command, agent.args, agent.env, {
+        permissionPolicy: this.config.acpPermissionPolicy,
+        onPermissionAudit: this.onPermissionAudit,
       });
-      return {
-        agentId: agent.id,
-        models: extracted.availableModels,
-        defaultModelId,
-      };
+      client.start(this.config.defaultCwd);
+      try {
+        await client.initialize();
+        const res = await client.newSession(this.config.defaultCwd);
+        const cfg = extractConfigOptions(res.configOptions);
+        const extracted = extractEffectiveModels(res.models, cfg);
+        const defaultModelId = resolvePreferredDefaultModelId(
+          agent,
+          extracted.availableModels,
+          extracted.currentModelId
+        );
+        this.modelProbeCache.set(agent.id, {
+          models: extracted.availableModels,
+          defaultModelId,
+          fetchedAt: Date.now(),
+        });
+        return {
+          agentId: agent.id,
+          models: extracted.availableModels,
+          defaultModelId,
+        };
+      } finally {
+        await client.dispose();
+      }
+    })();
+
+    this.pendingModelProbes.set(agent.id, probePromise);
+    try {
+      return await probePromise;
     } finally {
-      await client.dispose();
+      if (this.pendingModelProbes.get(agent.id) === probePromise) {
+        this.pendingModelProbes.delete(agent.id);
+      }
     }
   }
 
@@ -629,8 +834,11 @@ export class SessionManager {
     if (entry.idleTimer) clearTimeout(entry.idleTimer);
     entry.idleTimer = setTimeout(() => {
       if (!this.activeTurns.has(entry.sessionId)) {
-        entry.client.dispose();
-        this.workers.delete(entry.sessionId);
+        const current = this.workers.get(entry.sessionId);
+        if (current === entry) {
+          this.workers.delete(entry.sessionId);
+        }
+        void entry.client.dispose();
       }
     }, IDLE_TTL_MS);
     entry.idleTimer.unref();
@@ -638,6 +846,8 @@ export class SessionManager {
 
   private spawnClient(sessionId: string, agent: AgentProfile, cwd: string): AcpClient {
     const client = new AcpClient(agent.command, agent.args, agent.env, {
+      permissionPolicy: this.config.acpPermissionPolicy,
+      onPermissionAudit: this.onPermissionAudit,
       onNotification: (msg) => this.handleNotification(sessionId, msg),
       onExit: () => {
         const w = this.workers.get(sessionId);
@@ -689,15 +899,35 @@ export class SessionManager {
   }
 
   private async ensureWorker(session: SessionSummary): Promise<WorkerEntry> {
+    if (this.disposed || this.deletedSessions.has(session.id)) {
+      throw httpError(404, "Session not found");
+    }
     const existing = this.workers.get(session.id);
     if (existing && existing.client.isAlive) {
       this.refreshIdleTimer(existing);
       return existing;
     }
 
+    const inFlight = this.pendingWorkers.get(session.id);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const workerPromise = this.spawnAndAttachWorker(session);
+    this.pendingWorkers.set(session.id, workerPromise);
+    try {
+      return await workerPromise;
+    } finally {
+      if (this.pendingWorkers.get(session.id) === workerPromise) {
+        this.pendingWorkers.delete(session.id);
+      }
+    }
+  }
+
+  private async spawnAndAttachWorker(session: SessionSummary): Promise<WorkerEntry> {
     const agent = this.findAgent(session.agentId);
     const cwd = fs.existsSync(session.cwd) ? session.cwd : this.config.defaultCwd;
-    const launchOptions = this.sessionLaunchHook?.(session, agent);
+    const launchOptions = this.runSessionLaunchHooks(session, agent);
     const savedModelId = session.currentModelId;
     const client = this.spawnClient(session.id, agent, cwd);
 
@@ -709,30 +939,39 @@ export class SessionManager {
       let createdFresh = false;
 
       if (acpSessionId) {
-        if (client.supportsResumeSession && !client.supportsLoadSession) {
-          try {
-            initRes = await client.resumeSession(acpSessionId, cwd, launchOptions);
-          } catch {
-            initRes = null;
-            acpSessionId = null;
-          }
-        } else {
-          try {
-            initRes = await client.loadSession(acpSessionId, cwd, launchOptions);
-          } catch (err) {
-            if (isMethodNotFoundError(err)) {
-              try {
-                initRes = await client.resumeSession(acpSessionId, cwd, launchOptions);
-              } catch {
-                initRes = null;
-                acpSessionId = null;
-              }
-            } else {
+        this.loadingSessions.add(session.id);
+        try {
+          if (client.supportsResumeSession && !client.supportsLoadSession) {
+            try {
+              initRes = await client.resumeSession(acpSessionId, cwd, launchOptions);
+            } catch {
               initRes = null;
               acpSessionId = null;
             }
+          } else {
+            try {
+              initRes = await client.loadSession(acpSessionId, cwd, launchOptions);
+            } catch (err) {
+              if (isMethodNotFoundError(err)) {
+                try {
+                  initRes = await client.resumeSession(acpSessionId, cwd, launchOptions);
+                } catch {
+                  initRes = null;
+                  acpSessionId = null;
+                }
+              } else {
+                initRes = null;
+                acpSessionId = null;
+              }
+            }
           }
+        } finally {
+          this.loadingSessions.delete(session.id);
         }
+      }
+
+      if (this.disposed || this.deletedSessions.has(session.id) || !this.db.getSession(session.id)) {
+        throw httpError(404, "Session not found");
       }
 
       if (!initRes || !acpSessionId) {
@@ -741,6 +980,9 @@ export class SessionManager {
         acpSessionId = String(initRes.sessionId || "");
         if (!acpSessionId) {
           throw new Error("ACP session/new did not return sessionId");
+        }
+        if (this.disposed || this.deletedSessions.has(session.id) || !this.db.getSession(session.id)) {
+          throw httpError(404, "Session not found");
         }
         this.db.updateSession(session.id, { acpSessionId });
       }
@@ -773,25 +1015,37 @@ export class SessionManager {
             desiredModelId,
             initModels.usesConfigModel
           );
-          const patch: Parameters<RelayDatabase["updateSession"]>[1] = {
-            currentModelId: desiredModelId,
-            touchUpdatedAt: false,
-          };
-          const setCfg = extractConfigOptions(setRes?.configOptions);
-          const baseCfg = setCfg.length > 0 ? setCfg : initConfigOptions;
-          if (baseCfg.length > 0) {
-            patch.configOptions = syncModelConfigOption(baseCfg, desiredModelId);
-            if (initModels.usesConfigModel) {
-              const refreshedModels = extractEffectiveModels(setRes?.models, baseCfg);
-              if (refreshedModels.availableModels.length > 0) {
-                patch.availableModels = refreshedModels.availableModels;
+          if (!this.deletedSessions.has(session.id) && this.db.getSession(session.id)) {
+            const patch: Parameters<RelayDatabase["updateSession"]>[1] = {
+              currentModelId: desiredModelId,
+              touchUpdatedAt: false,
+            };
+            const setCfg = extractConfigOptions(setRes?.configOptions);
+            const baseCfg = setCfg.length > 0 ? setCfg : initConfigOptions;
+            if (baseCfg.length > 0) {
+              patch.configOptions = syncModelConfigOption(baseCfg, desiredModelId);
+              if (initModels.usesConfigModel) {
+                const refreshedModels = extractEffectiveModels(setRes?.models, baseCfg);
+                if (refreshedModels.availableModels.length > 0) {
+                  patch.availableModels = refreshedModels.availableModels;
+                }
               }
             }
+            this.db.updateSession(session.id, patch);
           }
-          this.db.updateSession(session.id, patch);
         } catch {
           // ignore if model is no longer selectable
         }
+      }
+
+      if (this.disposed || this.deletedSessions.has(session.id) || !this.db.getSession(session.id)) {
+        throw httpError(404, "Session not found");
+      }
+
+      const prevWorker = this.workers.get(session.id);
+      if (prevWorker && prevWorker.client !== client) {
+        if (prevWorker.idleTimer) clearTimeout(prevWorker.idleTimer);
+        void prevWorker.client.dispose();
       }
 
       const entry: WorkerEntry = {
@@ -823,12 +1077,14 @@ export class SessionManager {
     launchOptions?: AcpSessionLaunchOptions;
   }): Promise<SessionSummary> {
     const agent = this.findAgent(input.agentId);
-    const cwd = (input.cwd || this.config.defaultCwd).trim() || this.config.defaultCwd;
+    const cwd = resolveAndValidateCwd(input.cwd, this.config);
     fs.mkdirSync(cwd, { recursive: true });
 
     const id = crypto.randomUUID();
     const now = Date.now();
-    const title = (input.title || "新对话").trim() || "新对话";
+    const explicitTitle = (input.title || "").trim();
+    const title = explicitTitle || "新对话";
+    const titleCustomized = Boolean(explicitTitle && explicitTitle !== "新对话");
 
     const client = this.spawnClient(id, agent, cwd);
     try {
@@ -892,6 +1148,7 @@ export class SessionManager {
         swarmRole: input.swarmRole ?? null,
         swarmMemberName: input.swarmMemberName ?? null,
         worktreeBranch: input.worktreeBranch ?? null,
+        titleCustomized,
         now,
       });
 
@@ -906,8 +1163,8 @@ export class SessionManager {
       this.workers.set(id, entry);
       this.refreshIdleTimer(entry);
 
-      // Some CLIs send initial config_option_update right after session/new
-      await new Promise((r) => setTimeout(r, 80));
+      // Yield once for any already-buffered initial notifications without artificial delay
+      await new Promise<void>((r) => setImmediate(r));
       const latest = this.db.getSession(id, this.getRunningSessionIds()) || created;
       this.emit("session_created", id, { session: latest });
       return latest;
@@ -922,7 +1179,13 @@ export class SessionManager {
     if (turn) {
       turn.cancelled = true;
       turn.acceptingUpdates = false;
-      this.activeTurns.delete(sessionId);
+      if (turn.cancelGraceTimer) {
+        clearTimeout(turn.cancelGraceTimer);
+        turn.cancelGraceTimer = null;
+      }
+      if (this.activeTurns.get(sessionId) === turn) {
+        this.activeTurns.delete(sessionId);
+      }
     }
     const worker = this.workers.get(sessionId);
     if (worker) {
@@ -932,21 +1195,48 @@ export class SessionManager {
     }
   }
 
-  deleteSession(sessionId: string, opts?: { skipDeletedHooks?: boolean }): boolean {
+  async deleteSession(
+    sessionId: string,
+    opts?: { skipDeletedHooks?: boolean }
+  ): Promise<boolean> {
+    this.deletedSessions.add(sessionId);
     const existing = this.db.getSession(sessionId, this.getRunningSessionIds());
     const candidateUploadIds = this.db.listSessionAttachmentIds(sessionId);
+
     const turn = this.activeTurns.get(sessionId);
     if (turn) {
       turn.cancelled = true;
       turn.acceptingUpdates = false;
-      this.activeTurns.delete(sessionId);
+      if (turn.cancelGraceTimer) {
+        clearTimeout(turn.cancelGraceTimer);
+        turn.cancelGraceTimer = null;
+      }
+      if (this.activeTurns.get(sessionId) === turn) {
+        this.activeTurns.delete(sessionId);
+      }
     }
+
+    const pendingWorker = this.pendingWorkers.get(sessionId);
+    if (pendingWorker) {
+      try {
+        const entry = await pendingWorker;
+        if (entry.idleTimer) clearTimeout(entry.idleTimer);
+        if (this.workers.get(sessionId) === entry) {
+          this.workers.delete(sessionId);
+        }
+        await entry.client.dispose();
+      } catch {
+        // spawnAndAttachWorker already disposed its client on abort
+      }
+    }
+
     const worker = this.workers.get(sessionId);
     if (worker) {
       if (worker.idleTimer) clearTimeout(worker.idleTimer);
-      void worker.client.dispose();
       this.workers.delete(sessionId);
+      await worker.client.dispose();
     }
+
     const deleted = this.db.deleteSession(sessionId);
     if (deleted) {
       if (candidateUploadIds.length > 0) {
@@ -954,7 +1244,7 @@ export class SessionManager {
       }
       this.emit("session_deleted", sessionId, { sessionId });
       if (!opts?.skipDeletedHooks && existing) {
-        this.notifySessionDeleted(existing);
+        await this.notifySessionDeleted(existing);
       }
     }
     return deleted;
@@ -966,24 +1256,41 @@ export class SessionManager {
   ): Promise<SessionSummary> {
     const session = this.db.getSession(sessionId, this.getRunningSessionIds());
     if (!session) {
-      throw new Error("Session not found");
+      throw httpError(404, "Session not found");
     }
+
+    if (input.kind === "model") {
+      if (typeof input.value !== "string" || !input.value.trim()) {
+        throw httpError(400, "Model ID must be a string");
+      }
+    } else if (input.kind === "mode") {
+      if (typeof input.value !== "string" || !input.value.trim()) {
+        throw httpError(400, "Mode ID must be a string");
+      }
+    } else if (input.kind === "config") {
+      if (!input.configId || !input.configId.trim()) {
+        throw httpError(400, "configId is required");
+      }
+    } else {
+      throw httpError(400, "Unsupported config kind");
+    }
+
     const worker = await this.ensureWorker(session);
 
     if (input.kind === "model") {
-      if (typeof input.value !== "string") throw new Error("Model ID must be a string");
+      const modelVal = String(input.value);
       const res = await applyModelOnClient(
         worker.client,
         worker.acpSessionId,
-        input.value,
+        modelVal,
         worker.usesConfigModel
       );
       const patch: Parameters<RelayDatabase["updateSession"]>[1] = {
-        currentModelId: input.value,
+        currentModelId: modelVal,
       };
       const cfg = extractConfigOptions(res.configOptions);
       if (cfg.length > 0) {
-        patch.configOptions = syncModelConfigOption(cfg, input.value);
+        patch.configOptions = syncModelConfigOption(cfg, modelVal);
         if (worker.usesConfigModel) {
           const refreshedModels = extractEffectiveModels(res.models, cfg);
           if (refreshedModels.availableModels.length > 0) {
@@ -991,29 +1298,29 @@ export class SessionManager {
           }
         }
       } else if (session.configOptions.length > 0) {
-        patch.configOptions = syncModelConfigOption(session.configOptions, input.value);
+        patch.configOptions = syncModelConfigOption(session.configOptions, modelVal);
       }
       this.db.updateSession(sessionId, patch);
     } else if (input.kind === "mode") {
-      if (typeof input.value !== "string") throw new Error("Mode ID must be a string");
-      const res = await worker.client.setMode(worker.acpSessionId, input.value);
+      const modeVal = String(input.value);
+      const res = await worker.client.setMode(worker.acpSessionId, modeVal);
       const patch: Parameters<RelayDatabase["updateSession"]>[1] = {
-        currentModeId: input.value,
+        currentModeId: modeVal,
       };
       const cfg = extractConfigOptions(res.configOptions);
       if (cfg.length > 0) patch.configOptions = cfg;
       this.db.updateSession(sessionId, patch);
     } else if (input.kind === "config") {
-      if (!input.configId) throw new Error("configId is required");
+      const configId = input.configId!;
       const res = await worker.client.setConfigOption(
         worker.acpSessionId,
-        input.configId,
+        configId,
         input.value
       );
       const cfg = extractConfigOptions(res.configOptions);
       if (cfg.length > 0) {
         const syncedCfg =
-          input.configId === "model" && typeof input.value === "string"
+          configId === "model" && typeof input.value === "string"
             ? syncModelConfigOption(cfg, input.value)
             : cfg;
         const patch: Parameters<RelayDatabase["updateSession"]>[1] = { configOptions: syncedCfg };
@@ -1021,25 +1328,28 @@ export class SessionManager {
         if (modeOpt && typeof modeOpt.currentValue === "string") {
           patch.currentModeId = modeOpt.currentValue;
         }
-        if (input.configId === "model" && typeof input.value === "string") {
+        if (configId === "model" && typeof input.value === "string") {
           patch.currentModelId = input.value;
         }
         this.db.updateSession(sessionId, patch);
       } else {
         const updatedOpts = session.configOptions.map((opt) =>
-          opt.id === input.configId ? { ...opt, currentValue: input.value } : opt
+          opt.id === configId ? { ...opt, currentValue: input.value } : opt
         );
         const patch: Parameters<RelayDatabase["updateSession"]>[1] = {
           configOptions: updatedOpts,
         };
-        if (input.configId === "model" && typeof input.value === "string") {
+        if (configId === "model" && typeof input.value === "string") {
           patch.currentModelId = input.value;
         }
         this.db.updateSession(sessionId, patch);
       }
     }
 
-    const updated = this.db.getSession(sessionId, this.getRunningSessionIds())!;
+    const updated = this.db.getSession(sessionId, this.getRunningSessionIds());
+    if (!updated) {
+      throw httpError(404, "Session not found");
+    }
     this.emit("config_updated", sessionId, { session: updated });
     return updated;
   }
@@ -1055,134 +1365,183 @@ export class SessionManager {
   ): Promise<{ userMessage: MessageRecord; assistantMessage: MessageRecord }> {
     const session = this.db.getSession(sessionId, this.getRunningSessionIds());
     if (!session) {
-      const err = new Error("Session not found") as Error & { statusCode?: number };
-      err.statusCode = 404;
-      throw err;
+      throw httpError(404, "Session not found");
     }
-    if (this.activeTurns.has(sessionId)) {
-      const err = new Error("Session already has an active turn");
-      (err as Error & { statusCode?: number }).statusCode = 409;
-      throw err;
+    if (this.activeTurns.has(sessionId) || this.startingTurns.has(sessionId)) {
+      throw httpError(409, "Session already has an active turn");
     }
 
-    const attachmentRefs: AttachmentRef[] = [];
-    const preparedBlocks: PreparedPromptBlock[] = [];
-    const fileNotes: string[] = [];
+    const uploadIds = Array.isArray(input.attachmentIds) ? input.attachmentIds : [];
+    if (uploadIds.length > MAX_PROMPT_ATTACHMENTS) {
+      throw httpError(400, `Too many attachments (max ${MAX_PROMPT_ATTACHMENTS})`);
+    }
 
-    for (const uploadId of input.attachmentIds || []) {
-      const rec = this.db.getUpload(uploadId);
-      if (!rec || !fs.existsSync(rec.diskPath)) continue;
-      const isImage = rec.mimeType.startsWith("image/");
-      attachmentRefs.push({
-        id: rec.id,
-        filename: rec.filename,
-        mimeType: rec.mimeType,
-        sizeBytes: rec.sizeBytes,
-        isImage,
+    this.startingTurns.add(sessionId);
+    try {
+      const attachmentRefs: AttachmentRef[] = [];
+      const preparedBlocks: PreparedPromptBlock[] = [];
+      const fileNotes: string[] = [];
+      let totalAttachmentBytes = 0;
+
+      for (const uploadId of uploadIds) {
+        const rec = this.db.getUpload(uploadId);
+        if (!rec) continue;
+        let stat: fs.Stats;
+        try {
+          stat = await fs.promises.stat(rec.diskPath);
+        } catch {
+          continue;
+        }
+        if (!stat.isFile()) continue;
+        totalAttachmentBytes += stat.size;
+        if (totalAttachmentBytes > MAX_PROMPT_ATTACHMENTS_TOTAL_BYTES) {
+          throw httpError(400, "Total attachment size exceeds limit");
+        }
+
+        const lowerMime = rec.mimeType.toLowerCase();
+        const isImage = SAFE_PROMPT_IMAGE_MIMES.has(lowerMime);
+        attachmentRefs.push({
+          id: rec.id,
+          filename: rec.filename,
+          mimeType: rec.mimeType,
+          sizeBytes: rec.sizeBytes,
+          isImage,
+        });
+
+        if (isImage) {
+          const buf = await fs.promises.readFile(rec.diskPath);
+          const b64 = buf.toString("base64");
+          preparedBlocks.push({
+            block: {
+              type: "image",
+              data: b64,
+              mimeType: rec.mimeType,
+            },
+            fallbackText: `[已上传图片附件: ${rec.filename} (${rec.mimeType}) -> ${rec.diskPath}]`,
+          });
+        } else {
+          let snippet = "";
+          const isTextLike =
+            lowerMime.startsWith("text/") ||
+            lowerMime.includes("json") ||
+            lowerMime.includes("xml") ||
+            lowerMime.includes("yaml") ||
+            /\.(txt|md|json|yaml|yml|py|ts|tsx|js|jsx|swift|sh|csv|log)$/i.test(rec.filename);
+          if (isTextLike && stat.size <= 32 * 1024) {
+            const textContent = await fs.promises.readFile(rec.diskPath, "utf8");
+            snippet = `\n\`\`\`\n${textContent}\n\`\`\``;
+          }
+          fileNotes.push(
+            `[已上传附件: ${rec.filename} (${rec.mimeType}) -> ${rec.diskPath}]${snippet}`
+          );
+        }
+      }
+
+      if (this.disposed || this.deletedSessions.has(sessionId) || !this.db.getSession(sessionId)) {
+        throw httpError(404, "Session not found");
+      }
+      if (this.activeTurns.has(sessionId)) {
+        throw httpError(409, "Session already has an active turn");
+      }
+
+      const rawText = (input.text || "").trim();
+      const explicitPrefix =
+        typeof input.prefixSystemNote === "string" && input.prefixSystemNote.trim().length > 0
+          ? input.prefixSystemNote.trim()
+          : "";
+
+      // Validate non-empty payload BEFORE triggering beforePromptHook so hooks never transition state on invalid input
+      if (!rawText && !explicitPrefix && fileNotes.length === 0 && preparedBlocks.length === 0) {
+        throw httpError(400, "Prompt cannot be empty");
+      }
+
+      const hookResult = this.runBeforePromptHooks(session, {
+        text: rawText,
+        source: input.source ?? "user",
+      });
+      const prefixNote = [hookResult?.prefixSystemNote, input.prefixSystemNote]
+        .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        .join("\n\n");
+
+      const combinedText = [prefixNote, rawText, ...fileNotes].filter(Boolean).join("\n\n");
+      if (combinedText) {
+        preparedBlocks.unshift({ block: { type: "text", text: combinedText } });
+      }
+      if (preparedBlocks.length === 0) {
+        throw httpError(400, "Prompt cannot be empty");
+      }
+
+      // Auto-title standalone session from first user message if still default
+      if (!session.swarmId && session.title === "新对话" && rawText) {
+        const autoTitle = rawText.replace(/\s+/g, " ").slice(0, 28);
+        this.db.updateSession(sessionId, { title: autoTitle, titleCustomized: false });
+      }
+
+      const now = Date.now();
+      const userMessage = this.db.createMessage({
+        id: crypto.randomUUID(),
+        sessionId,
+        role: "user",
+        content: rawText || (attachmentRefs.length > 0 ? "[附件]" : ""),
+        thinking: "",
+        attachments: attachmentRefs,
+        toolCalls: [],
+        usage: null,
+        status: "completed",
+        createdAt: now,
       });
 
-      if (isImage) {
-        const b64 = fs.readFileSync(rec.diskPath).toString("base64");
-        preparedBlocks.push({
-          block: {
-            type: "image",
-            data: b64,
-            mimeType: rec.mimeType,
-          },
-          fallbackText: `[已上传图片附件: ${rec.filename} (${rec.mimeType}) -> ${rec.diskPath}]`,
-        });
-      } else {
-        let snippet = "";
-        const isTextLike =
-          rec.mimeType.startsWith("text/") ||
-          rec.mimeType.includes("json") ||
-          rec.mimeType.includes("xml") ||
-          rec.mimeType.includes("yaml") ||
-          /\.(txt|md|json|yaml|yml|py|ts|tsx|js|jsx|swift|sh|csv|log)$/i.test(rec.filename);
-        if (isTextLike && rec.sizeBytes <= 32 * 1024) {
-          snippet = `\n\`\`\`\n${fs.readFileSync(rec.diskPath, "utf8")}\n\`\`\``;
-        }
-        fileNotes.push(`[已上传附件: ${rec.filename} (${rec.mimeType}) -> ${rec.diskPath}]${snippet}`);
-      }
+      const assistantMessage = this.db.createMessage({
+        id: crypto.randomUUID(),
+        sessionId,
+        role: "assistant",
+        content: "",
+        thinking: "",
+        attachments: [],
+        toolCalls: [],
+        usage: null,
+        status: "streaming",
+        createdAt: now + 1,
+      });
+
+      const turn: ActiveTurn = {
+        sessionId,
+        cwd: session.cwd,
+        assistantMessageId: assistantMessage.id,
+        content: "",
+        thinking: "",
+        attachments: [],
+        seenAttachmentHashes: new Set<string>(),
+        toolCalls: [],
+        usage: null,
+        seenUsageIds: new Set<string>(),
+        cancelled: false,
+        userCancelled: false,
+        acceptingUpdates: false,
+        sawToolSinceLastText: false,
+        lastFlushAt: Date.now(),
+        cancelGraceTimer: null,
+      };
+      this.activeTurns.set(sessionId, turn);
+
+      this.emit("turn_started", sessionId, {
+        userMessage,
+        assistantMessage,
+        session: this.db.getSession(sessionId, this.getRunningSessionIds()),
+      });
+
+      void this.runTurn(session, turn, preparedBlocks);
+
+      return { userMessage, assistantMessage };
+    } finally {
+      this.startingTurns.delete(sessionId);
     }
+  }
 
-    const rawText = input.text.trim();
-    const hookResult = this.beforePromptHook?.(session, {
-      text: rawText,
-      source: input.source ?? "user",
-    });
-    const prefixNote = [hookResult?.prefixSystemNote, input.prefixSystemNote]
-      .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-      .join("\n\n");
-
-    const combinedText = [prefixNote, rawText, ...fileNotes].filter(Boolean).join("\n\n");
-    if (combinedText) {
-      preparedBlocks.unshift({ block: { type: "text", text: combinedText } });
+  private clearActiveTurnIfSame(sessionId: string, turn: ActiveTurn): void {
+    if (this.activeTurns.get(sessionId) === turn) {
+      this.activeTurns.delete(sessionId);
     }
-    if (preparedBlocks.length === 0) {
-      throw new Error("Prompt cannot be empty");
-    }
-
-    // Auto-title standalone session from first user message if still default
-    if (!session.swarmId && session.title === "新对话" && rawText) {
-      const autoTitle = rawText.replace(/\s+/g, " ").slice(0, 28);
-      this.db.updateSession(sessionId, { title: autoTitle });
-    }
-
-    const now = Date.now();
-    const userMessage = this.db.createMessage({
-      id: crypto.randomUUID(),
-      sessionId,
-      role: "user",
-      content: rawText || (attachmentRefs.length > 0 ? "[附件]" : ""),
-      thinking: "",
-      attachments: attachmentRefs,
-      toolCalls: [],
-      usage: null,
-      status: "completed",
-      createdAt: now,
-    });
-
-    const assistantMessage = this.db.createMessage({
-      id: crypto.randomUUID(),
-      sessionId,
-      role: "assistant",
-      content: "",
-      thinking: "",
-      attachments: [],
-      toolCalls: [],
-      usage: null,
-      status: "streaming",
-      createdAt: now + 1,
-    });
-
-    const turn: ActiveTurn = {
-      sessionId,
-      assistantMessageId: assistantMessage.id,
-      content: "",
-      thinking: "",
-      attachments: [],
-      seenAttachmentHashes: new Set<string>(),
-      toolCalls: [],
-      usage: null,
-      seenUsageIds: new Set<string>(),
-      cancelled: false,
-      userCancelled: false,
-      acceptingUpdates: false,
-      sawToolSinceLastText: false,
-      lastFlushAt: Date.now(),
-    };
-    this.activeTurns.set(sessionId, turn);
-
-    this.emit("turn_started", sessionId, {
-      userMessage,
-      assistantMessage,
-      session: this.db.getSession(sessionId, this.getRunningSessionIds()),
-    });
-
-    void this.runTurn(session, turn, preparedBlocks);
-
-    return { userMessage, assistantMessage };
   }
 
   private async runTurn(
@@ -1190,25 +1549,32 @@ export class SessionManager {
     turn: ActiveTurn,
     preparedBlocks: PreparedPromptBlock[]
   ): Promise<void> {
+    let worker: WorkerEntry | null = null;
     try {
-      const worker = await this.ensureWorker(session);
-      if (this.disposed) return;
+      worker = await this.ensureWorker(session);
+      if (this.disposed || this.deletedSessions.has(session.id)) {
+        this.clearActiveTurnIfSame(session.id, turn);
+        return;
+      }
+
       if (turn.cancelled) {
         this.db.updateMessage(turn.assistantMessageId, {
           content: turn.content,
           thinking: turn.thinking,
+          attachments: turn.attachments,
           toolCalls: turn.toolCalls,
           usage: turn.usage,
           status: "cancelled",
         });
         this.db.updateSession(session.id, { updatedAt: Date.now() });
-        this.activeTurns.delete(session.id);
+        this.clearActiveTurnIfSame(session.id, turn);
 
         const latestSession = this.db.getSession(session.id, this.getRunningSessionIds());
         this.emit("turn_completed", session.id, {
           messageId: turn.assistantMessageId,
           stopReason: "cancelled",
           status: "cancelled",
+          attachments: turn.attachments,
           usage: turn.usage,
           session: latestSession,
         });
@@ -1250,10 +1616,12 @@ export class SessionManager {
       turn.acceptingUpdates = true;
       const res = await worker.client.prompt(worker.acpSessionId, promptBlocks);
       turn.acceptingUpdates = false;
-      this.refreshIdleTimer(worker);
 
       const stopReason = typeof res.stopReason === "string" ? res.stopReason : "end_turn";
-      if (this.disposed) return;
+      if (this.disposed || this.deletedSessions.has(session.id)) {
+        this.clearActiveTurnIfSame(session.id, turn);
+        return;
+      }
       this.collectMarkdownTurnImages(turn, session.id);
       const resUsage =
         res.usage && typeof res.usage === "object" ? (res.usage as UsageStats) : null;
@@ -1261,17 +1629,19 @@ export class SessionManager {
       const finalStatus =
         turn.cancelled || stopReason === "cancelled" ? "cancelled" : "completed";
 
-      this.db.updateMessage(turn.assistantMessageId, {
-        content: turn.content,
-        thinking: turn.thinking,
-        attachments: turn.attachments,
-        toolCalls: turn.toolCalls,
-        usage,
-        status: finalStatus,
-      });
-      this.db.updateSession(session.id, { updatedAt: Date.now() });
+      if (this.db.getSession(session.id)) {
+        this.db.updateMessage(turn.assistantMessageId, {
+          content: turn.content,
+          thinking: turn.thinking,
+          attachments: turn.attachments,
+          toolCalls: turn.toolCalls,
+          usage,
+          status: finalStatus,
+        });
+        this.db.updateSession(session.id, { updatedAt: Date.now() });
+      }
 
-      this.activeTurns.delete(session.id);
+      this.clearActiveTurnIfSame(session.id, turn);
 
       const latestSession = this.db.getSession(session.id, this.getRunningSessionIds());
       this.emit("turn_completed", session.id, {
@@ -1300,32 +1670,79 @@ export class SessionManager {
         void sendBarkNotification(
           barkUrl,
           `Relay · ${latestSession?.title || "会话"}`,
-          preview
+          preview,
+          { allowPrivate: this.config.allowPrivateBarkUrl }
         );
       }
     } catch (err) {
       turn.acceptingUpdates = false;
-      if (this.disposed) return;
+      this.clearActiveTurnIfSame(session.id, turn);
+      if (this.disposed || this.deletedSessions.has(session.id)) {
+        return;
+      }
+
+      const sessionStillExists = Boolean(this.db.getSession(session.id));
       const errMsg = err instanceof Error ? err.message : String(err);
+
+      this.collectMarkdownTurnImages(turn, session.id);
+
+      if (turn.cancelled) {
+        if (sessionStillExists) {
+          this.db.updateMessage(turn.assistantMessageId, {
+            content: turn.content,
+            thinking: turn.thinking,
+            attachments: turn.attachments,
+            toolCalls: turn.toolCalls,
+            usage: turn.usage,
+            status: "cancelled",
+          });
+          this.db.updateSession(session.id, { updatedAt: Date.now() });
+        }
+
+        const latestSession = this.db.getSession(session.id, this.getRunningSessionIds());
+        this.emit("turn_completed", session.id, {
+          messageId: turn.assistantMessageId,
+          stopReason: "cancelled",
+          status: "cancelled",
+          attachments: turn.attachments,
+          usage: turn.usage,
+          session: latestSession,
+        });
+
+        this.notifyTurnFinished({
+          sessionId: session.id,
+          session: latestSession,
+          assistantMessageId: turn.assistantMessageId,
+          content: turn.content,
+          thinking: turn.thinking,
+          status: "cancelled",
+          stopReason: "cancelled",
+          userCancelled: turn.userCancelled,
+        });
+        return;
+      }
+
       const finalContent = turn.content
         ? `${turn.content}\n\n> 请求出错: ${errMsg}`
         : `请求出错: ${errMsg}`;
-      const finalStatus: MessageStatus = turn.cancelled ? "cancelled" : "error";
-      this.collectMarkdownTurnImages(turn, session.id);
-      this.db.updateMessage(turn.assistantMessageId, {
-        content: finalContent,
-        thinking: turn.thinking,
-        attachments: turn.attachments,
-        toolCalls: turn.toolCalls,
-        status: finalStatus,
-      });
-      this.db.updateSession(session.id, { updatedAt: Date.now() });
-      this.activeTurns.delete(session.id);
+
+      if (sessionStillExists) {
+        this.db.updateMessage(turn.assistantMessageId, {
+          content: finalContent,
+          thinking: turn.thinking,
+          attachments: turn.attachments,
+          toolCalls: turn.toolCalls,
+          usage: turn.usage,
+          status: "error",
+        });
+        this.db.updateSession(session.id, { updatedAt: Date.now() });
+      }
 
       const latestSession = this.db.getSession(session.id, this.getRunningSessionIds());
       this.emit("turn_error", session.id, {
         messageId: turn.assistantMessageId,
         error: errMsg,
+        usage: turn.usage,
         session: latestSession,
       });
 
@@ -1335,19 +1752,33 @@ export class SessionManager {
         assistantMessageId: turn.assistantMessageId,
         content: turn.content,
         thinking: turn.thinking,
-        status: finalStatus,
-        stopReason: finalStatus,
+        status: "error",
+        stopReason: "error",
         error: errMsg,
         userCancelled: turn.userCancelled,
       });
 
       const barkUrl = this.db.getSetting("bark_url");
-      if (barkUrl && !turn.cancelled && session.swarmRole !== "worker") {
+      if (barkUrl && session.swarmRole !== "worker") {
         void sendBarkNotification(
           barkUrl,
           `Relay · ${latestSession?.title || "会话出错"}`,
-          errMsg.slice(0, 90)
+          errMsg.slice(0, 90),
+          { allowPrivate: this.config.allowPrivateBarkUrl }
         );
+      }
+    } finally {
+      if (turn.cancelGraceTimer) {
+        clearTimeout(turn.cancelGraceTimer);
+        turn.cancelGraceTimer = null;
+      }
+      if (
+        !this.disposed &&
+        worker &&
+        this.workers.get(session.id) === worker &&
+        worker.client.isAlive
+      ) {
+        this.refreshIdleTimer(worker);
       }
     }
   }
@@ -1360,6 +1791,16 @@ export class SessionManager {
     const worker = this.workers.get(sessionId);
     if (worker?.client.isAlive) {
       worker.client.cancel(worker.acpSessionId);
+    }
+
+    if (!turn.cancelGraceTimer) {
+      turn.cancelGraceTimer = setTimeout(() => {
+        turn.cancelGraceTimer = null;
+        if (this.activeTurns.get(sessionId) === turn) {
+          void this.disposeSessionWorker(sessionId);
+        }
+      }, this.cancelGraceMs);
+      turn.cancelGraceTimer.unref();
     }
     return true;
   }
@@ -1393,9 +1834,8 @@ export class SessionManager {
       return false;
     }
 
-    const mimeType = input.mimeType.toLowerCase().startsWith("image/")
-      ? input.mimeType.toLowerCase()
-      : "image/png";
+    const lowerMime = input.mimeType.toLowerCase();
+    const mimeType = SAFE_PROMPT_IMAGE_MIMES.has(lowerMime) ? lowerMime : "image/png";
     const expectedExt = MIME_TO_IMAGE_EXT[mimeType] || ".png";
     const rawBase = path.basename(input.filename || `image${expectedExt}`);
     let safeName =
@@ -1439,25 +1879,31 @@ export class SessionManager {
   }
 
   private tryReadOriginalLocalImage(
-    candidatePaths: string[]
+    candidatePaths: string[],
+    allowedRoots: string[]
   ): { buffer: Buffer; mimeType: string; filename: string } | null {
     for (const candidate of candidatePaths) {
       try {
-        const stat = fs.statSync(candidate);
+        const realPath = fs.realpathSync(candidate);
+        const permitted = allowedRoots.some((root) => root && isPathInsideDir(realPath, root));
+        if (!permitted) {
+          continue;
+        }
+        const stat = fs.statSync(realPath);
         if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_TURN_IMAGE_BYTES) {
           continue;
         }
-        const ext = path.extname(candidate).toLowerCase();
+        const ext = path.extname(realPath).toLowerCase();
         const mimeType = IMAGE_EXT_TO_MIME[ext];
         if (!mimeType) continue;
-        const buffer = fs.readFileSync(candidate);
+        const buffer = fs.readFileSync(realPath);
         if (buffer.byteLength <= 0 || buffer.byteLength > MAX_TURN_IMAGE_BYTES) {
           continue;
         }
         return {
           buffer,
           mimeType,
-          filename: path.basename(candidate),
+          filename: path.basename(realPath),
         };
       } catch {
         // fallback to next candidate or ACP base64 payload
@@ -1475,10 +1921,11 @@ export class SessionManager {
     const blocks = extractAcpImageBlocks(rawContent);
     if (blocks.length === 0) return;
 
+    const allowedRoots = [turn.cwd, this.config.uploadsDir];
     let added = 0;
     const original =
       blocks.length === 1 && candidatePaths.length > 0
-        ? this.tryReadOriginalLocalImage(candidatePaths)
+        ? this.tryReadOriginalLocalImage(candidatePaths, allowedRoots)
         : null;
 
     for (let i = 0; i < blocks.length; i += 1) {
@@ -1527,10 +1974,11 @@ export class SessionManager {
     const paths = extractMarkdownLocalImagePaths(turn.content);
     if (paths.length === 0) return;
 
+    const allowedRoots = [turn.cwd, this.config.uploadsDir];
     let added = 0;
     for (const filePath of paths) {
       if (turn.attachments.length >= MAX_TURN_IMAGES) break;
-      const loaded = this.tryReadOriginalLocalImage([filePath]);
+      const loaded = this.tryReadOriginalLocalImage([filePath], allowedRoots);
       if (!loaded) continue;
       if (this.persistTurnImage(turn, loaded)) {
         added += 1;
@@ -1549,6 +1997,9 @@ export class SessionManager {
   }
 
   private handleNotification(sessionId: string, msg: JsonRpcNotification): void {
+    if (this.disposed || this.deletedSessions.has(sessionId)) {
+      return;
+    }
     if (msg.method !== "session/update") {
       return;
     }
@@ -1635,7 +2086,7 @@ export class SessionManager {
             ...(locations ? { locations } : {}),
           });
         } else {
-          const prev = turn.toolCalls[idx];
+          const prev = turn.toolCalls[idx]!;
           const nextInput = inputPreview || prev.inputPreview;
           const nextOutput = outputPreview || prev.outputPreview;
           const nextLocations = locations || prev.locations;
@@ -1668,16 +2119,28 @@ export class SessionManager {
       }
 
       case "usage_update": {
-        const used = typeof update.used === "number" ? update.used : undefined;
-        const size = typeof update.size === "number" ? update.size : undefined;
-        if (used !== undefined || size !== undefined) {
+        if (this.loadingSessions.has(sessionId)) {
+          return;
+        }
+        const used =
+          typeof update.used === "number" && Number.isFinite(update.used)
+            ? update.used
+            : undefined;
+        const size =
+          typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0
+            ? update.size
+            : undefined;
+        if (size !== undefined) {
+          const existing = this.db.getSession(sessionId);
+          const nextUsed = used ?? existing?.contextUsed ?? 0;
           this.db.updateSession(sessionId, {
-            ...(used !== undefined ? { contextUsed: used } : {}),
-            ...(size !== undefined ? { contextSize: size } : {}),
+            contextUsed: nextUsed,
+            contextSize: size,
+            touchUpdatedAt: false,
           });
           this.emit("usage_updated", sessionId, {
-            contextUsed: used ?? 0,
-            contextSize: size ?? 0,
+            contextUsed: nextUsed,
+            contextSize: size,
           });
         }
         if (turn && update._meta && typeof update._meta === "object") {
@@ -1692,7 +2155,7 @@ export class SessionManager {
 
       case "available_commands_update": {
         const commands = extractCommands(update.availableCommands);
-        this.db.updateSession(sessionId, { availableCommands: commands });
+        this.db.updateSession(sessionId, { availableCommands: commands, touchUpdatedAt: false });
         this.emit("commands_updated", sessionId, { commands });
         break;
       }
@@ -1703,6 +2166,7 @@ export class SessionManager {
           const current = this.db.getSession(sessionId);
           const patch: Parameters<RelayDatabase["updateSession"]>[1] = {
             configOptions: syncModelConfigOption(cfg, current?.currentModelId ?? null),
+            touchUpdatedAt: false,
           };
           const modeOpt = cfg.find((c) => c.id === "mode");
           if (modeOpt && typeof modeOpt.currentValue === "string") {
@@ -1725,12 +2189,11 @@ export class SessionManager {
         const title = typeof update.title === "string" ? update.title.trim() : "";
         if (title) {
           const existing = this.db.getSession(sessionId);
-          if (
-            existing &&
-            !existing.swarmId &&
-            (existing.title === "新对话" || existing.title.length <= 28)
-          ) {
-            this.db.updateSession(sessionId, { title: title.slice(0, 60) });
+          if (existing && !existing.swarmId && !existing.titleCustomized) {
+            this.db.updateSession(sessionId, {
+              title: title.slice(0, 60),
+              touchUpdatedAt: false,
+            });
             const latest = this.db.getSession(sessionId, this.getRunningSessionIds());
             this.emit("session_updated", sessionId, { session: latest });
           }
@@ -1742,13 +2205,35 @@ export class SessionManager {
 
   async disposeAll(): Promise<void> {
     this.disposed = true;
+    for (const [, turn] of this.activeTurns) {
+      turn.cancelled = true;
+      turn.acceptingUpdates = false;
+      if (turn.cancelGraceTimer) {
+        clearTimeout(turn.cancelGraceTimer);
+        turn.cancelGraceTimer = null;
+      }
+    }
+    this.activeTurns.clear();
+
     const disposals: Promise<void>[] = [];
     for (const [, worker] of this.workers) {
       if (worker.idleTimer) clearTimeout(worker.idleTimer);
       disposals.push(worker.client.dispose());
     }
     this.workers.clear();
-    this.activeTurns.clear();
+
+    for (const [, pending] of this.pendingWorkers) {
+      disposals.push(
+        pending
+          .then((entry) => {
+            if (entry.idleTimer) clearTimeout(entry.idleTimer);
+            return entry.client.dispose();
+          })
+          .catch(() => {})
+      );
+    }
+    this.pendingWorkers.clear();
+
     await Promise.all(disposals);
   }
 }
@@ -1766,8 +2251,8 @@ function asImageBlock(raw: unknown): { mimeType: string; data: string } | null {
   if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
   if (obj.type === "image" && typeof obj.data === "string" && obj.data.trim().length > 0) {
-    const mimeRaw = typeof obj.mimeType === "string" ? obj.mimeType.trim() : "";
-    const mimeType = mimeRaw.toLowerCase().startsWith("image/") ? mimeRaw : "image/png";
+    const mimeRaw = typeof obj.mimeType === "string" ? obj.mimeType.trim().toLowerCase() : "";
+    const mimeType = SAFE_PROMPT_IMAGE_MIMES.has(mimeRaw) ? mimeRaw : "image/png";
     return { mimeType, data: obj.data.trim() };
   }
   if (obj.type === "content" && obj.content && typeof obj.content === "object") {

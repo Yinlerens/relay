@@ -2,8 +2,14 @@ import crypto from "node:crypto";
 import multipart from "@fastify/multipart";
 import websocket from "@fastify/websocket";
 import Fastify, { type FastifyInstance } from "fastify";
-import { SessionManager } from "./acp/manager.js";
-import { makeAuthHook } from "./auth.js";
+import type { AcpPermissionAuditEntry } from "./acp/client.js";
+import { RelayEventBus, SessionManager } from "./acp/manager.js";
+import {
+  makeAuthHook,
+  redactSensitiveUrl,
+  signScopedToken as signScopedHmacToken,
+  verifyScopedToken as verifyScopedHmacToken,
+} from "./auth.js";
 import type { AgentProfile, AppConfig } from "./config.js";
 import { RelayDatabase } from "./db.js";
 import { registerQuotaRoutes } from "./routes/quotas.js";
@@ -23,14 +29,22 @@ import { TgBridge } from "./tg/bridge.js";
 import type { TgBridgeLike } from "./tg/types.js";
 import { cleanupOrphanUploads } from "./utils/uploads-cleanup.js";
 
+const DEFAULT_WS_HEARTBEAT_MS = 30_000;
+const DEFAULT_WS_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+
 export interface RelayServerInstance {
   app: FastifyInstance;
   db: RelayDatabase;
+  eventBus: RelayEventBus;
   manager: SessionManager;
   swarmManager: SwarmManager;
   tavernBridge: TavernBridgeLike;
   tgBridge: TgBridgeLike;
+  /** Internal HMAC signing secret (alias kept as `internalMcpToken` for backward compatibility). */
   internalMcpToken: string;
+  internalSecret: string;
+  signScopedToken: (scope: string, ttlSec?: number) => string;
+  verifyScopedToken: (token: string | undefined, expectedScope: string) => boolean;
   listen: () => Promise<{ host: string; port: number; baseUrl: string }>;
   close: () => Promise<void>;
 }
@@ -39,6 +53,23 @@ export interface CreateRelayServerOptions {
   tavernBridge?: TavernBridgeLike;
   tgBridge?: TgBridgeLike;
   logger?: boolean | { level?: string };
+  wsHeartbeatIntervalMs?: number;
+  wsMaxBufferedBytes?: number;
+  allowLegacyTgInternalToken?: boolean;
+  cancelGraceMs?: number;
+  onPermissionAudit?: (entry: AcpPermissionAuditEntry) => void;
+}
+
+interface TrackedWsClient {
+  socket: {
+    readyState: number;
+    bufferedAmount: number;
+    send: (data: string, cb?: (err?: Error) => void) => void;
+    ping: (data?: unknown, mask?: boolean, cb?: (err?: Error) => void) => void;
+    close: (code?: number, reason?: string) => void;
+    terminate: () => void;
+  };
+  isAlive: boolean;
 }
 
 export function normalizeIncomingUrl(rawUrl: string | undefined): string {
@@ -55,29 +86,74 @@ export function normalizeIncomingUrl(rawUrl: string | undefined): string {
   return url;
 }
 
+function buildLoggerOption(
+  rawLogger: boolean | { level?: string } | undefined
+): boolean | Record<string, unknown> {
+  if (!rawLogger) return false;
+  const base = typeof rawLogger === "object" ? { ...rawLogger } : {};
+  return {
+    ...base,
+    serializers: {
+      req(request: { method?: string; url?: string; hostname?: string; remoteAddress?: string }) {
+        return {
+          method: request.method,
+          url: redactSensitiveUrl(request.url),
+          hostname: request.hostname,
+          remoteAddress: request.remoteAddress,
+        };
+      },
+    },
+  };
+}
+
 export async function createRelayServer(
   config: AppConfig,
   agents: AgentProfile[],
   options?: CreateRelayServerOptions
 ): Promise<RelayServerInstance> {
+  const loggingEnabled = Boolean(options?.logger);
+  const app = Fastify({
+    logger: buildLoggerOption(options?.logger) as never,
+    rewriteUrl: (req) => normalizeIncomingUrl(req.url),
+  });
+
   const db = new RelayDatabase(config.dbPath);
-  const manager = new SessionManager(config, db, agents);
-  const internalMcpToken = crypto.randomBytes(32).toString("hex");
+  const eventBus = new RelayEventBus();
+  const internalSecret = crypto.randomBytes(32).toString("hex");
+  const signScopedToken = (scope: string, ttlSec = 3600) =>
+    signScopedHmacToken(internalSecret, scope, ttlSec);
+  const verifyScopedToken = (token: string | undefined, expectedScope: string) =>
+    verifyScopedHmacToken(internalSecret, token, expectedScope);
+
+  const onPermissionAudit = (entry: AcpPermissionAuditEntry) => {
+    if (loggingEnabled) {
+      app.log.warn({ acpPermission: entry }, "acp permission decision");
+    }
+    options?.onPermissionAudit?.(entry);
+  };
+
+  const manager = new SessionManager(config, db, agents, {
+    eventBus,
+    cancelGraceMs: options?.cancelGraceMs,
+    onPermissionAudit,
+  });
 
   let boundPort = config.port;
-  const getBaseUrl = () => `http://127.0.0.1:${boundPort}`;
-  const swarmManager = new SwarmManager(config, db, manager, internalMcpToken, getBaseUrl);
+  const getBaseUrl = () => {
+    const normalizedHost = config.host.trim().toLowerCase().replace(/^\[|\]$/g, "");
+    const loopbackHost = normalizedHost === "::1" ? "[::1]" : "127.0.0.1";
+    return `http://${loopbackHost}:${boundPort}`;
+  };
+
+  const swarmManager = new SwarmManager(config, db, manager, internalSecret, getBaseUrl);
   const tavernBridge: TavernBridgeLike =
     options?.tavernBridge ?? new TavernBridge(config, db, manager);
   const tgBridge: TgBridgeLike =
-    options?.tgBridge ?? new TgBridge(config, manager, internalMcpToken, getBaseUrl);
+    options?.tgBridge ?? new TgBridge(config, manager, internalSecret, getBaseUrl);
 
-  const loggingEnabled = Boolean(options?.logger);
-  const app = Fastify({
-    logger: options?.logger ?? false,
-    rewriteUrl: (req) => normalizeIncomingUrl(req.url),
-  });
   let uploadCleanupTimer: NodeJS.Timeout | null = null;
+  let wsHeartbeatTimer: NodeJS.Timeout | null = null;
+  let closePromise: Promise<void> | null = null;
 
   await app.register(multipart, {
     limits: {
@@ -87,11 +163,22 @@ export async function createRelayServer(
   });
   await app.register(websocket);
 
-  app.addHook("onRequest", makeAuthHook(config.relayToken, internalMcpToken));
+  app.addHook(
+    "onRequest",
+    makeAuthHook(config.relayToken, internalSecret, {
+      host: config.host,
+      allowUnauthenticated: config.allowUnauthenticated,
+      allowedOrigins: config.allowedOrigins,
+      allowLegacyTgInternalToken: options?.allowLegacyTgInternalToken,
+    })
+  );
 
   if (loggingEnabled) {
     app.addHook("onError", async (req, _reply, err) => {
-      app.log.error({ err, method: req.method, url: req.url }, "relay request error");
+      app.log.error(
+        { err, method: req.method, url: redactSensitiveUrl(req.url) },
+        "relay request error"
+      );
     });
     app.addHook("onResponse", async (req, reply) => {
       if (reply.statusCode >= 500 || reply.elapsedTime > 5000) {
@@ -99,7 +186,7 @@ export async function createRelayServer(
         app.log[level](
           {
             method: req.method,
-            url: req.url,
+            url: redactSensitiveUrl(req.url),
             statusCode: reply.statusCode,
             elapsedMs: Math.round(reply.elapsedTime),
           },
@@ -117,7 +204,7 @@ export async function createRelayServer(
 
   registerSessionRoutes(app, config, db, manager, swarmManager);
   registerUploadRoutes(app, config, db);
-  registerSettingsRoutes(app, db);
+  registerSettingsRoutes(app, db, config);
   registerQuotaRoutes(app, config);
   registerSwarmRoutes(app, swarmManager);
   registerSwarmMcpRoutes(app, swarmManager);
@@ -126,18 +213,101 @@ export async function createRelayServer(
   registerWuwaRoutes(app, db);
   registerZzzRoutes(app, db);
 
-  app.get("/ws", { websocket: true }, (socket) => {
-    const unsubscribe = manager.subscribe((ev) => {
-      if (socket.readyState === 1) {
-        socket.send(JSON.stringify(ev));
+  const wsClients = new Set<TrackedWsClient>();
+  const wsMaxBufferedBytes =
+    typeof options?.wsMaxBufferedBytes === "number" && options.wsMaxBufferedBytes > 0
+      ? options.wsMaxBufferedBytes
+      : DEFAULT_WS_MAX_BUFFERED_BYTES;
+  const wsHeartbeatIntervalMs =
+    typeof options?.wsHeartbeatIntervalMs === "number" && options.wsHeartbeatIntervalMs > 0
+      ? options.wsHeartbeatIntervalMs
+      : DEFAULT_WS_HEARTBEAT_MS;
+
+  const unsubscribeBroadcast = eventBus.subscribe((ev) => {
+    if (wsClients.size === 0) return;
+    const encoded = JSON.stringify(ev);
+    for (const client of Array.from(wsClients)) {
+      const sock = client.socket;
+      if (sock.readyState !== 1) continue;
+      if (sock.bufferedAmount > wsMaxBufferedBytes) {
+        wsClients.delete(client);
+        try {
+          sock.close(1008, "Backpressure limit exceeded");
+        } catch {
+          // ignore
+        }
+        try {
+          sock.terminate();
+        } catch {
+          // ignore
+        }
+        continue;
       }
+      sock.send(encoded, (err) => {
+        if (err && loggingEnabled) {
+          app.log.warn({ err }, "relay websocket send error");
+        }
+      });
+    }
+  });
+
+  const ensureWsHeartbeat = () => {
+    if (wsHeartbeatTimer) return;
+    wsHeartbeatTimer = setInterval(() => {
+      for (const client of Array.from(wsClients)) {
+        const sock = client.socket;
+        if (sock.readyState !== 1) {
+          wsClients.delete(client);
+          continue;
+        }
+        if (!client.isAlive) {
+          wsClients.delete(client);
+          try {
+            sock.terminate();
+          } catch {
+            // ignore
+          }
+          continue;
+        }
+        client.isAlive = false;
+        try {
+          sock.ping(undefined, undefined, () => {
+            // ignore async ping send errors
+          });
+        } catch {
+          wsClients.delete(client);
+          try {
+            sock.terminate();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }, wsHeartbeatIntervalMs);
+    wsHeartbeatTimer.unref();
+  };
+
+  app.get("/ws", { websocket: true }, (socket) => {
+    const tracked: TrackedWsClient = {
+      socket: socket as unknown as TrackedWsClient["socket"],
+      isAlive: true,
+    };
+    wsClients.add(tracked);
+    ensureWsHeartbeat();
+
+    socket.on("pong", () => {
+      tracked.isAlive = true;
     });
 
     socket.on("message", (raw: Buffer | string) => {
+      tracked.isAlive = true;
       try {
         const msg = JSON.parse(raw.toString()) as { type?: string };
         if (msg.type === "ping" && socket.readyState === 1) {
-          socket.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+          socket.send(
+            JSON.stringify({ type: "pong", ts: Date.now(), seq: eventBus.lastSeq }),
+            () => {}
+          );
         }
       } catch {
         // ignore malformed frames
@@ -151,11 +321,14 @@ export async function createRelayServer(
     });
 
     socket.on("close", () => {
-      unsubscribe();
+      wsClients.delete(tracked);
     });
 
     if (socket.readyState === 1) {
-      socket.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+      socket.send(
+        JSON.stringify({ type: "pong", ts: Date.now(), seq: eventBus.lastSeq }),
+        () => {}
+      );
     }
   });
 
@@ -192,31 +365,85 @@ export async function createRelayServer(
     return {
       host: config.host,
       port: boundPort,
-      baseUrl: `http://127.0.0.1:${boundPort}`,
+      baseUrl: getBaseUrl(),
     };
   };
 
-  const close = async () => {
-    if (uploadCleanupTimer) {
-      clearInterval(uploadCleanupTimer);
-      uploadCleanupTimer = null;
-    }
-    await tgBridge.close();
-    await tavernBridge.dispose();
-    swarmManager.disposeAll();
-    await manager.disposeAll();
-    await app.close();
-    db.close();
+  const close = (): Promise<void> => {
+    if (closePromise) return closePromise;
+    closePromise = (async () => {
+      if (uploadCleanupTimer) {
+        clearInterval(uploadCleanupTimer);
+        uploadCleanupTimer = null;
+      }
+      if (wsHeartbeatTimer) {
+        clearInterval(wsHeartbeatTimer);
+        wsHeartbeatTimer = null;
+      }
+      unsubscribeBroadcast();
+
+      // Terminate open WS sockets before app.close() so HTTP server drains promptly
+      for (const client of Array.from(wsClients)) {
+        try {
+          client.socket.close(1001, "Server shutting down");
+        } catch {
+          // ignore
+        }
+        try {
+          client.socket.terminate();
+        } catch {
+          // ignore
+        }
+      }
+      wsClients.clear();
+
+      // 1. Stop accepting new HTTP/WS traffic first
+      try {
+        await app.close();
+      } catch (err) {
+        if (loggingEnabled) app.log.warn({ err }, "app.close failed during shutdown");
+      }
+
+      // 2. Dispose subsystems safely
+      try {
+        await tgBridge.close();
+      } catch (err) {
+        if (loggingEnabled) app.log.warn({ err }, "tgBridge.close failed during shutdown");
+      }
+      try {
+        await tavernBridge.dispose();
+      } catch (err) {
+        if (loggingEnabled) app.log.warn({ err }, "tavernBridge.dispose failed during shutdown");
+      }
+      try {
+        swarmManager.disposeAll();
+      } catch (err) {
+        if (loggingEnabled) app.log.warn({ err }, "swarmManager.disposeAll failed during shutdown");
+      }
+      try {
+        await manager.disposeAll();
+      } catch (err) {
+        if (loggingEnabled) app.log.warn({ err }, "manager.disposeAll failed during shutdown");
+      }
+
+      // 3. Close SQLite database last
+      db.close();
+    })();
+    return closePromise;
   };
 
   return {
     app,
     db,
+    eventBus,
     manager,
     swarmManager,
     tavernBridge,
     tgBridge,
-    internalMcpToken,
+    internalMcpToken: internalSecret,
+    internalSecret,
+    signScopedToken,
+    verifyScopedToken,
     listen,
     close,
   };

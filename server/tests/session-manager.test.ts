@@ -670,7 +670,7 @@ describe("Session pinning & upload cleanup", () => {
     );
   });
 
-  it("removes unreferenced session uploads on delete and purges aged orphans", () => {
+  it("removes unreferenced session uploads on delete and purges aged orphans", async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-uploads-"));
     const config = makeTestConfig(tmpDir);
     db = new RelayDatabase(config.dbPath);
@@ -740,7 +740,7 @@ describe("Session pinning & upload cleanup", () => {
       createdAt: 1002,
     });
 
-    assert.equal(manager.deleteSession("sess-a"), true);
+    assert.equal(await manager.deleteSession("sess-a"), true);
     assert.equal(db.getUpload("u-only-a"), null);
     assert.equal(fs.existsSync(fileOnlyA), false);
     assert.ok(db.getUpload("u-shared"));
@@ -1082,13 +1082,17 @@ describe("Assistant image attachments & Markdown fallback", () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-assistant-img-"));
     const config = makeTestConfig(tmpDir);
 
-    const originalPngPath = path.join(tmpDir, "original-art.png");
+    const originalPngPath = path.join(config.defaultCwd, "original-art.png");
     const originalPngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
     fs.writeFileSync(originalPngPath, originalPngBytes);
 
-    const extraWebpPath = path.join(tmpDir, "extra preview.webp");
+    const extraWebpPath = path.join(config.defaultCwd, "extra preview.webp");
     const extraWebpBytes = Buffer.from("RIFFxxxxWEBPVP8 ", "ascii");
     fs.writeFileSync(extraWebpPath, extraWebpBytes);
+
+    // Outside workspace image MUST be rejected by tryReadOriginalLocalImage sandbox
+    const outsideSecretPngPath = path.join(tmpDir, "outside-secret.png");
+    fs.writeFileSync(outsideSecretPngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47, 9, 9, 9, 9]));
 
     const inlineGifBytes = Buffer.from("GIF89a\x01\x00\x01\x00", "latin1");
     const inlineGifB64 = inlineGifBytes.toString("base64");
@@ -1100,6 +1104,7 @@ const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity 
 function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
 const originalPath = process.env.MOCK_ORIG_PNG;
 const extraPath = process.env.MOCK_EXTRA_WEBP;
+const outsidePath = process.env.MOCK_OUTSIDE_PNG;
 const jpgB64 = process.env.MOCK_JPG_B64;
 const gifB64 = process.env.MOCK_GIF_B64;
 rl.on("line", (line) => {
@@ -1167,7 +1172,7 @@ rl.on("line", (line) => {
           sessionUpdate: "agent_message_chunk",
           content: {
             type: "text",
-            text: "Generated: ![dup](<" + originalPath + ">) ![extra](" + extraPath.replace(/ /g, "\\\\ ") + ")"
+            text: "Generated: ![dup](<" + originalPath + ">) ![extra](" + extraPath.replace(/ /g, "\\\\ ") + ") ![leak](<" + outsidePath + ">)"
           }
         }
       }
@@ -1190,6 +1195,7 @@ rl.on("line", (line) => {
       env: {
         MOCK_ORIG_PNG: originalPngPath,
         MOCK_EXTRA_WEBP: extraWebpPath,
+        MOCK_OUTSIDE_PNG: outsideSecretPngPath,
         MOCK_JPG_B64: compressedJpgB64,
         MOCK_GIF_B64: inlineGifB64,
       },
@@ -1250,11 +1256,213 @@ rl.on("line", (line) => {
       const diskFilesBefore = fs.readdirSync(config.uploadsDir);
       assert.equal(diskFilesBefore.length, 3);
 
-      assert.equal(server.manager.deleteSession(created.id), true);
+      assert.equal(await server.manager.deleteSession(created.id), true);
       const diskFilesAfter = fs.readdirSync(config.uploadsDir);
       assert.equal(diskFilesAfter.length, 0);
     } finally {
       unsubscribe();
     }
+  });
+});
+
+describe("SessionManager concurrency, cancel grace, cwd sandbox & metadata guards", () => {
+  let tmpDir: string | null = null;
+  let manager: SessionManager | null = null;
+  let db: RelayDatabase | null = null;
+
+  afterEach(async () => {
+    await manager?.disposeAll();
+    manager = null;
+    db?.close();
+    db = null;
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 6, retryDelay: 80 });
+      tmpDir = null;
+    }
+  });
+
+  it("deduplicates concurrent ensureWorker & probeAgentModels, protects user short titles, and enforces cancel grace & cwd sandbox", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-sm-hardening-"));
+    const spawnLog = path.join(tmpDir, "spawns.log");
+    const scriptPath = path.join(tmpDir, "mock-race.cjs");
+    fs.writeFileSync(
+      scriptPath,
+      `
+const fs = require("node:fs");
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+fs.appendFileSync(process.env.SPAWN_LOG, "spawn\\n");
+function send(o) { process.stdout.write(JSON.stringify(o) + "\\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    setTimeout(() => send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } }), 60);
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "race-acp-1",
+        models: { currentModelId: "m1", availableModels: [{ modelId: "m1", name: "M1" }, { modelId: "m2", name: "M2" }] },
+        modes: { currentModeId: "default", availableModes: [{ id: "default", name: "Default" }] },
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/load") {
+    setTimeout(() => send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: msg.params.sessionId } }), 80);
+    return;
+  }
+  if (msg.method === "session/set_model" || msg.method === "session/set_mode") {
+    send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = (msg.params.prompt || []).map((b) => b.text || "").join(" ");
+    if (text.includes("UNRESPONSIVE_CANCEL")) {
+      // Emit credits usage, partial text, usage_update without size, and session_info_update, then ignore session/cancel
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "partial work" } },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: {
+            sessionUpdate: "usage_update",
+            used: 500,
+            size: 2000,
+            _meta: { "codebuddy.ai/requestId": "req-cancel-1", usage: { credit: 0.75 } },
+          },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "usage_update", used: 600 },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: msg.params.sessionId,
+          update: { sessionUpdate: "session_info_update", title: "Agent Overwrite Attempt" },
+        },
+      });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+      `,
+      "utf8"
+    );
+
+    const config = makeTestConfig(tmpDir);
+    config.allowedCwdRoots = [config.defaultCwd];
+    db = new RelayDatabase(config.dbPath);
+    const agent: AgentProfile = {
+      id: "race-agent",
+      name: "Race",
+      subtitle: "Mock",
+      icon: "cpu",
+      accent: "indigo",
+      command: process.execPath,
+      args: [scriptPath],
+      env: { SPAWN_LOG: spawnLog },
+    };
+    manager = new SessionManager(config, db, [agent], { cancelGraceMs: 180 });
+
+    // 1. probeAgentModels concurrent cold calls spawn only ONE child process
+    const [p1, p2, p3] = await Promise.all([
+      manager.probeAgentModels("race-agent"),
+      manager.probeAgentModels("race-agent"),
+      manager.probeAgentModels("race-agent"),
+    ]);
+    assert.equal(p1.models.length, 2);
+    assert.equal(p2.models.length, 2);
+    assert.equal(p3.models.length, 2);
+    assert.equal(fs.readFileSync(spawnLog, "utf8").trim().split(/\r?\n/).length, 1);
+
+    // 2. cwd outside allowedCwdRoots or filesystem root rejected with 400
+    await assert.rejects(
+      () => manager!.createSession({ agentId: "race-agent", cwd: tmpDir! }),
+      (err: Error & { statusCode?: number }) => err.statusCode === 400
+    );
+    await assert.rejects(
+      () => manager!.createSession({ agentId: "race-agent", cwd: path.parse(tmpDir!).root }),
+      (err: Error & { statusCode?: number }) => err.statusCode === 400
+    );
+
+    // 3. Create session with short user-customized title ("Fix")
+    const created = await manager.createSession({
+      agentId: "race-agent",
+      cwd: config.defaultCwd,
+      title: "Fix",
+    });
+    await manager.disposeSessionWorker(created.id);
+    fs.writeFileSync(spawnLog, "", "utf8");
+
+    // 4. Concurrent ensureWorker via updateSessionConfig spawns only ONE process
+    await Promise.all([
+      manager.updateSessionConfig(created.id, { kind: "model", value: "m2" }),
+      manager.updateSessionConfig(created.id, { kind: "mode", value: "default" }),
+    ]);
+    assert.equal(fs.readFileSync(spawnLog, "utf8").trim().split(/\r?\n/).length, 1);
+
+    // 5. Missing/invalid inputs carry precise HTTP statusCodes
+    await assert.rejects(
+      () => manager!.updateSessionConfig("non-existent", { kind: "model", value: "m1" }),
+      (err: Error & { statusCode?: number }) => err.statusCode === 404
+    );
+    await assert.rejects(
+      () => manager!.updateSessionConfig(created.id, { kind: "config", value: "x" }),
+      (err: Error & { statusCode?: number }) => err.statusCode === 400
+    );
+    await assert.rejects(
+      () => manager!.startPrompt(created.id, { text: "   " }),
+      (err: Error & { statusCode?: number }) => err.statusCode === 400
+    );
+
+    // 6. Unresponsive agent on cancelTurn is force-disposed after cancelGraceMs,
+    // preserves credits & clean content (no "> 请求出错"), keeps contextSize=2000, and preserves user short title "Fix"
+    const completedEvPromise = waitForEvent(
+      manager,
+      created.id,
+      (ev) => ev.type === "turn_completed" || ev.type === "turn_error"
+    );
+    const { assistantMessage } = await manager.startPrompt(created.id, {
+      text: "UNRESPONSIVE_CANCEL",
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(manager.cancelTurn(created.id), true);
+
+    const endEv = await completedEvPromise;
+    assert.equal(endEv.type, "turn_completed");
+    assert.equal((endEv.payload as { status?: string }).status, "cancelled");
+    assert.equal(manager.isSessionRunning(created.id), false);
+
+    const storedMsg = db.listMessages(created.id).find((m) => m.id === assistantMessage.id);
+    assert.ok(storedMsg);
+    assert.equal(storedMsg.status, "cancelled");
+    assert.equal(storedMsg.content, "partial work");
+    assert.equal(storedMsg.usage?.credits, 0.75);
+
+    const refreshedSession = db.getSession(created.id)!;
+    assert.equal(refreshedSession.title, "Fix");
+    assert.equal(refreshedSession.contextSize, 2000);
+    assert.equal(refreshedSession.totalCredits, 0.75);
   });
 });

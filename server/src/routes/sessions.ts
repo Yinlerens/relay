@@ -77,13 +77,24 @@ export function registerSessionRoutes(
       "3d objects",
     ]);
 
+    const extraConfigured = (process.env.RELAY_EXTRA_WORKSPACES || "")
+      .split(path.delimiter)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const extra of extraConfigured) {
+      const resolved = path.resolve(extra);
+      try {
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+          fs.accessSync(resolved, fs.constants.R_OK);
+          candidates.add(resolved);
+        }
+      } catch {
+        // ignore inaccessible folders
+      }
+    }
+
     if (isWin) {
-      for (const rel of [
-        "Desktop",
-        "Documents",
-        "Downloads",
-        path.join(".gemini", "antigravity", "scratch"),
-      ]) {
+      for (const rel of ["Desktop", "Documents", "Downloads"]) {
         const p = path.join(config.homeDir, rel);
         try {
           if (fs.existsSync(p) && fs.statSync(p).isDirectory()) {
@@ -167,6 +178,7 @@ export function registerSessionRoutes(
         } else {
           db.updateSession(session.id, {
             title: cleanTitle,
+            titleCustomized: true,
             ...(hasPinned ? { pinned: req.body.pinned } : {}),
           });
         }
@@ -186,7 +198,7 @@ export function registerSessionRoutes(
   );
 
   app.delete<{ Params: { id: string } }>("/api/sessions/:id", async (req, reply) => {
-    const ok = manager.deleteSession(req.params.id);
+    const ok = await manager.deleteSession(req.params.id);
     if (!ok) {
       return reply.code(404).send({ error: "Session not found" });
     }

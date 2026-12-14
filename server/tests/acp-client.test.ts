@@ -3,7 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
-import { AcpClient, pickAutoApproveOption } from "../src/acp/client.js";
+import {
+  AcpClient,
+  pickAutoApproveOption,
+  type AcpPermissionAuditEntry,
+} from "../src/acp/client.js";
 import type { JsonRpcNotification } from "../src/acp/types.js";
 
 const mockAgentScript = `
@@ -57,6 +61,7 @@ rl.on("line", (line) => {
       method: "session/request_permission",
       params: {
         sessionId: msg.params.sessionId,
+        toolCall: { name: "Bash", title: "Run command" },
         options: [
           { optionId: "reject", name: "Reject", kind: "reject_once" },
           { optionId: "allow", name: "Allow", kind: "allow_once" }
@@ -64,7 +69,6 @@ rl.on("line", (line) => {
       }
     });
 
-    // Store prompt id to reply after permission approval arrives
     globalThis.__promptId = msg.id;
     return;
   }
@@ -91,6 +95,7 @@ rl.on("line", (line) => {
       method: "session/request_permission",
       params: {
         sessionId: "mock-sess-1",
+        toolCall: { name: "Write", title: "Edit file" },
         options: [
           { optionId: "allow_always", name: "Always", kind: "allow_always" },
           { optionId: "allow", name: "Allow", kind: "allow_once" }
@@ -137,23 +142,43 @@ describe("AcpClient", () => {
     }
   });
 
-  it("picks allow_always before allow_once", () => {
-    const picked = pickAutoApproveOption([
+  it("applies permission policies: auto_once (default), auto_always, and reject", () => {
+    const options = [
       { optionId: "deny", kind: "reject_once" },
-      { optionId: "allow", kind: "allow_once" },
       { optionId: "allow_always", kind: "allow_always" },
-    ]);
-    assert.equal(picked, "allow_always");
+      { optionId: "allow_once", kind: "allow_once" },
+    ];
+    assert.equal(pickAutoApproveOption(options), "allow_once");
+    assert.equal(pickAutoApproveOption(options, "auto_once"), "allow_once");
+    assert.equal(
+      pickAutoApproveOption(
+        [
+          { optionId: "deny", kind: "reject_once" },
+          { optionId: "allow_always", kind: "allow_always" },
+        ],
+        "auto_once"
+      ),
+      "allow_always"
+    );
+    assert.equal(pickAutoApproveOption(options, "auto_always"), "allow_always");
+    assert.equal(pickAutoApproveOption(options, "reject"), null);
+    assert.equal(
+      pickAutoApproveOption([{ optionId: "deny", kind: "reject_once" }], "auto_once"),
+      null
+    );
   });
 
-  it("handles initialize, config booleans, numeric & string permission IDs, and streaming", async () => {
+  it("handles initialize, config booleans, numeric & string permission IDs, audit logs, and streaming", async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-acp-test-"));
     const scriptPath = path.join(tmpDir, "mock-acp.cjs");
     fs.writeFileSync(scriptPath, mockAgentScript, "utf8");
 
     const notifications: JsonRpcNotification[] = [];
+    const audits: AcpPermissionAuditEntry[] = [];
     client = new AcpClient(process.execPath, [scriptPath], undefined, {
+      permissionPolicy: "auto_once",
       onNotification: (n) => notifications.push(n),
+      onPermissionAudit: (entry) => audits.push(entry),
     });
     client.start(tmpDir);
 
@@ -165,10 +190,19 @@ describe("AcpClient", () => {
 
     const cfgRes = await client.setConfigOption("mock-sess-1", "multitask", true);
     const opts = cfgRes.configOptions as Array<{ currentValue: unknown }>;
-    assert.equal(opts[0].currentValue, true);
+    assert.equal(opts[0]!.currentValue, true);
 
     const promptRes = await client.prompt("mock-sess-1", [{ type: "text", text: "hi" }]);
     assert.equal(promptRes.stopReason, "end_turn");
+
+    assert.equal(audits.length, 2);
+    assert.equal(audits[0]!.requestId, 0);
+    assert.equal(audits[0]!.policy, "auto_once");
+    assert.equal(audits[0]!.decision, "approved");
+    assert.equal(audits[0]!.optionId, "allow");
+    assert.equal(audits[0]!.toolName, "Bash");
+    assert.equal(audits[1]!.requestId, "perm-str");
+    assert.equal(audits[1]!.optionId, "allow");
 
     const updates = notifications.map((n) => (n.params?.update as { sessionUpdate?: string })?.sessionUpdate);
     assert.deepEqual(updates, [
@@ -176,5 +210,82 @@ describe("AcpClient", () => {
       "agent_message_chunk",
       "agent_message_chunk",
     ]);
+  });
+
+  it("survives broken stdin pipe, crashing child, and unwritable notify without uncaughtException", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-acp-epipe-"));
+    const scriptPath = path.join(tmpDir, "crash-acp.cjs");
+    // Emits a permission request immediately and exits so writing back hits a closed pipe
+    fs.writeFileSync(
+      scriptPath,
+      `
+      process.stdout.write(JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "session/request_permission",
+        params: { sessionId: "s", options: [{ optionId: "ok", kind: "allow_once" }] }
+      }) + "\\n");
+      process.exit(1);
+      `,
+      "utf8"
+    );
+
+    let exited = false;
+    client = new AcpClient(process.execPath, [scriptPath], undefined, {
+      onNotification: () => {
+        throw new Error("notification handler boom");
+      },
+      onExit: () => {
+        exited = true;
+      },
+    });
+    client.start(tmpDir);
+
+    await assert.rejects(() => client!.request("initialize", {}, 2000));
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(exited, true);
+    // notify after child exit must return false and NEVER throw
+    assert.equal(client.notify("session/cancel", { sessionId: "s" }), false);
+    assert.equal(client.isAlive, false);
+  });
+
+  it("enforces request timeouts and max stdout buffer limit cleanly", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-acp-limits-"));
+    const hangScript = path.join(tmpDir, "hang-acp.cjs");
+    fs.writeFileSync(
+      hangScript,
+      `
+      const readline = require("node:readline");
+      const rl = readline.createInterface({ input: process.stdin });
+      rl.on("line", (line) => {
+        const msg = JSON.parse(line);
+        if (msg.method === "flood") {
+          process.stdout.write("x".repeat(20_000));
+        }
+      });
+      `,
+      "utf8"
+    );
+
+    const errors: Error[] = [];
+    client = new AcpClient(process.execPath, [hangScript], undefined, {
+      maxStdoutBufferBytes: 4096,
+      onError: (e) => errors.push(e),
+    });
+    client.start(tmpDir);
+
+    // 1. Timeout rejection
+    await assert.rejects(
+      () => client!.request("never_replies", {}, 120),
+      /ACP request timeout/
+    );
+
+    // 2. Oversized non-newline stdout line triggers buffer limit error and disposes client
+    await assert.rejects(
+      () => client!.request("flood", {}, 3000),
+      /max buffer limit|disposed|exited/
+    );
+    assert.ok(errors.some((e) => e.message.includes("max buffer limit")));
+    await Promise.all([client.dispose(), client.dispose()]);
   });
 });

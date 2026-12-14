@@ -3,10 +3,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
-import type {
-  BeforePromptResult,
-  SessionManager,
-  TurnFinishedEvent,
+import {
+  resolveAndValidateCwd,
+  type BeforePromptResult,
+  type SessionManager,
+  type TurnFinishedEvent,
 } from "../acp/manager.js";
 import type {
   AcpMcpServerConfig,
@@ -21,12 +22,15 @@ import type {
   SwarmSummary,
   SwarmWorkspaceMode,
 } from "../acp/types.js";
+import { signScopedToken } from "../auth.js";
 import type { AgentProfile, AppConfig } from "../config.js";
 import type { RelayDatabase, SessionSummary } from "../db.js";
 
 const execFileAsync = promisify(execFile);
 
 const MAX_AUTO_COORDINATOR_TURNS = 16;
+const DEFAULT_MAX_WORKERS_PER_SWARM = 16;
+const SWARM_MCP_TOKEN_TTL_SEC = 24 * 60 * 60;
 const WORKER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const RESERVED_WORKER_NAMES = new Set(["all", "coordinator", "user", "system"]);
 const MENTION_RE = /(?:^|[^a-zA-Z0-9._-])@([a-z0-9][a-z0-9_-]{0,23}|all|coordinator)\b/gi;
@@ -37,7 +41,7 @@ export function parseMentions(text: string): string[] {
   let m: RegExpExecArray | null;
   MENTION_RE.lastIndex = 0;
   while ((m = MENTION_RE.exec(text)) !== null) {
-    const name = m[1].toLowerCase();
+    const name = m[1]!.toLowerCase();
     if (!seen.has(name)) {
       seen.add(name);
       out.push(name);
@@ -46,8 +50,8 @@ export function parseMentions(text: string): string[] {
   return out;
 }
 
-function httpError(statusCode: number, message: string): Error {
-  const err = new Error(message) as Error & { statusCode?: number };
+function httpError(statusCode: number, message: string): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
   err.statusCode = statusCode;
   return err;
 }
@@ -120,30 +124,47 @@ export class SwarmManager {
   private readonly turnStartPostSeq = new Map<string, number>();
   private readonly injectedCoordinatorPrompt = new Set<string>();
   private readonly pendingLaunchRoles = new Map<string, SwarmRole>();
+  private readonly addingWorkerLocks = new Set<string>();
 
   constructor(
     private readonly config: AppConfig,
     private readonly db: RelayDatabase,
     private readonly sessionManager: SessionManager,
-    private readonly internalMcpToken: string,
+    private readonly internalSigningSecret: string,
     private readonly getBaseUrl: () => string
   ) {
-    this.sessionManager.setSessionLaunchHook((session, agent) =>
+    this.sessionManager.addSessionLaunchHook((session, agent) =>
       this.buildLaunchOptions(session, agent)
     );
-    this.sessionManager.setBeforePromptHook((session, input) =>
+    this.sessionManager.addBeforePromptHook((session, input) =>
       this.handleBeforePrompt(session, input)
     );
     this.sessionManager.onTurnFinished((ev) => {
       void this.handleTurnFinished(ev);
     });
     this.sessionManager.onSessionDeleted((session) => {
-      void this.handleSessionDeleted(session);
+      return this.handleSessionDeleted(session);
     });
+  }
+
+  private get maxWorkersPerSwarm(): number {
+    return this.config.swarmMaxWorkers ?? DEFAULT_MAX_WORKERS_PER_SWARM;
   }
 
   private wakeKey(swarmId: string, memberName: string): string {
     return `${swarmId}:${memberName}`;
+  }
+
+  issueMemberToken(
+    swarmId: string,
+    memberName: string,
+    ttlSec = SWARM_MCP_TOKEN_TTL_SEC
+  ): string {
+    return signScopedToken(
+      this.internalSigningSecret,
+      `swarm:${swarmId}:${memberName}`,
+      ttlSec
+    );
   }
 
   private buildMcpServer(swarmId: string, memberName: string): AcpMcpServerConfig {
@@ -152,7 +173,12 @@ export class SwarmManager {
       type: "http",
       name: "relay_swarm",
       url: `${baseUrl}/internal/mcp/swarms/${encodeURIComponent(swarmId)}/members/${encodeURIComponent(memberName)}`,
-      headers: [{ name: "x-relay-internal-token", value: this.internalMcpToken }],
+      headers: [
+        {
+          name: "x-relay-internal-token",
+          value: this.issueMemberToken(swarmId, memberName),
+        },
+      ],
     };
   }
 
@@ -305,7 +331,7 @@ export class SwarmManager {
       throw httpError(400, `Unknown default worker agent: ${defaultWorkerAgentId}`);
     }
 
-    const cwd = (input.cwd || this.config.defaultCwd).trim() || this.config.defaultCwd;
+    const cwd = resolveAndValidateCwd(input.cwd, this.config);
     fs.mkdirSync(cwd, { recursive: true });
 
     const title = (input.title || "蜂群协作").trim().slice(0, 80) || "蜂群协作";
@@ -343,7 +369,7 @@ export class SwarmManager {
 
     const launchKey = this.wakeKey(swarmId, "coordinator");
     this.pendingLaunchRoles.set(launchKey, "coordinator");
-    let session: SessionSummary;
+    let session: SessionSummary | null = null;
     try {
       session = await this.sessionManager.createSession({
         agentId: coordinatorAgentId,
@@ -380,6 +406,12 @@ export class SwarmManager {
         brief: "蜂群总控",
         now,
       });
+    } catch (err) {
+      if (session) {
+        await this.sessionManager.deleteSession(session.id, { skipDeletedHooks: true }).catch(() => {});
+      }
+      this.db.deleteSwarm(swarmId);
+      throw err;
     } finally {
       this.pendingLaunchRoles.delete(launchKey);
     }
@@ -408,7 +440,10 @@ export class SwarmManager {
       const clean = patch.title.trim().slice(0, 80);
       if (!clean) throw httpError(400, "title cannot be empty");
       dbPatch.title = clean;
-      this.db.updateSession(existing.coordinatorSessionId, { title: clean });
+      this.db.updateSession(existing.coordinatorSessionId, {
+        title: clean,
+        titleCustomized: true,
+      });
     }
     if (patch.status !== undefined) {
       if (!["active", "completed", "archived"].includes(patch.status)) {
@@ -450,7 +485,7 @@ export class SwarmManager {
       const { stdout } = await execFileAsync(
         "git",
         ["-C", swarmCwd, "rev-parse", "--show-toplevel"],
-        { timeout: 10_000 }
+        { timeout: 10_000, windowsHide: true }
       );
       repoRoot = stdout.trim();
     } catch {
@@ -476,6 +511,7 @@ export class SwarmManager {
     try {
       await execFileAsync("git", ["-C", repoRoot, "rev-parse", "--verify", "HEAD"], {
         timeout: 10_000,
+        windowsHide: true,
       });
     } catch {
       return {
@@ -496,6 +532,7 @@ export class SwarmManager {
       if (fs.existsSync(worktreePath)) {
         await execFileAsync("git", ["-C", repoRoot, "worktree", "remove", "--force", worktreePath], {
           timeout: 15_000,
+          windowsHide: true,
         }).catch(() => {});
         fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       }
@@ -503,14 +540,14 @@ export class SwarmManager {
         await execFileAsync(
           "git",
           ["-C", repoRoot, "worktree", "add", "-b", branch, worktreePath, "HEAD"],
-          { timeout: 20_000 }
+          { timeout: 20_000, windowsHide: true }
         );
       } catch {
         // Retry with -B if the branch name already exists
         await execFileAsync(
           "git",
           ["-C", repoRoot, "worktree", "add", "-B", branch, worktreePath, "HEAD"],
-          { timeout: 20_000 }
+          { timeout: 20_000, windowsHide: true }
         );
       }
 
@@ -539,34 +576,52 @@ export class SwarmManager {
     }
   }
 
-  private async cleanupGitWorktree(swarmCwd: string, worktreePath: string | null): Promise<void> {
-    if (!worktreePath) return;
+  private async cleanupGitWorktree(
+    swarmCwd: string,
+    worktreePath: string | null,
+    worktreeBranch?: string | null
+  ): Promise<void> {
+    if (!worktreePath && !worktreeBranch) return;
+    let repoRoot = "";
     try {
       const { stdout } = await execFileAsync(
         "git",
         ["-C", swarmCwd, "rev-parse", "--show-toplevel"],
-        { timeout: 10_000 }
+        { timeout: 10_000, windowsHide: true }
       );
-      const repoRoot = stdout.trim();
+      repoRoot = stdout.trim();
       if (repoRoot) {
-        await execFileAsync(
-          "git",
-          ["-C", repoRoot, "worktree", "remove", "--force", worktreePath],
-          { timeout: 15_000 }
-        ).catch(() => {});
-        await execFileAsync("git", ["-C", repoRoot, "worktree", "prune"], {
-          timeout: 10_000,
-        }).catch(() => {});
+        if (worktreePath) {
+          await execFileAsync(
+            "git",
+            ["-C", repoRoot, "worktree", "remove", "--force", worktreePath],
+            { timeout: 15_000, windowsHide: true }
+          ).catch(() => {});
+          await execFileAsync("git", ["-C", repoRoot, "worktree", "prune"], {
+            timeout: 10_000,
+            windowsHide: true,
+          }).catch(() => {});
+        }
       }
     } catch {
       // Ignore git errors and fall back to fs.rmSync
     }
-    try {
-      if (fs.existsSync(worktreePath)) {
-        fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+
+    if (worktreePath) {
+      try {
+        if (fs.existsSync(worktreePath)) {
+          fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        }
+      } catch {
+        // ignore cleanup failure
       }
-    } catch {
-      // ignore cleanup failure
+    }
+
+    if (repoRoot && worktreeBranch && worktreeBranch.startsWith("relay-swarm/")) {
+      await execFileAsync("git", ["-C", repoRoot, "branch", "-D", worktreeBranch], {
+        timeout: 10_000,
+        windowsHide: true,
+      }).catch(() => {});
     }
   }
 
@@ -589,6 +644,9 @@ export class SwarmManager {
     const swarm = this.db.getSwarmSummary(swarmId, this.sessionManager.getRunningSessionIds());
     if (!swarm) {
       throw httpError(404, "Swarm not found");
+    }
+    if (swarm.status !== "active") {
+      throw httpError(409, `Swarm is ${swarm.status} and cannot add workers`);
     }
 
     const name = String(input.name || "")
@@ -615,6 +673,24 @@ export class SwarmManager {
       throw httpError(409, `Worker @${name} already exists in this swarm`);
     }
 
+    const lockKey = this.wakeKey(swarmId, name);
+    if (this.addingWorkerLocks.has(lockKey)) {
+      throw httpError(409, `Worker @${name} is already being created`);
+    }
+
+    const inFlightForSwarm = Array.from(this.addingWorkerLocks).filter((k) =>
+      k.startsWith(`${swarmId}:`)
+    ).length;
+    const liveWorkerCount = swarm.members.filter(
+      (m) => m.role === "worker" && m.state !== "killed"
+    ).length;
+    if (liveWorkerCount + inFlightForSwarm >= this.maxWorkersPerSwarm) {
+      throw httpError(
+        409,
+        `Swarm has reached maximum active worker limit (${this.maxWorkersPerSwarm})`
+      );
+    }
+
     const agentId = (input.agentId || swarm.defaultWorkerAgentId).trim();
     if (!this.sessionManager.hasAgent(agentId)) {
       throw httpError(400, `Unknown worker agent: ${agentId}`);
@@ -630,111 +706,156 @@ export class SwarmManager {
     const requestedWorkspace: SwarmWorkspaceMode =
       input.workspace === "worktree" ? "worktree" : "inherit";
 
-    const wsInfo =
-      requestedWorkspace === "worktree"
-        ? await this.prepareGitWorktree(swarmId, swarm.cwd, name)
-        : {
-            workspaceMode: "inherit" as SwarmWorkspaceMode,
-            workerCwd: swarm.cwd,
-            worktreePath: null,
-            worktreeBranch: null,
-          };
-
-    const mcpServers = [this.buildMcpServer(swarmId, name)];
-    const preamble = buildWorkerPromptPreamble(swarmId, name, wsInfo.workerCwd, wsInfo.worktreeBranch);
-    const launchOptions: AcpSessionLaunchOptions =
-      agentId === "agy"
-        ? {
-            mcpServers,
-            meta: {
-              antigravity: {
-                systemPrompt: { append: preamble },
-              },
-            },
-          }
-        : { mcpServers };
-
-    const launchKey = this.wakeKey(swarmId, name);
-    this.pendingLaunchRoles.set(launchKey, "worker");
-    let workerSession: SessionSummary;
+    // Acquire mutex synchronously before any async step so concurrent same-name addWorker never races
+    this.addingWorkerLocks.add(lockKey);
+    const launchKey = lockKey;
+    let createdWorktreePath: string | null = null;
+    let createdWorktreeBranch: string | null = null;
+    let workerSession: SessionSummary | null = null;
+    let wsInfo: {
+      workspaceMode: SwarmWorkspaceMode;
+      workerCwd: string;
+      worktreePath: string | null;
+      worktreeBranch: string | null;
+      workspaceNote?: string;
+    };
     const now = Date.now();
-    try {
-      workerSession = await this.sessionManager.createSession({
-        agentId,
-        cwd: wsInfo.workerCwd,
-        title: `@${name} · ${swarm.title}`.slice(0, 80),
-        swarmId,
-        swarmRole: "worker",
-        swarmMemberName: name,
-        worktreeBranch: wsInfo.worktreeBranch,
-        initialModelId: modelId,
-        launchOptions,
-      });
 
-      this.db.addSwarmMember({
+    try {
+      wsInfo =
+        requestedWorkspace === "worktree"
+          ? await this.prepareGitWorktree(swarmId, swarm.cwd, name)
+          : {
+              workspaceMode: "inherit" as SwarmWorkspaceMode,
+              workerCwd: swarm.cwd,
+              worktreePath: null,
+              worktreeBranch: null,
+            };
+      createdWorktreePath = wsInfo.worktreePath;
+      createdWorktreeBranch = wsInfo.worktreeBranch;
+
+      const mcpServers = [this.buildMcpServer(swarmId, name)];
+      const preamble = buildWorkerPromptPreamble(
         swarmId,
         name,
-        role: "worker",
-        sessionId: workerSession.id,
-        agentId,
-        modelId: workerSession.currentModelId ?? modelId,
-        state: "working",
-        workspaceMode: wsInfo.workspaceMode,
-        worktreePath: wsInfo.worktreePath,
-        worktreeBranch: wsInfo.worktreeBranch,
-        brief,
-        now,
+        wsInfo.workerCwd,
+        wsInfo.worktreeBranch
+      );
+      const launchOptions: AcpSessionLaunchOptions =
+        agentId === "agy"
+          ? {
+              mcpServers,
+              meta: {
+                antigravity: {
+                  systemPrompt: { append: preamble },
+                },
+              },
+            }
+          : { mcpServers };
+
+      this.pendingLaunchRoles.set(launchKey, "worker");
+      try {
+        workerSession = await this.sessionManager.createSession({
+          agentId,
+          cwd: wsInfo.workerCwd,
+          title: `@${name} · ${swarm.title}`.slice(0, 80),
+          swarmId,
+          swarmRole: "worker",
+          swarmMemberName: name,
+          worktreeBranch: wsInfo.worktreeBranch,
+          initialModelId: modelId,
+          launchOptions,
+        });
+
+        // Re-verify swarm still exists and is active before DB commit
+        const freshSwarm = this.db.getSwarmSummary(swarmId);
+        if (!freshSwarm || freshSwarm.status !== "active") {
+          throw httpError(409, "Swarm is no longer active");
+        }
+
+        this.db.addSwarmMember({
+          swarmId,
+          name,
+          role: "worker",
+          sessionId: workerSession.id,
+          agentId,
+          modelId: workerSession.currentModelId ?? modelId,
+          state: "working",
+          workspaceMode: wsInfo.workspaceMode,
+          worktreePath: wsInfo.worktreePath,
+          worktreeBranch: wsInfo.worktreeBranch,
+          brief,
+          now,
+        });
+      } finally {
+        this.pendingLaunchRoles.delete(launchKey);
+      }
+
+      const briefText = `@${name} ${brief}`;
+      const boardMsg = this.db.appendSwarmMessage({
+        swarmId,
+        sender: input.sender || "coordinator",
+        mentions: parseMentions(briefText),
+        text: briefText,
+        kind: "brief",
+        createdAt: now,
       });
+      this.db.updateSwarmMember(swarmId, name, { lastReadSeq: boardMsg.seq });
+
+      try {
+        await this.sessionManager.startPrompt(workerSession.id, {
+          text: `[留言板 #${boardMsg.seq}] ${brief}`,
+          prefixSystemNote: agentId === "agy" ? undefined : preamble,
+          source: "swarm",
+        });
+      } catch (err) {
+        this.db.updateSwarmMember(swarmId, name, { state: "error" });
+        this.emitSwarmUpdated(swarmId);
+        this.notifyWaiters(swarmId);
+        const msg = err instanceof Error ? err.message : String(err);
+        throw httpError(502, `Worker @${name} initial prompt failed: ${msg}`);
+      }
+
+      const updatedSwarm = this.db.getSwarmSummary(
+        swarmId,
+        this.sessionManager.getRunningSessionIds()
+      )!;
+      const member = updatedSwarm.members.find((m) => m.name === name)!;
+
+      this.sessionManager.emitExternal("swarm_board_post", updatedSwarm.coordinatorSessionId, {
+        swarmId,
+        message: boardMsg,
+        swarm: updatedSwarm,
+      });
+      this.sessionManager.emitExternal("swarm_updated", updatedSwarm.coordinatorSessionId, {
+        swarm: updatedSwarm,
+      });
+      this.notifyWaiters(swarmId);
+
+      return {
+        member,
+        swarm: updatedSwarm,
+        boardSeq: boardMsg.seq,
+        ...(wsInfo.workspaceNote ? { workspaceNote: wsInfo.workspaceNote } : {}),
+      };
     } catch (err) {
-      await this.cleanupGitWorktree(swarm.cwd, wsInfo.worktreePath);
+      // Only roll back session + worktree if member row was NOT persisted
+      if (!this.db.getSwarmMember(swarmId, name)) {
+        if (workerSession) {
+          await this.sessionManager
+            .deleteSession(workerSession.id, { skipDeletedHooks: true })
+            .catch(() => {});
+        }
+        await this.cleanupGitWorktree(swarm.cwd, createdWorktreePath, createdWorktreeBranch);
+      }
       throw err;
     } finally {
-      this.pendingLaunchRoles.delete(launchKey);
+      this.addingWorkerLocks.delete(lockKey);
     }
+  }
 
-    const briefText = `@${name} ${brief}`;
-    const boardMsg = this.db.appendSwarmMessage({
-      swarmId,
-      sender: input.sender || "coordinator",
-      mentions: parseMentions(briefText),
-      text: briefText,
-      kind: "brief",
-      createdAt: now,
-    });
-    this.db.updateSwarmMember(swarmId, name, { lastReadSeq: boardMsg.seq });
-
-    try {
-      await this.sessionManager.startPrompt(workerSession.id, {
-        text: `[留言板 #${boardMsg.seq}] ${brief}`,
-        prefixSystemNote: agentId === "agy" ? undefined : preamble,
-        source: "swarm",
-      });
-    } catch {
-      this.db.updateSwarmMember(swarmId, name, { state: "error" });
-    }
-
-    const updatedSwarm = this.db.getSwarmSummary(
-      swarmId,
-      this.sessionManager.getRunningSessionIds()
-    )!;
-    const member = updatedSwarm.members.find((m) => m.name === name)!;
-
-    this.sessionManager.emitExternal("swarm_board_post", updatedSwarm.coordinatorSessionId, {
-      swarmId,
-      message: boardMsg,
-      swarm: updatedSwarm,
-    });
-    this.sessionManager.emitExternal("swarm_updated", updatedSwarm.coordinatorSessionId, {
-      swarm: updatedSwarm,
-    });
-    this.notifyWaiters(swarmId);
-
-    return {
-      member,
-      swarm: updatedSwarm,
-      boardSeq: boardMsg.seq,
-      ...(wsInfo.workspaceNote ? { workspaceNote: wsInfo.workspaceNote } : {}),
-    };
+  hasActiveWaiter(swarmId: string, memberName: string): boolean {
+    return this.isWaitingInTool(swarmId, memberName);
   }
 
   private isWaitingInTool(swarmId: string, memberName: string): boolean {
@@ -758,6 +879,20 @@ export class SwarmManager {
     }
   }
 
+  private abortMemberWaiters(swarmId: string, memberName: string): void {
+    const set = this.waiters.get(swarmId);
+    if (!set || set.size === 0) return;
+    for (const waiter of Array.from(set)) {
+      if (waiter.memberName === memberName) {
+        try {
+          waiter.abort();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   private abortWaiters(swarmId: string): void {
     const set = this.waiters.get(swarmId);
     if (!set) return;
@@ -776,6 +911,7 @@ export class SwarmManager {
     member: SwarmMember,
     triggerMessage: SwarmBoardMessage
   ): Promise<boolean> {
+    if (swarm.status !== "active") return false;
     if (member.state === "killed") return false;
     if (this.sessionManager.isSessionRunning(member.sessionId)) return false;
 
@@ -822,6 +958,9 @@ export class SwarmManager {
     const swarm = this.db.getSwarmSummary(swarmId, this.sessionManager.getRunningSessionIds());
     if (!swarm) {
       throw httpError(404, "Swarm not found");
+    }
+    if (swarm.status !== "active") {
+      throw httpError(409, `Swarm is ${swarm.status} and cannot accept new board posts`);
     }
 
     const text = String(input.text || "").trim();
@@ -965,11 +1104,11 @@ export class SwarmManager {
     const headSeq = this.db.getSwarmHeadSeq(swarmId);
 
     const member = this.db.getSwarmMember(swarmId, memberName);
-    if (member) {
+    if (member && messages.length > 0) {
+      // Advance cursor ONLY to the highest seq actually returned so truncated reads never skip messages
       const highestRead = messages.reduce((acc, m) => Math.max(acc, m.seq), member.lastReadSeq);
-      const nextRead = opts?.seqs ? highestRead : Math.max(highestRead, headSeq);
-      if (nextRead > member.lastReadSeq) {
-        this.db.updateSwarmMember(swarmId, memberName, { lastReadSeq: nextRead });
+      if (highestRead > member.lastReadSeq) {
+        this.db.updateSwarmMember(swarmId, memberName, { lastReadSeq: highestRead });
       }
     }
 
@@ -979,7 +1118,12 @@ export class SwarmManager {
   waitBoard(
     swarmId: string,
     memberName: string,
-    opts?: { since?: number; mentionsOnly?: boolean; timeoutSeconds?: number }
+    opts?: {
+      since?: number;
+      mentionsOnly?: boolean;
+      timeoutSeconds?: number;
+      signal?: AbortSignal;
+    }
   ): Promise<WaitBoardResult> {
     const member = this.db.getSwarmMember(swarmId, memberName);
     if (!member) {
@@ -994,6 +1138,16 @@ export class SwarmManager {
       Math.max(5, Number.isFinite(rawTimeout) ? rawTimeout : 90)
     );
 
+    if (opts?.signal?.aborted) {
+      return Promise.resolve({
+        reason: "closed",
+        messages: [],
+        matchedSeqs: [],
+        headSeq: this.db.getSwarmHeadSeq(swarmId),
+        workers: [],
+      });
+    }
+
     const buildSnapshot = (
       reason: WaitBoardResult["reason"],
       messages: SwarmBoardMessage[],
@@ -1001,8 +1155,12 @@ export class SwarmManager {
       headSeq: number,
       swarm: SwarmSummary
     ): WaitBoardResult => {
-      if (headSeq > member.lastReadSeq) {
-        this.db.updateSwarmMember(swarmId, memberName, { lastReadSeq: headSeq });
+      // Advance lastReadSeq only to the highest seq actually returned (prevent skipping beyond limit)
+      const currentMember = this.db.getSwarmMember(swarmId, memberName);
+      const currentRead = currentMember?.lastReadSeq ?? member.lastReadSeq;
+      const highestReturned = messages.reduce((acc, m) => Math.max(acc, m.seq), currentRead);
+      if (highestReturned > currentRead) {
+        this.db.updateSwarmMember(swarmId, memberName, { lastReadSeq: highestReturned });
       }
       const workers = swarm.members
         .filter((m) => m.role === "worker")
@@ -1065,8 +1223,15 @@ export class SwarmManager {
 
     return new Promise<WaitBoardResult>((resolve) => {
       let settled = false;
+      const onAbort = () => {
+        entry.abort();
+      };
+
       const cleanup = () => {
         clearTimeout(timer);
+        if (opts?.signal) {
+          opts.signal.removeEventListener("abort", onAbort);
+        }
         const set = this.waiters.get(swarmId);
         if (set) {
           set.delete(entry);
@@ -1115,6 +1280,10 @@ export class SwarmManager {
         this.waiters.set(swarmId, set);
       }
       set.add(entry);
+
+      if (opts?.signal) {
+        opts.signal.addEventListener("abort", onAbort, { once: true });
+      }
     });
   }
 
@@ -1138,15 +1307,19 @@ export class SwarmManager {
 
     this.pendingWakes.delete(this.wakeKey(swarmId, name));
     this.turnStartPostSeq.delete(member.sessionId);
+    this.abortMemberWaiters(swarmId, name);
 
     // Mark killed first so turn-finished hooks ignore the forced disposal
     this.db.updateSwarmMember(swarmId, name, { state: "killed" });
     await this.sessionManager.disposeSessionWorker(member.sessionId);
 
     const removeWorktree = opts?.removeWorktree !== false;
-    if (removeWorktree && member.worktreePath) {
-      await this.cleanupGitWorktree(swarm.cwd, member.worktreePath);
-      this.db.updateSwarmMember(swarmId, name, { worktreePath: null });
+    if (removeWorktree && (member.worktreePath || member.worktreeBranch)) {
+      await this.cleanupGitWorktree(swarm.cwd, member.worktreePath, member.worktreeBranch);
+      this.db.updateSwarmMember(swarmId, name, {
+        worktreePath: null,
+        worktreeBranch: null,
+      });
     }
 
     const updated = this.emitSwarmUpdated(swarmId)!;
@@ -1178,8 +1351,8 @@ export class SwarmManager {
     );
 
     for (const m of swarm.members) {
-      if (m.worktreePath) {
-        await this.cleanupGitWorktree(swarm.cwd, m.worktreePath);
+      if (m.worktreePath || m.worktreeBranch) {
+        await this.cleanupGitWorktree(swarm.cwd, m.worktreePath, m.worktreeBranch);
       }
     }
     const swarmWorktreeDir = path.join(this.config.dataDir, "worktrees", swarmId);
@@ -1193,7 +1366,7 @@ export class SwarmManager {
 
     for (const m of swarm.members) {
       if (m.sessionId !== opts?.skipSessionId) {
-        this.sessionManager.deleteSession(m.sessionId, { skipDeletedHooks: true });
+        await this.sessionManager.deleteSession(m.sessionId, { skipDeletedHooks: true });
       }
     }
 
@@ -1274,7 +1447,7 @@ export class SwarmManager {
 
       this.db.updateSwarmMember(member.swarmId, member.name, { state: nextState });
 
-      if (!postedDuringTurn && ev.status !== "cancelled") {
+      if (!postedDuringTurn && ev.status !== "cancelled" && swarm.status === "active") {
         // Fallback auto-bridge so coordinator never deadlocks if worker forgets swarm_post
         const summary = ev.content.replace(/\s+/g, " ").trim().slice(0, 1000);
         const fallbackText =
@@ -1290,7 +1463,8 @@ export class SwarmManager {
         this.emitSwarmUpdated(member.swarmId);
         this.notifyWaiters(member.swarmId);
 
-        // If worker posted a non-mention note while coordinator is idle, wake coordinator cleanly
+        // Wake coordinator only if worker posted an unaddressed note or addressed coordinator/all/done;
+        // do NOT wake coordinator on peer-to-peer worker @mentions!
         const latestSwarm = this.db.getSwarmSummary(
           member.swarmId,
           this.sessionManager.getRunningSessionIds()
@@ -1298,6 +1472,7 @@ export class SwarmManager {
         const coord = latestSwarm?.members.find((m) => m.role === "coordinator");
         if (
           latestSwarm &&
+          latestSwarm.status === "active" &&
           coord &&
           member.lastPostSeq > coord.lastReadSeq &&
           !this.sessionManager.isSessionRunning(coord.sessionId) &&
@@ -1308,7 +1483,14 @@ export class SwarmManager {
           const trigger = this.db.listSwarmMessages(member.swarmId, {
             seqs: [member.lastPostSeq],
           })[0];
-          if (trigger) {
+          const isPeerOnlyMention =
+            trigger &&
+            trigger.kind !== "done" &&
+            trigger.mentions.length > 0 &&
+            !trigger.mentions.includes("coordinator") &&
+            !trigger.mentions.includes("all");
+
+          if (trigger && !isPeerOnlyMention) {
             this.autoWakeCount.set(
               member.swarmId,
               (this.autoWakeCount.get(member.swarmId) ?? 0) + 1
@@ -1329,7 +1511,13 @@ export class SwarmManager {
           this.sessionManager.getRunningSessionIds()
         );
         const freshWorker = latestSwarm?.members.find((m) => m.name === member.name);
-        if (latestSwarm && freshWorker && freshWorker.state !== "killed" && pendingSeq > freshWorker.lastReadSeq) {
+        if (
+          latestSwarm &&
+          latestSwarm.status === "active" &&
+          freshWorker &&
+          freshWorker.state !== "killed" &&
+          pendingSeq > freshWorker.lastReadSeq
+        ) {
           const msg = this.db.listSwarmMessages(member.swarmId, { seqs: [pendingSeq] })[0];
           if (msg) {
             await this.wakeIdleMember(latestSwarm, freshWorker, msg);
@@ -1340,7 +1528,9 @@ export class SwarmManager {
       return;
     }
 
-    // Coordinator turn finished
+    // Coordinator turn finished — ensure no stale swarm_wait waiter lingers
+    this.abortMemberWaiters(member.swarmId, member.name);
+
     if (ev.userCancelled) {
       this.pausedByUser.add(member.swarmId);
     }
@@ -1362,7 +1552,12 @@ export class SwarmManager {
           this.sessionManager.getRunningSessionIds()
         );
         const coord = latestSwarm?.members.find((m) => m.role === "coordinator");
-        if (latestSwarm && coord && pendingSeq > coord.lastReadSeq) {
+        if (
+          latestSwarm &&
+          latestSwarm.status === "active" &&
+          coord &&
+          pendingSeq > coord.lastReadSeq
+        ) {
           const msg = this.db.listSwarmMessages(member.swarmId, { seqs: [pendingSeq] })[0];
           if (msg) {
             this.autoWakeCount.set(
@@ -1387,11 +1582,13 @@ export class SwarmManager {
       const swarm = this.db.getSwarmSummary(session.swarmId);
       const member = this.db.getSwarmMember(session.swarmId, session.swarmMemberName);
       if (swarm && member && member.state !== "killed") {
+        this.abortMemberWaiters(session.swarmId, member.name);
         this.db.updateSwarmMember(session.swarmId, member.name, {
           state: "killed",
           worktreePath: null,
+          worktreeBranch: null,
         });
-        await this.cleanupGitWorktree(swarm.cwd, member.worktreePath);
+        await this.cleanupGitWorktree(swarm.cwd, member.worktreePath, member.worktreeBranch);
         this.emitSwarmUpdated(session.swarmId);
         this.notifyWaiters(session.swarmId);
       }
@@ -1408,5 +1605,6 @@ export class SwarmManager {
     this.turnStartPostSeq.clear();
     this.injectedCoordinatorPrompt.clear();
     this.pendingLaunchRoles.clear();
+    this.addingWorkerLocks.clear();
   }
 }
