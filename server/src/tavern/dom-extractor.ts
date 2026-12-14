@@ -818,13 +818,26 @@ export const EXTRACT_CHAT_MESSAGES_FN_SOURCE = `((opts) => {
   }
 
   let latestMvu = null;
-  for (let i = totalMessageCount - 1; i >= 0; i--) {
-    const msgObj = ctx.chat[i];
-    const sIdx = msgObj && typeof msgObj.swipe_id === "number" ? msgObj.swipe_id : 0;
-    const found = readMvuForMessage(i, msgObj, sIdx);
-    if (found) {
-      latestMvu = found;
-      break;
+  // Reuse already-extracted mvuData from the current window when it covers the chat tail
+  if (endIndex === totalMessageCount) {
+    for (let j = messages.length - 1; j >= 0; j--) {
+      if (messages[j] && messages[j].mvuData) {
+        latestMvu = messages[j].mvuData;
+        break;
+      }
+    }
+  }
+  if (!latestMvu) {
+    const scanStart = endIndex === totalMessageCount ? startIndex - 1 : totalMessageCount - 1;
+    const scanFloor = Math.max(0, scanStart - 80);
+    for (let i = scanStart; i >= scanFloor; i--) {
+      const msgObj = ctx.chat[i];
+      const sIdx = msgObj && typeof msgObj.swipe_id === "number" ? msgObj.swipe_id : 0;
+      const found = readMvuForMessage(i, msgObj, sIdx);
+      if (found) {
+        latestMvu = found;
+        break;
+      }
     }
   }
   if (latestMvu) {
@@ -926,6 +939,93 @@ export function readCharacterChatsDiskSnapshot(
       // ignore transient rename/unlink
     }
   }
+  files.sort((a, b) => a.cleanName.localeCompare(b.cleanName));
+
+  let newestChatFile: string | null = null;
+  let newestMtimeMs = -1;
+  for (const f of files) {
+    if (f.mtimeMs > newestMtimeMs) {
+      newestMtimeMs = f.mtimeMs;
+      newestChatFile = `${f.cleanName}.jsonl`;
+    }
+  }
+
+  const signature = files.map((f) => `${f.cleanName}:${f.size}:${f.mtimeMs}`).join("|");
+  return {
+    chatsDir,
+    signature,
+    newestChatFile,
+    newestMtimeMs: newestMtimeMs >= 0 ? newestMtimeMs : 0,
+  };
+}
+
+/**
+ * Non-blocking async variant of `readCharacterChatsDiskSnapshot` using `fs.promises`
+ * so periodic polling never stalls the Node.js event loop.
+ */
+export async function readCharacterChatsDiskSnapshotAsync(
+  stDataDir: string | null | undefined,
+  handle: string | null | undefined,
+  avatar: string | null | undefined
+): Promise<CharacterChatsDiskSnapshot | null> {
+  if (!stDataDir || !avatar) return null;
+  const cleanAvatar = path.basename(avatar.trim());
+  if (!cleanAvatar) return null;
+  const charDirName = cleanAvatar.replace(/\.png$/i, "");
+  if (!charDirName) return null;
+
+  const cleanHandle = (handle || "").trim();
+  const candidates: string[] = [];
+  if (
+    cleanHandle &&
+    !cleanHandle.includes("/") &&
+    !cleanHandle.includes("\\") &&
+    !cleanHandle.includes("..")
+  ) {
+    candidates.push(path.join(stDataDir, cleanHandle));
+  }
+  candidates.push(path.join(stDataDir, "default-user"));
+
+  let chatsDir: string | null = null;
+  for (const userDir of candidates) {
+    const candidateChats = path.join(userDir, "chats", charDirName);
+    try {
+      const st = await fs.promises.stat(candidateChats);
+      if (st.isDirectory()) {
+        chatsDir = candidateChats;
+        break;
+      }
+    } catch {
+      // try next fallback user dir
+    }
+  }
+  if (!chatsDir) return null;
+
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(chatsDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+
+  const jsonlEntries = entries.filter(
+    (entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".jsonl")
+  );
+  const files: Array<{ cleanName: string; size: number; mtimeMs: number }> = [];
+  await Promise.all(
+    jsonlEntries.map(async (entry) => {
+      try {
+        const st = await fs.promises.stat(path.join(chatsDir!, entry.name));
+        files.push({
+          cleanName: entry.name.slice(0, -6),
+          size: st.size,
+          mtimeMs: Math.floor(st.mtimeMs),
+        });
+      } catch {
+        // ignore transient rename/unlink
+      }
+    })
+  );
   files.sort((a, b) => a.cleanName.localeCompare(b.cleanName));
 
   let newestChatFile: string | null = null;
