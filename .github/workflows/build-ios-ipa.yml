@@ -9,6 +9,7 @@ on:
       - "ios/**"
       - ".github/workflows/build-ios-ipa.yml"
       - ".github/scripts/generate_sidestore_source.py"
+      - ".github/scripts/prune_release_assets.py"
 
 permissions:
   contents: write
@@ -227,25 +228,7 @@ jobs:
             gh release edit latest --title "Relay ${VERSION} (${SHORT_SHA})" --notes "$(printf '%b' "$NOTES")"
 
             # 3. Prune obsolete versioned IPA assets not referenced by source.json.
-            python3 - <<'PY'
-            import json, subprocess
-
-            with open("ios/build/source.json", "r", encoding="utf-8") as f:
-                src = json.load(f)
-            keep_names = {"source.json", "icon.png"}
-            for app in src.get("apps", []):
-                for v in app.get("versions", []):
-                    url = v.get("downloadURL", "")
-                    if url:
-                        keep_names.add(url.rsplit("/", 1)[-1])
-
-            rel = json.loads(subprocess.check_output(["gh", "release", "view", "latest", "--json", "assets"], text=True))
-            for asset in rel.get("assets", []):
-                name = asset.get("name", "")
-                if name.endswith(".ipa") and name not in keep_names:
-                    print(f"Deleting obsolete release asset: {name}")
-                    subprocess.run(["gh", "release", "delete-asset", "latest", name, "--yes"], check=False)
-            PY
+            python3 .github/scripts/prune_release_assets.py --source ios/build/source.json --tag latest
           else
             gh release create latest \
               "ios/build/${IPA_FILENAME}" \
