@@ -35,10 +35,34 @@ struct MDNode: Identifiable, Hashable {
 enum MarkdownParser {
     static func parse(_ raw: String) -> [MDNode] {
         let text = raw.replacingOccurrences(of: "\r\n", with: "\n")
-        var lines = text.components(separatedBy: "\n")
+        let sourceLines = text.components(separatedBy: "\n")
         var blocks: [MDBlock] = []
         var paragraph: [String] = []
         var i = 0
+        // Small LIFO lookahead stack (max 2 items) avoids O(N^2) `Array.insert` shifts on split fences.
+        var lookahead: [String] = []
+
+        func hasMoreLines() -> Bool {
+            !lookahead.isEmpty || i < sourceLines.count
+        }
+
+        func peekLine() -> String {
+            if let top = lookahead.last { return top }
+            return sourceLines[i]
+        }
+
+        func consumeLine() {
+            if !lookahead.isEmpty {
+                lookahead.removeLast()
+            } else {
+                i += 1
+            }
+        }
+
+        func replaceCurrentLine(with replacement: String) {
+            consumeLine()
+            lookahead.append(replacement)
+        }
 
         func flushParagraph() {
             if !paragraph.isEmpty {
@@ -47,79 +71,82 @@ enum MarkdownParser {
             }
         }
 
-        while i < lines.count {
-            let line = lines[i]
+        while hasMoreLines() {
+            let line = peekLine()
             let trimmed = line.trimmingCharacters(in: .whitespaces)
 
             // Fenced code (strict info validation + recovery for glued closing fences / inline spans)
             if let open = fencePrefix(trimmed) {
                 if !isValidFenceInfo(open.rest, fenceChar: open.char) {
                     // Stray/orphan fence glued directly to prose (e.g. ```这是...); strip fence and parse normally.
-                    lines[i] = open.rest
+                    replaceCurrentLine(with: open.rest)
                     continue
                 }
                 flushParagraph()
                 let language = displayLanguage(from: open.rest)
                 var codeLines: [String] = []
                 var closed = false
-                i += 1
-                while i < lines.count {
-                    let innerTrimmed = lines[i].trimmingCharacters(in: .whitespaces)
+                consumeLine()
+                while hasMoreLines() {
+                    let currentCodeLine = peekLine()
+                    let innerTrimmed = currentCodeLine.trimmingCharacters(in: .whitespaces)
                     if let close = fencePrefix(innerTrimmed), close.char == open.char, close.count >= open.count {
                         if close.rest.isEmpty {
                             closed = true
-                            i += 1
+                            consumeLine()
                             break
                         } else if !isValidFenceInfo(close.rest, fenceChar: close.char) {
                             // Closing fence glued directly to trailing prose; close block and re-parse remainder.
                             closed = true
-                            lines[i] = close.rest
+                            replaceCurrentLine(with: close.rest)
                             break
                         }
                     }
-                    codeLines.append(lines[i])
-                    i += 1
+                    codeLines.append(currentCodeLine)
+                    consumeLine()
                 }
                 blocks.append(.code(language: language, code: codeLines.joined(separator: "\n"), closed: closed))
                 continue
             }
 
             if let split = splitInlineTrailingFence(line) {
-                lines[i] = split.before
-                lines.insert(split.fenceLine, at: i + 1)
+                // Consume the current line, push fence first and prefix on top so prefix is re-parsed normally.
+                consumeLine()
+                lookahead.append(split.fenceLine)
+                lookahead.append(split.before)
                 continue
             }
 
             if trimmed.isEmpty {
                 flushParagraph()
-                i += 1
+                consumeLine()
                 continue
             }
 
             if let heading = headingInfo(trimmed) {
                 flushParagraph()
                 blocks.append(.heading(level: heading.level, text: heading.text))
-                i += 1
+                consumeLine()
                 continue
             }
 
             if isRule(trimmed) {
                 flushParagraph()
                 blocks.append(.rule)
-                i += 1
+                consumeLine()
                 continue
             }
 
             if trimmed.hasPrefix(">") {
                 flushParagraph()
                 var quoteLines: [String] = []
-                while i < lines.count {
-                    let t = lines[i].trimmingCharacters(in: .whitespaces)
+                while hasMoreLines() {
+                    let t = peekLine().trimmingCharacters(in: .whitespaces)
                     guard t.hasPrefix(">") else { break }
                     var content = String(t.dropFirst())
                     if content.hasPrefix(" ") { content.removeFirst() }
                     quoteLines.append(content)
-                    i += 1
+                    consumeLine()
                 }
                 blocks.append(.quote(quoteLines.joined(separator: "\n")))
                 continue
@@ -128,17 +155,16 @@ enum MarkdownParser {
             if listItem(line) != nil {
                 flushParagraph()
                 var items: [MDListItem] = []
-                while i < lines.count {
-                    let current = lines[i]
+                while hasMoreLines() {
+                    let current = peekLine()
                     if let item = listItem(current) {
                         items.append(item)
-                        i += 1
+                        consumeLine()
                     } else if !current.trimmingCharacters(in: .whitespaces).isEmpty,
                               current.hasPrefix("  ") || current.hasPrefix("\t"),
                               !items.isEmpty {
-                        // continuation line of the previous item
                         items[items.count - 1].text += "\n" + current.trimmingCharacters(in: .whitespaces)
-                        i += 1
+                        consumeLine()
                     } else {
                         break
                     }
@@ -150,19 +176,19 @@ enum MarkdownParser {
             if trimmed.hasPrefix("|") && trimmed.dropFirst().contains("|") {
                 flushParagraph()
                 var rows: [[String]] = []
-                while i < lines.count {
-                    let t = lines[i].trimmingCharacters(in: .whitespaces)
+                while hasMoreLines() {
+                    let t = peekLine().trimmingCharacters(in: .whitespaces)
                     guard t.hasPrefix("|") else { break }
                     let cells = tableCells(t)
                     if !isTableSeparator(cells) { rows.append(cells) }
-                    i += 1
+                    consumeLine()
                 }
                 blocks.append(.table(rows))
                 continue
             }
 
             paragraph.append(line)
-            i += 1
+            consumeLine()
         }
         flushParagraph()
 
@@ -310,6 +336,63 @@ enum MarkdownParser {
     }
 }
 
+// MARK: - Bounded render cache for finalized Markdown & syntax highlighting
+
+@MainActor
+private final class MarkdownRenderCache {
+    static let shared = MarkdownRenderCache()
+
+    private final class NodesBox: NSObject {
+        let nodes: [MDNode]
+        init(_ nodes: [MDNode]) { self.nodes = nodes }
+    }
+
+    private final class AttributedBox: NSObject {
+        let attributed: AttributedString
+        init(_ attributed: AttributedString) { self.attributed = attributed }
+    }
+
+    private let nodesCache = NSCache<NSString, NodesBox>()
+    private let highlightCache = NSCache<NSString, AttributedBox>()
+
+    private init() {
+        nodesCache.countLimit = 240
+        highlightCache.countLimit = 180
+    }
+
+    func nodes(for text: String, isStreaming: Bool) -> [MDNode] {
+        if !isStreaming {
+            let key = text as NSString
+            if let hit = nodesCache.object(forKey: key) {
+                return hit.nodes
+            }
+            let parsed = MarkdownParser.parse(text)
+            nodesCache.setObject(NodesBox(parsed), forKey: key)
+            return parsed
+        }
+        return MarkdownParser.parse(text)
+    }
+
+    func highlightedCode(_ code: String, language: String, isStreaming: Bool) -> AttributedString {
+        // Avoid running 5 full-buffer regex passes every 40ms while a long code block is still streaming.
+        if isStreaming && code.count > 1200 {
+            var plain = AttributedString(code)
+            plain.foregroundColor = Palette.codeText
+            return plain
+        }
+        if !isStreaming {
+            let key = "\(language.lowercased())|\(code)" as NSString
+            if let hit = highlightCache.object(forKey: key) {
+                return hit.attributed
+            }
+            let result = SyntaxHighlighter.highlight(code, language: language)
+            highlightCache.setObject(AttributedBox(result), forKey: key)
+            return result
+        }
+        return SyntaxHighlighter.highlight(code, language: language)
+    }
+}
+
 // MARK: - Markdown view
 
 struct MarkdownView: View {
@@ -318,7 +401,7 @@ struct MarkdownView: View {
     var isStreaming: Bool = false
 
     var body: some View {
-        let nodes = MarkdownParser.parse(text)
+        let nodes = MarkdownRenderCache.shared.nodes(for: text, isStreaming: isStreaming)
         VStack(alignment: .leading, spacing: 14) {
             ForEach(nodes) { node in
                 blockView(node.block, isLast: node.id == nodes.count - 1)
@@ -507,7 +590,7 @@ struct CodeBlockCard: View {
             .background(Palette.codeHeader)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                Text(SyntaxHighlighter.highlight(code, language: language))
+                Text(MarkdownRenderCache.shared.highlightedCode(code, language: language, isStreaming: isStreaming))
                     .font(RelayFont.mono(13.5))
                     .lineSpacing(4)
                     .textSelection(.enabled)

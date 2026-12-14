@@ -178,7 +178,7 @@ struct TavernCharacterListView<Header: View>: View {
                     Text("登录你的 SillyTavern")
                         .font(RelayFont.display(20))
                         .foregroundStyle(Palette.textPrimary)
-                    Text("凭证以 AES-256-GCM 加密保存在 140 本机")
+                    Text("凭证以 AES-256-GCM 加密保存在你的自托管服务端")
                         .font(.system(size: 12.5))
                         .foregroundStyle(Palette.textSecondary)
                 }

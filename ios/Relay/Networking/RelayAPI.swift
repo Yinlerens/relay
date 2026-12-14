@@ -1,6 +1,6 @@
 import Foundation
 
-enum RelayAPIError: LocalizedError {
+enum RelayAPIError: LocalizedError, Equatable, Sendable {
     case invalidURL
     case unauthorized
     case server(status: Int, message: String)
@@ -23,10 +23,30 @@ enum RelayAPIError: LocalizedError {
     }
 }
 
+/// Short-lived media ticket returned by the server for streaming/download URLs without embedding long-lived tokens.
+struct MediaTicketResponse: Decodable, Sendable, Equatable {
+    var ticket: String
+    var expiresAt: Double?
+}
+
 /// Stateless REST client for the Relay control plane. Every `/api/*` call carries `Authorization: Bearer`.
 struct RelayAPI: Sendable {
+    static let defaultMaxAssetBytes: Int = 32 * 1024 * 1024
+
     let baseURL: URL
     let token: String
+    let session: URLSession
+
+    init(baseURL: URL, token: String, session: URLSession = .shared) {
+        self.baseURL = baseURL
+        self.token = token
+        self.session = session
+    }
+
+    /// Stable per-server cache namespace prefix derived from `baseURL`.
+    var cacheScopeKey: String {
+        String(SharedHistoryFingerprint.sha256Hex(baseURL.absoluteString.lowercased()).prefix(16))
+    }
 
     static func normalizedBaseURL(from raw: String) -> URL? {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -39,17 +59,92 @@ struct RelayAPI: Sendable {
         return url
     }
 
+    /// Percent-encodes a single URL path segment so `/`, `?`, `#`, `%` and spaces cannot break routing.
+    static func encodePathSegment(_ raw: String) -> String {
+        var allowed = CharacterSet.urlPathAllowed
+        allowed.remove(charactersIn: "/?#%\\")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
+    }
+
+    /// Sanitizes a multipart filename against CRLF header injection and quotes.
+    static func sanitizeMultipartFilename(_ raw: String) -> String {
+        let stripped = raw
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "\"", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return stripped.isEmpty ? "file" : stripped
+    }
+
+    /// Sanitizes a multipart Content-Type value against CRLF injection and malformed tokens.
+    static func sanitizeMultipartMimeType(_ raw: String) -> String {
+        guard !raw.contains("\r"), !raw.contains("\n"), !raw.contains("\0") else {
+            return "application/octet-stream"
+        }
+        let stripped = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "/.+-_;= "))
+        guard !stripped.isEmpty,
+              stripped.contains("/"),
+              stripped.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+            return "application/octet-stream"
+        }
+        return stripped
+    }
+
     // MARK: Request plumbing
 
     private static var decoder: JSONDecoder { JSONDecoder() }
 
-    func url(_ path: String) -> URL {
-        let trimmed = path.hasPrefix("/") ? String(path.dropFirst()) : path
-        return baseURL.appendingPathComponent(trimmed)
+    /// Safely joins `path` and optional `queryItems` onto `baseURL` without percent-encoding `?` into `%3F`.
+    func url(_ path: String, queryItems: [URLQueryItem]? = nil) -> URL {
+        // Split any legacy inline query defensively if a caller still passes `path?k=v`.
+        let pathPart: String
+        let inlineQuery: String?
+        if let qIdx = path.firstIndex(of: "?") {
+            pathPart = String(path[..<qIdx])
+            inlineQuery = String(path[path.index(after: qIdx)...])
+        } else {
+            pathPart = path
+            inlineQuery = nil
+        }
+
+        guard var comps = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
+            let trimmed = pathPart.hasPrefix("/") ? String(pathPart.dropFirst()) : pathPart
+            return baseURL.appendingPathComponent(trimmed)
+        }
+
+        let basePath = comps.percentEncodedPath.hasSuffix("/")
+            ? String(comps.percentEncodedPath.dropLast())
+            : comps.percentEncodedPath
+        let relPath = pathPart.hasPrefix("/") ? pathPart : "/" + pathPart
+        comps.percentEncodedPath = basePath + relPath
+
+        var mergedItems: [URLQueryItem] = []
+        if let inlineQuery, !inlineQuery.isEmpty {
+            var qComps = URLComponents()
+            qComps.percentEncodedQuery = inlineQuery
+            if let existing = qComps.queryItems {
+                mergedItems.append(contentsOf: existing)
+            }
+        }
+        if let queryItems, !queryItems.isEmpty {
+            mergedItems.append(contentsOf: queryItems)
+        }
+        if !mergedItems.isEmpty {
+            comps.queryItems = mergedItems
+        }
+
+        return comps.url ?? baseURL
     }
 
-    func authorizedRequest(_ path: String, method: String = "GET") -> URLRequest {
-        var request = URLRequest(url: url(path))
+    func authorizedRequest(
+        _ path: String,
+        method: String = "GET",
+        queryItems: [URLQueryItem]? = nil
+    ) -> URLRequest {
+        var request = URLRequest(url: url(path, queryItems: queryItems))
         request.httpMethod = method
         request.timeoutInterval = 60
         if !token.isEmpty {
@@ -59,11 +154,15 @@ struct RelayAPI: Sendable {
         return request
     }
 
-    private func send<T: Decodable & Sendable>(_ request: URLRequest, as type: T.Type) async throws -> T {
+    private func sendRaw(
+        _ request: URLRequest,
+        maxBytes: Int = RelayAPI.defaultMaxAssetBytes,
+        fallbackErrorMessage: String? = nil
+    ) async throws -> (data: Data, http: HTTPURLResponse) {
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await session.data(for: request)
         } catch let error as URLError {
             throw RelayAPIError.transport(Self.describe(error))
         } catch {
@@ -73,12 +172,25 @@ struct RelayAPI: Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw RelayAPIError.transport("无效的响应")
         }
-        if http.statusCode == 401 { throw RelayAPIError.unauthorized }
+        if http.statusCode == 401 {
+            throw RelayAPIError.unauthorized
+        }
         guard (200..<300).contains(http.statusCode) else {
             let body = try? Self.decoder.decode(ServerErrorBody.self, from: data)
-            let message = body?.message ?? body?.error ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
+            let message = body?.message
+                ?? body?.error
+                ?? fallbackErrorMessage
+                ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
             throw RelayAPIError.server(status: http.statusCode, message: message)
         }
+        if maxBytes > 0, http.expectedContentLength > Int64(maxBytes) || data.count > maxBytes {
+            throw RelayAPIError.transport("响应数据超过大小限制（\(maxBytes / (1024 * 1024)) MB）")
+        }
+        return (data, http)
+    }
+
+    private func send<T: Decodable & Sendable>(_ request: URLRequest, as type: T.Type) async throws -> T {
+        let (data, _) = try await sendRaw(request, maxBytes: Self.defaultMaxAssetBytes)
         do {
             return try Self.decoder.decode(T.self, from: data)
         } catch {
@@ -89,10 +201,11 @@ struct RelayAPI: Sendable {
     private func json<T: Decodable & Sendable>(
         _ path: String,
         method: String = "GET",
+        queryItems: [URLQueryItem]? = nil,
         body: [String: Any]? = nil,
         as type: T.Type
     ) async throws -> T {
-        var request = authorizedRequest(path, method: method)
+        var request = authorizedRequest(path, method: method, queryItems: queryItems)
         if let body {
             request.httpBody = try JSONSerialization.data(withJSONObject: body, options: [])
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -143,19 +256,23 @@ struct RelayAPI: Sendable {
     }
 
     func session(id: String) async throws -> SessionDetailResponse {
-        try await json("/api/sessions/\(id)", as: SessionDetailResponse.self)
+        let encoded = Self.encodePathSegment(id)
+        return try await json("/api/sessions/\(encoded)", as: SessionDetailResponse.self)
     }
 
     func renameSession(id: String, title: String) async throws -> SessionSummary {
-        try await json("/api/sessions/\(id)", method: "PATCH", body: ["title": title], as: SessionEnvelope.self).session
+        let encoded = Self.encodePathSegment(id)
+        return try await json("/api/sessions/\(encoded)", method: "PATCH", body: ["title": title], as: SessionEnvelope.self).session
     }
 
     func setSessionPinned(id: String, pinned: Bool) async throws -> SessionSummary {
-        try await json("/api/sessions/\(id)", method: "PATCH", body: ["pinned": pinned], as: SessionEnvelope.self).session
+        let encoded = Self.encodePathSegment(id)
+        return try await json("/api/sessions/\(encoded)", method: "PATCH", body: ["pinned": pinned], as: SessionEnvelope.self).session
     }
 
     func deleteSession(id: String) async throws {
-        _ = try await json("/api/sessions/\(id)", method: "DELETE", as: OkResponse.self)
+        let encoded = Self.encodePathSegment(id)
+        _ = try await json("/api/sessions/\(encoded)", method: "DELETE", as: OkResponse.self)
     }
 
     func setConfig(sessionId: String, kind: ConfigKind, configId: String?, value: ConfigValue) async throws -> SessionSummary {
@@ -165,7 +282,8 @@ struct RelayAPI: Sendable {
         case .string(let s): body["value"] = s
         case .bool(let b): body["value"] = b
         }
-        var request = authorizedRequest("/api/sessions/\(sessionId)/config", method: "POST")
+        let encoded = Self.encodePathSegment(sessionId)
+        var request = authorizedRequest("/api/sessions/\(encoded)/config", method: "POST")
         request.timeoutInterval = 90
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -175,11 +293,13 @@ struct RelayAPI: Sendable {
     func prompt(sessionId: String, text: String, attachmentIds: [String]) async throws -> PromptResponse {
         var body: [String: Any] = ["text": text]
         if !attachmentIds.isEmpty { body["attachmentIds"] = attachmentIds }
-        return try await json("/api/sessions/\(sessionId)/prompt", method: "POST", body: body, as: PromptResponse.self)
+        let encoded = Self.encodePathSegment(sessionId)
+        return try await json("/api/sessions/\(encoded)/prompt", method: "POST", body: body, as: PromptResponse.self)
     }
 
     func cancel(sessionId: String) async throws -> Bool {
-        var request = authorizedRequest("/api/sessions/\(sessionId)/cancel", method: "POST")
+        let encoded = Self.encodePathSegment(sessionId)
+        var request = authorizedRequest("/api/sessions/\(encoded)/cancel", method: "POST")
         request.httpBody = Data("{}".utf8)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         return try await send(request, as: CancelResponse.self).cancelled
@@ -191,11 +311,12 @@ struct RelayAPI: Sendable {
         request.timeoutInterval = 180
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
-        let safeName = filename.replacingOccurrences(of: "\"", with: "_")
+        let safeName = Self.sanitizeMultipartFilename(filename)
+        let safeMime = Self.sanitizeMultipartMimeType(mimeType)
         var body = Data()
         body.append(Data("--\(boundary)\r\n".utf8))
         body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\n".utf8))
-        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        body.append(Data("Content-Type: \(safeMime)\r\n\r\n".utf8))
         body.append(data)
         body.append(Data("\r\n--\(boundary)--\r\n".utf8))
         request.httpBody = body
@@ -204,11 +325,14 @@ struct RelayAPI: Sendable {
     }
 
     func uploadData(id: String) async throws -> Data {
-        let request = authorizedRequest("/api/uploads/\(id)")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw RelayAPIError.server(status: (response as? HTTPURLResponse)?.statusCode ?? 0, message: "附件加载失败")
-        }
+        let encoded = Self.encodePathSegment(id)
+        var request = authorizedRequest("/api/uploads/\(encoded)")
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
+        let (data, _) = try await sendRaw(
+            request,
+            maxBytes: Self.defaultMaxAssetBytes,
+            fallbackErrorMessage: "附件加载失败"
+        )
         return data
     }
 
@@ -218,12 +342,9 @@ struct RelayAPI: Sendable {
 
     /// `GET /api/quotas[?refresh=1]` — Antigravity model limits + CodeBuddy credit consumption.
     func fetchQuotas(refresh: Bool = false) async throws -> QuotaOverview {
-        var request = authorizedRequest("/api/quotas")
+        let items = refresh ? [URLQueryItem(name: "refresh", value: "1")] : nil
+        var request = authorizedRequest("/api/quotas", queryItems: items)
         request.timeoutInterval = 45
-        if refresh, let base = request.url, var components = URLComponents(url: base, resolvingAgainstBaseURL: false) {
-            components.queryItems = [URLQueryItem(name: "refresh", value: "1")]
-            request.url = components.url ?? base
-        }
         return try await send(request, as: QuotaOverview.self)
     }
 
@@ -236,10 +357,31 @@ struct RelayAPI: Sendable {
         )
     }
 
+    // MARK: Short-lived media ticket support (extension point for TG / streaming modules)
+
+    /// Requests a short-lived signed media ticket so AVPlayer / download streams avoid embedding long-lived Bearer tokens in URLs.
+    func requestMediaTicket(
+        forPath path: String,
+        endpoint: String = "/api/tg/media-ticket"
+    ) async throws -> MediaTicketResponse {
+        var request = authorizedRequest(endpoint, method: "POST")
+        request.timeoutInterval = 15
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["path": path])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        return try await send(request, as: MediaTicketResponse.self)
+    }
+
+    /// Builds a media URL authenticated with a short-lived `ticket` query parameter.
+    func buildMediaTicketURL(relativePath: String, ticket: String) -> URL? {
+        guard !relativePath.isEmpty, !ticket.isEmpty else { return nil }
+        return url(relativePath, queryItems: [URLQueryItem(name: "ticket", value: ticket)])
+    }
+
     // MARK: Swarm endpoints
 
     func agentModels(agentId: String) async throws -> AgentModelsResponse {
-        var request = authorizedRequest("/api/agents/\(agentId)/models")
+        let encoded = Self.encodePathSegment(agentId)
+        var request = authorizedRequest("/api/agents/\(encoded)/models")
         request.timeoutInterval = 45
         return try await send(request, as: AgentModelsResponse.self)
     }
@@ -271,7 +413,8 @@ struct RelayAPI: Sendable {
     }
 
     func swarmDetail(id: String) async throws -> SwarmDetailResponse {
-        try await json("/api/swarms/\(id)", as: SwarmDetailResponse.self)
+        let encoded = Self.encodePathSegment(id)
+        return try await json("/api/swarms/\(encoded)", as: SwarmDetailResponse.self)
     }
 
     func addSwarmWorker(
@@ -289,7 +432,8 @@ struct RelayAPI: Sendable {
         ]
         if let agentId, !agentId.isEmpty { body["agentId"] = agentId }
         if let modelId, !modelId.isEmpty { body["modelId"] = modelId }
-        var request = authorizedRequest("/api/swarms/\(swarmId)/workers", method: "POST")
+        let encodedSwarm = Self.encodePathSegment(swarmId)
+        var request = authorizedRequest("/api/swarms/\(encodedSwarm)/workers", method: "POST")
         request.timeoutInterval = 120
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -297,25 +441,32 @@ struct RelayAPI: Sendable {
     }
 
     func postSwarmBoard(swarmId: String, text: String) async throws -> SwarmBoardPostResponse {
-        try await json(
-            "/api/swarms/\(swarmId)/board",
+        let encodedSwarm = Self.encodePathSegment(swarmId)
+        return try await json(
+            "/api/swarms/\(encodedSwarm)/board",
             method: "POST",
             body: ["text": text],
             as: SwarmBoardPostResponse.self
         )
     }
 
+    func killSwarmWorkerRequest(swarmId: String, name: String, removeWorktree: Bool = true) throws -> URLRequest {
+        let encodedSwarm = Self.encodePathSegment(swarmId)
+        let encodedName = Self.encodePathSegment(name)
+        var request = authorizedRequest("/api/swarms/\(encodedSwarm)/workers/\(encodedName)/kill", method: "POST")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["removeWorktree": removeWorktree])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        return request
+    }
+
     func killSwarmWorker(swarmId: String, name: String, removeWorktree: Bool = true) async throws -> SwarmSummary {
-        try await json(
-            "/api/swarms/\(swarmId)/workers/\(name)/kill",
-            method: "POST",
-            body: ["removeWorktree": removeWorktree],
-            as: SwarmEnvelopeResponse.self
-        ).swarm
+        let request = try killSwarmWorkerRequest(swarmId: swarmId, name: name, removeWorktree: removeWorktree)
+        return try await send(request, as: SwarmEnvelopeResponse.self).swarm
     }
 
     func deleteSwarm(id: String) async throws {
-        _ = try await json("/api/swarms/\(id)", method: "DELETE", as: OkResponse.self)
+        let encoded = Self.encodePathSegment(id)
+        _ = try await json("/api/swarms/\(encoded)", method: "DELETE", as: OkResponse.self)
     }
 
     // MARK: Tavern (SillyTavern Bridge) endpoints
@@ -374,17 +525,11 @@ struct RelayAPI: Sendable {
     }
 
     func tavernCurrent(characterId: Int? = nil, limit: Int? = nil, before: Int? = nil) async throws -> TavernStateResponse {
-        var request = authorizedRequest("/api/tavern/current")
         var queryItems: [URLQueryItem] = []
         if let characterId { queryItems.append(URLQueryItem(name: "characterId", value: String(characterId))) }
         if let limit { queryItems.append(URLQueryItem(name: "limit", value: String(limit))) }
         if let before { queryItems.append(URLQueryItem(name: "before", value: String(before))) }
-        if !queryItems.isEmpty,
-           let base = request.url,
-           var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) {
-            comps.queryItems = queryItems
-            request.url = comps.url ?? base
-        }
+        let request = authorizedRequest("/api/tavern/current", queryItems: queryItems.isEmpty ? nil : queryItems)
         return try await send(request, as: TavernStateResponse.self)
     }
 
@@ -461,13 +606,14 @@ struct RelayAPI: Sendable {
         )
     }
 
+    func tavernDeleteMessageRequest(mesId: Int, characterId: Int? = nil) -> URLRequest {
+        let items = characterId.map { [URLQueryItem(name: "characterId", value: String($0))] }
+        return authorizedRequest("/api/tavern/messages/\(mesId)", method: "DELETE", queryItems: items)
+    }
+
     func tavernDeleteMessage(mesId: Int, characterId: Int? = nil) async throws -> TavernActionStateResponse {
-        let path = characterId.map { "/api/tavern/messages/\(mesId)?characterId=\($0)" } ?? "/api/tavern/messages/\(mesId)"
-        return try await json(
-            path,
-            method: "DELETE",
-            as: TavernActionStateResponse.self
-        )
+        let request = tavernDeleteMessageRequest(mesId: mesId, characterId: characterId)
+        return try await send(request, as: TavernActionStateResponse.self)
     }
 
     func tavernSlash(command: String, characterId: Int? = nil) async throws -> TavernSlashResponse {
@@ -481,20 +627,35 @@ struct RelayAPI: Sendable {
     }
 
     /// Fetches a SillyTavern asset via `/api/tavern/asset?path=...` (Bearer auth) or external HTTP(S) URL (no Bearer).
-    /// Accepts:
-    /// - `relay-st://asset?path=...`
-    /// - `/api/tavern/asset?path=...`
-    /// - Raw relative ST path (`/thumbnail?type=avatar&file=...`, `/characters/...`)
-    /// - External `https://...` / `http://...` or `data:` URI
-    func tavernAssetData(pathOrRelativeUrl raw: String) async throws -> (data: Data, mimeType: String?) {
+    /// Enforces a response byte cap (`maxBytes`) to protect against OOM from oversized external resources.
+    func tavernAssetData(
+        pathOrRelativeUrl raw: String,
+        maxBytes: Int = RelayAPI.defaultMaxAssetBytes
+    ) async throws -> (data: Data, mimeType: String?) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw RelayAPIError.invalidURL }
 
-        if trimmed.hasPrefix("data:"), let dataURL = URL(string: trimmed) {
-            let data = try Data(contentsOf: dataURL)
-            let header = trimmed.dropFirst(5).split(separator: ",").first.map(String.init)
-            let mime = header?.split(separator: ";").first.map(String.init)
-            return (data, mime)
+        if trimmed.hasPrefix("data:") {
+            guard trimmed.utf8.count <= maxBytes * 2 else {
+                throw RelayAPIError.transport("内嵌资源超过大小限制")
+            }
+            guard let comma = trimmed.firstIndex(of: ",") else { throw RelayAPIError.invalidURL }
+            let meta = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 5)..<comma])
+            let payloadPart = String(trimmed[trimmed.index(after: comma)...])
+            let mime = meta.split(separator: ";").first.map(String.init)
+            let data: Data
+            if meta.lowercased().contains(";base64") {
+                guard let decoded = Data(base64Encoded: payloadPart, options: [.ignoreUnknownCharacters]) else {
+                    throw RelayAPIError.invalidURL
+                }
+                data = decoded
+            } else {
+                data = Data((payloadPart.removingPercentEncoding ?? payloadPart).utf8)
+            }
+            guard data.count <= maxBytes else {
+                throw RelayAPIError.transport("内嵌资源超过大小限制")
+            }
+            return (data, mime?.isEmpty == false ? mime : nil)
         }
 
         if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
@@ -502,10 +663,11 @@ struct RelayAPI: Sendable {
             var req = URLRequest(url: externalURL)
             req.timeoutInterval = 30
             // Never attach Relay Bearer token to external hosts.
-            let (data, response) = try await URLSession.shared.data(for: req)
-            guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                throw RelayAPIError.server(status: (response as? HTTPURLResponse)?.statusCode ?? 0, message: "图片加载失败")
-            }
+            let (data, http) = try await sendRaw(
+                req,
+                maxBytes: maxBytes,
+                fallbackErrorMessage: "图片加载失败"
+            )
             return (data, http.value(forHTTPHeaderField: "Content-Type"))
         }
 
@@ -536,26 +698,18 @@ struct RelayAPI: Sendable {
             extractedPath = trimmed.hasPrefix("/") ? trimmed : "/" + trimmed
         }
 
-        guard var comps = URLComponents(url: url("/api/tavern/asset"), resolvingAgainstBaseURL: false) else {
-            throw RelayAPIError.invalidURL
-        }
-        comps.queryItems = [URLQueryItem(name: "path", value: extractedPath)]
-        guard let targetURL = comps.url else { throw RelayAPIError.invalidURL }
-
-        var request = URLRequest(url: targetURL)
+        var request = authorizedRequest(
+            "/api/tavern/asset",
+            queryItems: [URLQueryItem(name: "path", value: extractedPath)]
+        )
         request.timeoutInterval = 30
-        if !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-        }
+        request.setValue("*/*", forHTTPHeaderField: "Accept")
 
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse else {
-            throw RelayAPIError.transport("无效的响应")
-        }
-        if http.statusCode == 401 { throw RelayAPIError.unauthorized }
-        guard (200..<300).contains(http.statusCode) else {
-            throw RelayAPIError.server(status: http.statusCode, message: "酒馆资源加载失败")
-        }
+        let (data, http) = try await sendRaw(
+            request,
+            maxBytes: maxBytes,
+            fallbackErrorMessage: "酒馆资源加载失败"
+        )
         return (data, http.value(forHTTPHeaderField: "Content-Type"))
     }
 
@@ -575,14 +729,11 @@ struct RelayAPI: Sendable {
     // MARK: WaveShelf (鸣潮) History Sync endpoints
 
     func fetchWuwaSync(gameRoleId: String? = nil) async throws -> WuwaSyncPayload {
-        var request = authorizedRequest("/api/wuwa/sync")
+        let items = (gameRoleId?.isEmpty == false)
+            ? [URLQueryItem(name: "gameRoleId", value: gameRoleId!)]
+            : nil
+        var request = authorizedRequest("/api/wuwa/sync", queryItems: items)
         request.timeoutInterval = 45
-        if let gameRoleId, !gameRoleId.isEmpty,
-           let base = request.url,
-           var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) {
-            comps.queryItems = [URLQueryItem(name: "gameRoleId", value: gameRoleId)]
-            request.url = comps.url ?? base
-        }
         return try await send(request, as: WuwaSyncPayload.self)
     }
 
@@ -602,14 +753,11 @@ struct RelayAPI: Sendable {
     // MARK: Zenless Zone Zero (绝区零) History Sync endpoints
 
     func fetchZzzSync(gameRoleId: String? = nil) async throws -> ZzzSyncPayload {
-        var request = authorizedRequest("/api/zzz/sync")
+        let items = (gameRoleId?.isEmpty == false)
+            ? [URLQueryItem(name: "gameRoleId", value: gameRoleId!)]
+            : nil
+        var request = authorizedRequest("/api/zzz/sync", queryItems: items)
         request.timeoutInterval = 45
-        if let gameRoleId, !gameRoleId.isEmpty,
-           let base = request.url,
-           var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) {
-            comps.queryItems = [URLQueryItem(name: "gameRoleId", value: gameRoleId)]
-            request.url = comps.url ?? base
-        }
         return try await send(request, as: ZzzSyncPayload.self)
     }
 

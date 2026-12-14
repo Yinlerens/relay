@@ -41,7 +41,7 @@ struct ChatView: View {
 
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 26) {
+                LazyVStack(alignment: .leading, spacing: 26) {
                     if isLoading {
                         HStack {
                             Spacer()

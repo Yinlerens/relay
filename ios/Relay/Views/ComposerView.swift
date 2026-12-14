@@ -5,7 +5,7 @@ import UIKit
 
 // MARK: - Pending attachment model
 
-struct PendingAttachment: Identifiable, Equatable {
+struct PendingAttachment: Identifiable, Equatable, Sendable {
     let id = UUID()
     var filename: String
     var mimeType: String
@@ -65,6 +65,7 @@ struct ComposerView: View {
     @Namespace private var composerGlassNamespace
 
     private static let maxUploadBytes = 25 * 1024 * 1024
+    private static let maxRawImageBytes = 60 * 1024 * 1024
 
     private var session: SessionSummary? { store.session(sessionId) }
     private var isRunning: Bool { session?.isRunning ?? false }
@@ -230,10 +231,24 @@ struct ComposerView: View {
 
     private func importPhotos(_ items: [PhotosPickerItem]) async {
         for (index, item) in items.enumerated() {
-            guard let data = try? await item.loadTransferable(type: Data.self),
-                  let image = UIImage(data: data),
-                  let payload = ImageProcessing.jpegPayload(from: image) else {
+            guard let data = try? await item.loadTransferable(type: Data.self) else {
                 store.showBanner("无法读取所选照片")
+                continue
+            }
+            guard data.count <= Self.maxRawImageBytes else {
+                store.showBanner("所选照片过大，无法处理")
+                continue
+            }
+            let payload: (data: Data, image: UIImage)? = await Task.detached(priority: .userInitiated) {
+                guard let image = UIImage(data: data) else { return nil }
+                return ImageProcessing.jpegPayload(from: image)
+            }.value
+            guard let payload else {
+                store.showBanner("无法处理所选照片")
+                continue
+            }
+            guard payload.data.count <= Self.maxUploadBytes else {
+                store.showBanner("压缩后照片仍超过 25 MB 上限")
                 continue
             }
             let stamp = Int(Date().timeIntervalSince1970)
@@ -253,47 +268,88 @@ struct ComposerView: View {
         case .failure(let error):
             store.showBanner("无法打开文件：\(error.localizedDescription)")
         case .success(let urls):
-            for url in urls {
-                let accessing = url.startAccessingSecurityScopedResource()
-                defer {
-                    if accessing { url.stopAccessingSecurityScopedResource() }
+            let maxUpload = Self.maxUploadBytes
+            let maxRawImage = Self.maxRawImageBytes
+            Task {
+                for url in urls {
+                    let loaded: FileImportOutcome = await Task.detached(priority: .userInitiated) {
+                        Self.readAndPrepareFile(url: url, maxUploadBytes: maxUpload, maxRawImageBytes: maxRawImage)
+                    }.value
+                    switch loaded {
+                    case .success(let pending, let payload):
+                        startUpload(pending, data: payload)
+                    case .failure(let message):
+                        store.showBanner(message)
+                    }
                 }
-                guard let data = try? Data(contentsOf: url) else {
-                    store.showBanner("无法读取 \(url.lastPathComponent)")
-                    continue
-                }
-                let type = UTType(filenameExtension: url.pathExtension)
-                var filename = url.lastPathComponent
-                var mime = type?.preferredMIMEType ?? "application/octet-stream"
-                if mime == "application/octet-stream", let type, type.conforms(to: .text) {
-                    mime = "text/plain"
-                }
-                var payload = data
-                var preview: UIImage?
-                let isImage = type?.conforms(to: .image) ?? false
-
-                if isImage, let image = UIImage(data: data), let jpeg = ImageProcessing.jpegPayload(from: image) {
-                    payload = jpeg.data
-                    preview = jpeg.image
-                    mime = "image/jpeg"
-                    filename = (filename as NSString).deletingPathExtension + ".jpg"
-                }
-
-                guard payload.count <= Self.maxUploadBytes else {
-                    store.showBanner("\(filename) 超过 25 MB 上限")
-                    continue
-                }
-
-                let pending = PendingAttachment(
-                    filename: filename,
-                    mimeType: mime,
-                    sizeBytes: payload.count,
-                    isImage: preview != nil,
-                    preview: preview
-                )
-                startUpload(pending, data: payload)
             }
         }
+    }
+
+    private enum FileImportOutcome: Sendable {
+        case success(PendingAttachment, Data)
+        case failure(String)
+    }
+
+    private nonisolated static func readAndPrepareFile(
+        url: URL,
+        maxUploadBytes: Int,
+        maxRawImageBytes: Int
+    ) -> FileImportOutcome {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessing { url.stopAccessingSecurityScopedResource() }
+        }
+
+        var filename = url.lastPathComponent
+        let type = UTType(filenameExtension: url.pathExtension)
+        let isImage = type?.conforms(to: .image) ?? false
+
+        // Check file size BEFORE loading bytes into RAM to prevent OOM crashes on large files.
+        if let resourceValues = try? url.resourceValues(forKeys: [.fileSizeKey]),
+           let fileSize = resourceValues.fileSize {
+            let preReadLimit = isImage ? maxRawImageBytes : maxUploadBytes
+            if fileSize > preReadLimit {
+                let limitLabel = isImage ? "60 MB" : "25 MB"
+                return .failure("\(filename) 超过 \(limitLabel) 上限")
+            }
+        }
+
+        guard let data = try? Data(contentsOf: url, options: [.mappedIfSafe]) else {
+            return .failure("无法读取 \(filename)")
+        }
+
+        var mime = type?.preferredMIMEType ?? "application/octet-stream"
+        if mime == "application/octet-stream", let type, type.conforms(to: .text) {
+            mime = "text/plain"
+        }
+        var payload = data
+        var preview: UIImage?
+
+        if isImage {
+            guard data.count <= maxRawImageBytes else {
+                return .failure("\(filename) 超过 60 MB 原始图片上限")
+            }
+            if let image = UIImage(data: data), let jpeg = ImageProcessing.jpegPayload(from: image) {
+                payload = jpeg.data
+                preview = jpeg.image
+                mime = "image/jpeg"
+                filename = (filename as NSString).deletingPathExtension + ".jpg"
+            }
+        }
+
+        guard payload.count <= maxUploadBytes else {
+            return .failure("\(filename) 超过 25 MB 上限")
+        }
+
+        let pending = PendingAttachment(
+            filename: filename,
+            mimeType: mime,
+            sizeBytes: payload.count,
+            isImage: preview != nil,
+            preview: preview
+        )
+        return .success(pending, payload)
     }
 
     private func startUpload(_ item: PendingAttachment, data: Data) {
@@ -301,11 +357,12 @@ struct ComposerView: View {
             attachments.append(item)
         }
         Haptics.tap(.soft)
+        let scopeKey = store.api(forSession: sessionId)?.cacheScopeKey ?? store.api?.cacheScopeKey
         Task {
             do {
                 let uploaded = try await store.upload(sessionId: sessionId, data: data, filename: item.filename, mimeType: item.mimeType)
                 if let preview = item.preview {
-                    AttachmentImageCache.shared.store(preview, for: uploaded.id)
+                    AttachmentImageCache.shared.store(preview, for: uploaded.id, scopeKey: scopeKey)
                 }
                 if let idx = attachments.firstIndex(where: { $0.id == item.id }) {
                     attachments[idx].uploaded = uploaded

@@ -10,12 +10,6 @@ struct Banner: Identifiable, Equatable, Sendable {
     var tavernCharacterId: Int? = nil
 }
 
-struct PairingRequest: Identifiable, Equatable, Sendable {
-    let id = UUID()
-    var serverURL: String
-    var token: String
-}
-
 enum HomeSection: String, CaseIterable, Identifiable, Sendable {
     case agent
     case tavern
@@ -35,7 +29,8 @@ enum HomeSection: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Single source of truth for the app: pairing, sessions, messages, drafts, live streaming and config switching.
+/// Root reactive facade coordinating connection state, dual-node routing, sessions, swarms, tavern, quotas, and drafts.
+/// Heavy pure logic is delegated to `ConnectionCoordinator`, `DualNodeRoutingTable`, `StreamDeltaBuffer`, and `SocketEventRouter`.
 @MainActor
 @Observable
 final class AppStore {
@@ -47,7 +42,7 @@ final class AppStore {
     var connectError: String? = nil
     var pendingPairing: PairingRequest? = nil
 
-    // MARK: Secondary LAN PC Node (e.g. DSH)
+    // MARK: Secondary LAN PC Node
     var localServerURLString: String
     var localToken: String
     var localSocketState: RelaySocket.State = .idle
@@ -107,26 +102,22 @@ final class AppStore {
     var activeTavernCharacterId: Int? = nil
     var pendingOpenTavernCharacterId: Int? = nil
 
-    // MARK: Internal state shared across extension files
+    // MARK: Internal coordinators & lifecycle state shared across extensions
     let socket: RelaySocket
     let localSocket: RelaySocket
-    @ObservationIgnored var pendingDeltas: [String: PendingDelta] = [:]
-    @ObservationIgnored var flushScheduled = false
+    @ObservationIgnored let streamBuffer = StreamDeltaBuffer()
+    @ObservationIgnored var routingTable = DualNodeRoutingTable()
     @ObservationIgnored var bannerTask: Task<Void, Never>? = nil
     @ObservationIgnored var tavernConversationMemory: [String: CachedTavernConversation] = [:]
     @ObservationIgnored var latestChatByChar: [Int: String] = [:]
     @ObservationIgnored var latestChatHydrated = false
-    @ObservationIgnored var lastNotifiedTavernErrorId: String? = nil
+    @ObservationIgnored var notifiedTavernErrorIds: Set<String> = []
+    @ObservationIgnored var notifiedTavernErrorOrder: [String] = []
     @ObservationIgnored var tavernSelectSeqByChar: [Int: Int] = [:]
     @ObservationIgnored var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
     @ObservationIgnored weak var tgStore: TgStore? = nil
     @ObservationIgnored var draftsSaveTask: Task<Void, Never>? = nil
-
-    struct PendingDelta {
-        var sessionId: String
-        var text: String = ""
-        var thought: String = ""
-    }
+    @ObservationIgnored var managedTasks: [UUID: Task<Void, Never>] = [:]
 
     init() {
         let storedURL = KeychainStore.string(for: .serverURL) ?? ""
@@ -140,29 +131,52 @@ final class AppStore {
         localSocket = RelaySocket()
 
         if !storedURL.isEmpty {
-            Task { await RelayDiskCache.shared.setServerURL(storedURL) }
+            let sk = storedURL
+            Task { await RelayDiskCache.shared.setServerURL(sk) }
         }
 
-        socket.onEvent = { [weak self] data in
-            self?.handleSocketData(data, isLocal: false)
+        streamBuffer.onFlushAgent = { [weak self] batch in
+            self?.applyFlushedAgentDeltas(batch)
+        }
+        streamBuffer.onFlushTavern = { [weak self] batch in
+            self?.applyFlushedTavernDeltas(batch)
+        }
+
+        socket.onFrame = { [weak self] data in
+            let event = SocketEventRouter.decode(data, isLocal: false)
+            await MainActor.run { [weak self] in
+                self?.applySocketEvent(event, isLocal: false)
+            }
         }
         socket.onStateChange = { [weak self] state in
             self?.socketState = state
         }
         socket.onReconnected = { [weak self] in
             guard let self else { return }
-            Task { await self.resync() }
+            self.trackTask { await self.resync() }
         }
-        localSocket.onEvent = { [weak self] data in
-            self?.handleSocketData(data, isLocal: true)
+        socket.onAuthFailure = { [weak self] statusCode in
+            self?.showBanner("服务端鉴权失败（\(statusCode)），请检查访问令牌并重新连接")
+        }
+
+        localSocket.onFrame = { [weak self] data in
+            let event = SocketEventRouter.decode(data, isLocal: true)
+            await MainActor.run { [weak self] in
+                self?.applySocketEvent(event, isLocal: true)
+            }
         }
         localSocket.onStateChange = { [weak self] state in
             self?.localSocketState = state
         }
         localSocket.onReconnected = { [weak self] in
             guard let self else { return }
-            Task { await self.refreshLocalNode(silent: true) }
+            self.trackTask { await self.refreshLocalNode(silent: true) }
         }
+        localSocket.onAuthFailure = { [weak self] statusCode in
+            self?.localNodeError = "电脑节点鉴权失败（\(statusCode)），请更新令牌"
+            self?.showBanner("电脑节点鉴权失败（\(statusCode)），请在设置中更新访问令牌")
+        }
+
         NotificationManager.shared.onSelectTarget = { [weak self] target in
             guard let self else { return }
             if let cid = target.tavernCharacterId {
@@ -173,7 +187,30 @@ final class AppStore {
         }
     }
 
-    // MARK: - Derived
+    // MARK: - Task lifecycle helper
+
+    func trackTask(_ operation: @escaping @MainActor () async -> Void) {
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            await operation()
+            self?.managedTasks.removeValue(forKey: id)
+        }
+        managedTasks[id] = task
+    }
+
+    func cancelAllBackgroundWork() {
+        streamBuffer.cancelAll()
+        bannerTask?.cancel()
+        bannerTask = nil
+        draftsSaveTask?.cancel()
+        draftsSaveTask = nil
+        let tasks = Array(managedTasks.values)
+        managedTasks.removeAll()
+        for task in tasks { task.cancel() }
+        endBackgroundTaskIfNeeded()
+    }
+
+    // MARK: - Derived & Dual-node routing
 
     var api: RelayAPI? {
         guard isPaired, let url = RelayAPI.normalizedBaseURL(from: serverURLString) else { return nil }
@@ -190,6 +227,18 @@ final class AppStore {
         localApi != nil
     }
 
+    var primaryServerKey: String {
+        RelayDiskCache.serverKey(for: serverURLString)
+    }
+
+    var localServerKey: String {
+        RelayDiskCache.serverKey(for: localServerURLString)
+    }
+
+    func cacheServerKey(forScope scope: RelayNodeScope) -> String {
+        scope == .local ? localServerKey : primaryServerKey
+    }
+
     var serverHost: String {
         RelayAPI.normalizedBaseURL(from: serverURLString)?.host ?? serverURLString
     }
@@ -199,11 +248,33 @@ final class AppStore {
     }
 
     func isLocalAgent(_ agentId: String) -> Bool {
-        localAgents.contains(where: { $0.id == agentId })
+        if routingTable.isLocalAgent(agentId) { return true }
+        if routingTable.mergedAgents.isEmpty {
+            return localAgents.contains(where: { $0.id == agentId })
+                && !primaryAgents.contains(where: { $0.id == agentId })
+        }
+        return false
     }
 
     func isLocalSession(_ sessionId: String) -> Bool {
-        localSessions.contains(where: { $0.id == sessionId })
+        if routingTable.isLocalSession(sessionId) { return true }
+        if routingTable.mergedSessions.isEmpty {
+            return localSessions.contains(where: { $0.id == sessionId })
+                && !primarySessions.contains(where: { $0.id == sessionId })
+        }
+        return false
+    }
+
+    func nodeScope(forSession sessionId: String) -> RelayNodeScope {
+        isLocalSession(sessionId) ? .local : .primary
+    }
+
+    func rawAgentId(for routeAgentId: String) -> String {
+        routingTable.rawAgentId(for: routeAgentId)
+    }
+
+    func rawSessionId(for routeSessionId: String) -> String {
+        routingTable.rawSessionId(for: routeSessionId)
     }
 
     func api(forAgent agentId: String) -> RelayAPI? {
@@ -310,30 +381,47 @@ final class AppStore {
     // MARK: - Lifecycle
 
     func start() async {
-        guard isPaired, let api else { return }
-        await RelayDiskCache.shared.setServerURL(serverURLString)
-        TavernHTMLHeightCache.shared.hydrateIfNeeded()
-        await hydrateFromDiskCache()
-        if let request = api.webSocketRequest(), socket.state == .idle {
-            socket.connect(request)
+        // Migrate & purge legacy plaintext local bootstrap cache in UserDefaults.
+        UserDefaults.standard.removeObject(forKey: "relay.localBootstrapCache")
+
+        if isPaired, let api {
+            await RelayDiskCache.shared.setServerURL(serverURLString)
+            TavernHTMLHeightCache.shared.hydrateIfNeeded()
+            await hydrateFromDiskCache()
+            if let request = api.webSocketRequest(), socket.state == .idle {
+                socket.connect(request)
+            }
+            if let localReq = localApi?.webSocketRequest(), localSocket.state == .idle {
+                localSocket.connect(localReq)
+            }
+            if isLocalNodeConfigured {
+                trackTask { await self.refreshLocalNode(silent: true) }
+            }
+            await refresh()
+        } else if isLocalNodeConfigured {
+            await hydrateLocalBootstrapCache()
+            if let localReq = localApi?.webSocketRequest(), localSocket.state == .idle {
+                localSocket.connect(localReq)
+            }
+            await refreshLocalNode(silent: true)
         }
-        if let localReq = localApi?.webSocketRequest(), localSocket.state == .idle {
-            localSocket.connect(localReq)
-        }
-        if isLocalNodeConfigured {
-            Task { await self.refreshLocalNode(silent: true) }
-        }
-        await refresh()
     }
 
-    private func hydrateFromDiskCache() async {
-        if let localData = UserDefaults.standard.data(forKey: "relay.localBootstrapCache"),
-           let localCached = try? JSONDecoder().decode(CachedBootstrap.self, from: localData) {
+    private func hydrateLocalBootstrapCache() async {
+        guard isLocalNodeConfigured else { return }
+        let localKey = localServerKey
+        if let localCached = await RelayDiskCache.shared.loadBootstrap(scope: .local, serverKey: localKey) {
             localAgents = localCached.agents
             localSessions = localCached.sessions
             localDefaultCwd = localCached.defaultCwd
+            rebuildMergedAgentsAndSessions()
         }
-        if !hasBootstrapped, let cachedBoot = await RelayDiskCache.shared.loadBootstrap() {
+    }
+
+    private func hydrateFromDiskCache() async {
+        await hydrateLocalBootstrapCache()
+        let sk = primaryServerKey
+        if !hasBootstrapped, let cachedBoot = await RelayDiskCache.shared.loadBootstrap(scope: .primary, serverKey: sk) {
             primaryAgents = cachedBoot.agents
             primarySessions = cachedBoot.sessions
             swarms = cachedBoot.swarms.sorted { $0.updatedAt > $1.updatedAt }
@@ -344,10 +432,10 @@ final class AppStore {
         rebuildMergedAgentsAndSessions()
         await hydrateDraftsIfEmpty()
         if !latestChatHydrated {
-            latestChatByChar = await RelayDiskCache.shared.loadLatestChatByChar()
+            latestChatByChar = await RelayDiskCache.shared.loadLatestChatByChar(serverKey: sk)
             latestChatHydrated = true
         }
-        if tavernCharacters.isEmpty, let overview = await RelayDiskCache.shared.loadTavernOverview() {
+        if tavernCharacters.isEmpty, let overview = await RelayDiskCache.shared.loadTavernOverview(serverKey: sk) {
             var st = overview.status
             st.isGenerating = false
             if tavernStatus == nil { tavernStatus = st }
@@ -355,24 +443,31 @@ final class AppStore {
         }
     }
 
+    func computeTotalCacheStats() async -> RelayCacheStats {
+        let external = await SharedCacheCoordinator.shared.totalExternalCacheBytes()
+        return await RelayDiskCache.shared.computeStats(externalBytes: external)
+    }
+
     func clearLocalCache() async {
         TavernAssetCache.shared.clear()
         AttachmentImageCache.shared.clear()
         AttachmentFileCache.shared.clear()
         TavernHTMLHeightCache.shared.clear()
+        MermaidHeightCache.shared.clear()
         tavernConversationMemory.removeAll()
         latestChatByChar.removeAll()
         latestChatHydrated = false
         clearDraftsState()
         UserDefaults.standard.removeObject(forKey: "relay.localBootstrapCache")
-        await RelayDiskCache.shared.clearCurrentServer()
+        await RelayDiskCache.shared.clearAll()
+        await SharedCacheCoordinator.shared.clearAllRegisteredCaches()
         Haptics.success()
-        showBanner("已清空本地缓存", isError: false)
+        showBanner("已清空全部本地缓存", isError: false)
     }
 
     func refresh() async {
         if isLocalNodeConfigured {
-            Task { await self.refreshLocalNode(silent: true) }
+            trackTask { await self.refreshLocalNode(silent: true) }
         }
         guard let api else { return }
         do {
@@ -405,15 +500,19 @@ final class AppStore {
     }
 
     func scenePhaseChanged(_ phase: ScenePhase) {
-        guard isPaired else { return }
         switch phase {
         case .active:
             endBackgroundTaskIfNeeded()
-            socket.ensureConnected()
-            if isLocalNodeConfigured {
+            if isPaired {
+                socket.ensureConnected()
+                if isLocalNodeConfigured {
+                    localSocket.ensureConnected()
+                }
+                trackTask { await self.resync() }
+            } else if isLocalNodeConfigured {
                 localSocket.ensureConnected()
+                trackTask { await self.refreshLocalNode(silent: true) }
             }
-            Task { await resync() }
         case .background:
             if isTavernGenerating || sessions.contains(where: \.isRunning) {
                 beginBackgroundGraceTask()
@@ -440,21 +539,15 @@ final class AppStore {
     }
 
     func rebuildMergedAgentsAndSessions() {
-        var seenAgentIds = Set<String>()
-        var mergedAgents: [AgentInfo] = []
-        for agent in primaryAgents where seenAgentIds.insert(agent.id).inserted {
-            mergedAgents.append(agent)
-        }
-        for agent in localAgents where seenAgentIds.insert(agent.id).inserted {
-            mergedAgents.append(agent)
-        }
-        agents = mergedAgents
-
-        let localIds = Set(localSessions.map(\.id))
-        let dedupPrimary = primarySessions.filter { !localIds.contains($0.id) }
-        sessions = (dedupPrimary + localSessions).sorted {
-            ($0.pinned ? 1 : 0, $0.updatedAt) > ($1.pinned ? 1 : 0, $1.updatedAt)
-        }
+        let table = DualNodeRoutingTable.build(
+            primaryAgents: primaryAgents,
+            localAgents: localAgents,
+            primarySessions: primarySessions,
+            localSessions: localSessions
+        )
+        routingTable = table
+        agents = table.mergedAgents
+        sessions = table.mergedSessions
     }
 
     private func applyLocal(_ boot: BootstrapResponse) {
@@ -467,11 +560,12 @@ final class AppStore {
             sessions: localSessions,
             swarms: [],
             defaultCwd: localDefaultCwd,
-            settings: boot.settings,
+            settings: ServerSettings(barkUrl: ""),
             updatedAt: Date().timeIntervalSince1970 * 1000
         )
-        if let data = try? JSONEncoder().encode(snapshot) {
-            UserDefaults.standard.set(data, forKey: "relay.localBootstrapCache")
+        let localKey = localServerKey
+        trackTask {
+            await RelayDiskCache.shared.saveBootstrap(snapshot, scope: .local, serverKey: localKey)
         }
     }
 
@@ -496,14 +590,17 @@ final class AppStore {
             settings: boot.settings,
             updatedAt: Date().timeIntervalSince1970 * 1000
         )
-        Task { await RelayDiskCache.shared.saveBootstrap(snapshot) }
+        let sk = primaryServerKey
+        trackTask {
+            await RelayDiskCache.shared.saveBootstrap(snapshot, scope: .primary, serverKey: sk)
+        }
     }
 
     @discardableResult
     func connectLocalNode(serverURL raw: String, token rawToken: String) async -> Bool {
         localNodeError = nil
         guard let url = RelayAPI.normalizedBaseURL(from: raw) else {
-            localNodeError = "请输入有效的局域网地址，例如 http://192.168.31.15:18661"
+            localNodeError = "请输入有效的局域网地址，例如 http://192.168.1.10:18661"
             return false
         }
         let cleanToken = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -514,8 +611,8 @@ final class AppStore {
         do {
             let boot = try await candidate.bootstrap(timeout: 6)
             localSocket.disconnect()
-            KeychainStore.set(url.absoluteString, for: .localServerURL)
-            KeychainStore.set(cleanToken, for: .localBearerToken)
+            try KeychainStore.save(url.absoluteString, for: .localServerURL)
+            try KeychainStore.save(cleanToken, for: .localBearerToken)
             localServerURLString = url.absoluteString
             localToken = cleanToken
             applyLocal(boot)
@@ -532,17 +629,19 @@ final class AppStore {
     }
 
     func disconnectLocalNode() {
-        let removedIds = Set(localSessions.map(\.id))
+        let removedRouteIds = routingTable.localSessionRouteIds
+        let oldLocalKey = localServerKey
         localSocket.disconnect()
         KeychainStore.delete(.localServerURL)
         KeychainStore.delete(.localBearerToken)
         UserDefaults.standard.removeObject(forKey: "relay.localBootstrapCache")
+        Task { await RelayDiskCache.shared.clearLocalNodeCache(serverKey: oldLocalKey) }
         withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
             localAgents = []
             localSessions = []
             localDefaultCwd = ""
             localNodeError = nil
-            for sid in removedIds {
+            for sid in removedRouteIds {
                 messages[sid] = nil
                 removeAgentDraft(for: sid)
             }
@@ -590,8 +689,9 @@ final class AppStore {
         do {
             let boot = try await candidate.bootstrap()
             socket.disconnect()
-            KeychainStore.set(url.absoluteString, for: .serverURL)
-            KeychainStore.set(cleanToken, for: .bearerToken)
+            cancelAllBackgroundWork()
+            try KeychainStore.save(url.absoluteString, for: .serverURL)
+            try KeychainStore.save(cleanToken, for: .bearerToken)
             serverURLString = url.absoluteString
             token = cleanToken
             await RelayDiskCache.shared.setServerURL(url.absoluteString)
@@ -610,6 +710,9 @@ final class AppStore {
             if let request = candidate.webSocketRequest() {
                 socket.connect(request)
             }
+            if let localReq = localApi?.webSocketRequest(), localSocket.state == .idle {
+                localSocket.connect(localReq)
+            }
             Haptics.success()
             return true
         } catch {
@@ -621,6 +724,8 @@ final class AppStore {
 
     func signOut() {
         socket.disconnect()
+        localSocket.disconnect()
+        cancelAllBackgroundWork()
         KeychainStore.delete(.serverURL)
         KeychainStore.delete(.bearerToken)
         withAnimation(.spring(response: 0.5, dampingFraction: 0.9)) {
@@ -628,11 +733,7 @@ final class AppStore {
             primarySessions = []
             primaryAgents = []
             swarms = []
-            if localSessions.isEmpty {
-                sessions = []
-            } else {
-                rebuildMergedAgentsAndSessions()
-            }
+            rebuildMergedAgentsAndSessions()
             messages = [:]
             swarmBoardMessages = [:]
             hasBootstrapped = false
@@ -642,7 +743,6 @@ final class AppStore {
             loadingSwarms = []
             quotas = nil
             quotaError = nil
-            homeSection = .agent
             clearDraftsState()
             AttachmentImageCache.shared.clear()
             AttachmentFileCache.shared.clear()
@@ -654,44 +754,36 @@ final class AppStore {
         barkUrl = ""
     }
 
-    /// `relay://connect?url=https://host&token=XXXX` or `relay://local?url=http://192.168.x.x:18661`
+    /// `relay://connect?url=https://host&token=XXXX` or `relay://local?url=http://192.168.x.x:18661&token=XXXX`
+    /// Both targets ALWAYS prompt for explicit user confirmation via `pendingPairing`.
     func handleDeepLink(_ url: URL) {
-        guard url.scheme?.lowercased() == "relay" else { return }
-        let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        let target = (url.host ?? components?.path ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let items = components?.queryItems ?? []
-        let server = items.first(where: { $0.name == "url" || $0.name == "server" })?.value ?? ""
-        let tok = items.first(where: { $0.name == "token" })?.value ?? ""
-        if target == "local" {
-            guard !server.isEmpty else {
-                showBanner("电脑节点链接缺少 url 参数")
-                return
-            }
-            Task {
-                let ok = await connectLocalNode(serverURL: server, token: tok)
-                if ok {
-                    showBanner("已连接电脑节点 \(localServerHost)", isError: false)
-                } else if let err = localNodeError {
-                    showBanner("连接电脑节点失败：\(err)")
-                }
-            }
-            return
+        switch ConnectionCoordinator.parseDeepLink(url) {
+        case .pairing(let request):
+            pendingPairing = request
+        case .missingURL(let target):
+            showBanner(target == .local ? "电脑节点链接缺少 url 参数" : "配对链接缺少 url 参数")
+        case .ignored:
+            break
         }
-        guard target == "connect" || target == "pair" else { return }
-        guard !server.isEmpty else {
-            showBanner("配对链接缺少 url 参数")
-            return
-        }
-        pendingPairing = PairingRequest(serverURL: server, token: tok)
     }
 
     func confirmPairing(_ request: PairingRequest) async {
         pendingPairing = nil
-        let ok = await connect(serverURL: request.serverURL, token: request.token)
-        if ok {
-            showBanner("已连接到 \(serverHost)", isError: false)
-        } else if let err = connectError {
-            showBanner(err)
+        switch request.target {
+        case .primary:
+            let ok = await connect(serverURL: request.serverURL, token: request.token)
+            if ok {
+                showBanner("已连接到 \(serverHost)", isError: false)
+            } else if let err = connectError {
+                showBanner(err)
+            }
+        case .local:
+            let ok = await connectLocalNode(serverURL: request.serverURL, token: request.token)
+            if ok {
+                showBanner("已连接电脑节点 \(localServerHost)", isError: false)
+            } else if let err = localNodeError {
+                showBanner("连接电脑节点失败：\(err)")
+            }
         }
     }
 

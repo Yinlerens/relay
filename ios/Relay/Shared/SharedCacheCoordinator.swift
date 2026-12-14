@@ -1,0 +1,87 @@
+import Foundation
+
+extension Notification.Name {
+    /// Broadcast whenever the user invokes global "Clear Local Cache" from Settings.
+    static let relayClearAllCaches = Notification.Name("com.makima.relay.clearAllCaches")
+}
+
+/// Decoupled registry allowing vertical feature modules (Park / Telegram / Wuwa / Zzz) to participate
+/// in Settings storage accounting and global cache clearing without forcing core stores to import them.
+@MainActor
+final class SharedCacheCoordinator {
+    static let shared = SharedCacheCoordinator()
+
+    private struct Registration {
+        let usageBytes: (@Sendable () async -> Int64)?
+        let clear: @Sendable () async -> Void
+    }
+
+    private var registrations: [String: Registration] = [:]
+
+    private init() {}
+
+    /// Registers (or replaces) a module cache participant identified by a stable `id`.
+    func register(
+        id: String,
+        usageBytes: (@Sendable () async -> Int64)? = nil,
+        clear: @escaping @Sendable () async -> Void
+    ) {
+        registrations[id] = Registration(usageBytes: usageBytes, clear: clear)
+    }
+
+    func unregister(id: String) {
+        registrations.removeValue(forKey: id)
+    }
+
+    /// Computes aggregate bytes across all registered external module caches.
+    func totalExternalCacheBytes() async -> Int64 {
+        let providers = registrations.values.compactMap(\.usageBytes)
+        guard !providers.isEmpty else { return 0 }
+        return await withTaskGroup(of: Int64.self) { group in
+            for provider in providers {
+                group.addTask { await provider() }
+            }
+            var sum: Int64 = 0
+            for await bytes in group {
+                sum += max(0, bytes)
+            }
+            return sum
+        }
+    }
+
+    /// Clears all registered external module caches concurrently and posts `.relayClearAllCaches`.
+    func clearAllRegisteredCaches() async {
+        let actions = registrations.values.map(\.clear)
+        await withTaskGroup(of: Void.self) { group in
+            for action in actions {
+                group.addTask { await action() }
+            }
+        }
+        NotificationCenter.default.post(name: .relayClearAllCaches, object: nil)
+    }
+
+    /// Utility to measure disk bytes of a named subdirectory under `Caches` off-actor.
+    nonisolated static func cachesSubdirectoryBytes(named folderName: String) async -> Int64 {
+        await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            guard let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+                return Int64(0)
+            }
+            let dir = caches.appendingPathComponent(folderName, isDirectory: true)
+            guard let enumerator = fm.enumerator(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                return Int64(0)
+            }
+            var total: Int64 = 0
+            for case let fileURL as URL in enumerator {
+                guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      vals.isRegularFile == true else { continue }
+                total += Int64(vals.fileSize ?? 0)
+            }
+            return total
+        }.value
+    }
+}

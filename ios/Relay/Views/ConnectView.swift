@@ -21,6 +21,9 @@ struct RelayMark: View {
 }
 
 struct ConnectView: View {
+    var embedded: Bool = false
+    var onConnected: (() -> Void)? = nil
+
     @Environment(AppStore.self) private var store
     @State private var serverURL = ""
     @State private var token = ""
@@ -42,22 +45,22 @@ struct ConnectView: View {
             AmbientBackground(tint: Color(hex: 0x6E73F0))
 
             ScrollView {
-                VStack(spacing: 30) {
-                    Spacer(minLength: 56)
+                VStack(spacing: embedded ? 22 : 30) {
+                    Spacer(minLength: embedded ? 18 : 56)
 
-                    RelayMark(size: 96)
+                    RelayMark(size: embedded ? 76 : 96)
                         .scaleEffect(appeared ? 1 : 0.86)
                         .opacity(appeared ? 1 : 0)
 
                     VStack(spacing: 10) {
                         Text("Relay")
-                            .font(RelayFont.display(46))
+                            .font(RelayFont.display(embedded ? 36 : 46))
                             .foregroundStyle(Palette.textPrimary)
                         Text("你的私有 Agent 控制台")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(Palette.textSecondary)
                         HStack(spacing: 8) {
-                            ForEach(["零遥测", "自托管", "原生"], id: \.self) { tag in
+                            ForEach(["自托管", "多节点", "原生"], id: \.self) { tag in
                                 Text(tag)
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .tracking(0.6)
@@ -162,7 +165,7 @@ struct ConnectView: View {
                     .disabled(!canConnect)
 
                     VStack(spacing: 6) {
-                        Text("也可以在 iPhone 上打开配对链接一键连接")
+                        Text("也可以在 iPhone 上打开配对链接一键连接，或直接切换下方标签使用本地游戏与搜索功能")
                         Text("relay://connect?url=…&token=…")
                             .font(RelayFont.mono(12))
                             .foregroundStyle(Palette.textTertiary)
@@ -213,7 +216,82 @@ struct ConnectView: View {
         guard canConnect else { return }
         focus = nil
         Task {
-            await store.connect(serverURL: serverURL, token: token)
+            let ok = await store.connect(serverURL: serverURL, token: token)
+            if ok {
+                onConnected?()
+            }
         }
+    }
+}
+
+/// Reusable empty/pairing prompt shown in server-backed tabs (Tavern / Telegram) when the primary Relay server is not paired.
+struct ServerPairingRequiredView: View {
+    let title: String
+    let subtitle: String
+    let symbol: String
+    let tint: Color
+    var onPairTap: () -> Void
+
+    var body: some View {
+        VStack(spacing: 18) {
+            ZStack {
+                Circle()
+                    .fill(tint.opacity(0.14))
+                    .frame(width: 84, height: 84)
+                Image(systemName: symbol)
+                    .font(.system(size: 32, weight: .medium))
+                    .foregroundStyle(tint)
+            }
+            VStack(spacing: 8) {
+                Text(title)
+                    .font(RelayFont.display(22))
+                    .foregroundStyle(Palette.textPrimary)
+                Text(subtitle)
+                    .font(.system(size: 14))
+                    .foregroundStyle(Palette.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 24)
+            }
+            Button {
+                Haptics.tap(.medium)
+                onPairTap()
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "link.badge.plus")
+                    Text("连接主服务端")
+                }
+                .font(.system(size: 15.5, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 24)
+                .frame(height: 46)
+                .background(Capsule(style: .continuous).fill(tint))
+                .shadow(color: tint.opacity(0.35), radius: 12, y: 5)
+            }
+            .buttonStyle(.pressable)
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+}
+
+/// Sheet wrapper presenting `ConnectView` with a cancel toolbar item.
+struct ConnectServerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            ConnectView(embedded: true) {
+                dismiss()
+            }
+            .navigationTitle("连接主服务端")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .presentationDragIndicator(.visible)
     }
 }

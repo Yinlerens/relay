@@ -40,11 +40,16 @@ enum TavernTextSplitter {
         }
 
         working.replace(updateVarClosedRegex, with: "")
-        working.replace(updateVarOpenRegex, with: "")
         working.replace(statusPlaceholderRegex, with: "")
         working.replace(statusPlaceholderSelfClosingRegex, with: "")
         working.replace(commentClosedRegex, with: "")
-        working.replace(commentOpenRegex, with: "")
+
+        // Only truncate unclosed internal tags while actively streaming; finalized messages must never
+        // lose trailing prose when literal `<comment>` or `<UpdateVariable>` appears unclosed.
+        if isStreaming {
+            working.replace(updateVarOpenRegex, with: "")
+            working.replace(commentOpenRegex, with: "")
+        }
 
         return (
             reasoning: reasoningParts.joined(separator: "\n\n"),

@@ -1,7 +1,18 @@
 import Foundation
 import Security
 
-/// Minimal Keychain wrapper (Security.framework) for the server URL and bearer token.
+enum KeychainError: LocalizedError, Sendable, Equatable {
+    case osStatus(OSStatus)
+
+    var errorDescription: String? {
+        switch self {
+        case .osStatus(let status):
+            return "钥匙串写入失败（状态码 \(status)）"
+        }
+    }
+}
+
+/// Minimal Keychain wrapper (Security.framework) for server URLs, bearer tokens, and game credentials.
 enum KeychainStore {
     private static let service = "com.makima.relay"
 
@@ -28,10 +39,29 @@ enum KeychainStore {
         return String(data: data, encoding: .utf8)
     }
 
+    /// Saves or deletes a value in Keychain and throws a structured `KeychainError` on failure.
+    static func save(_ value: String?, for key: Key) throws {
+        let status = writeStatus(value, for: key)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError.osStatus(status)
+        }
+    }
+
     @discardableResult
     static func set(_ value: String?, for key: Key) -> Bool {
+        let status = writeStatus(value, for: key)
+        return status == errSecSuccess || (value?.isEmpty != false && status == errSecItemNotFound)
+    }
+
+    @discardableResult
+    static func delete(_ key: Key) -> Bool {
+        let status = SecItemDelete(baseQuery(for: key) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+
+    private static func writeStatus(_ value: String?, for key: Key) -> OSStatus {
         guard let value, !value.isEmpty else {
-            return delete(key)
+            return SecItemDelete(baseQuery(for: key) as CFDictionary)
         }
         let data = Data(value.utf8)
         let query = baseQuery(for: key)
@@ -41,19 +71,13 @@ enum KeychainStore {
         ]
 
         let updateStatus = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        if updateStatus == errSecSuccess { return true }
+        if updateStatus == errSecSuccess { return errSecSuccess }
         if updateStatus == errSecItemNotFound {
             var addQuery = query
             for (k, v) in attributes { addQuery[k] = v }
-            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+            return SecItemAdd(addQuery as CFDictionary, nil)
         }
-        return false
-    }
-
-    @discardableResult
-    static func delete(_ key: Key) -> Bool {
-        let status = SecItemDelete(baseQuery(for: key) as CFDictionary)
-        return status == errSecSuccess || status == errSecItemNotFound
+        return updateStatus
     }
 
     private static func baseQuery(for key: Key) -> [String: Any] {
