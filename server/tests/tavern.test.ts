@@ -14,8 +14,15 @@ import { TavernAuthStore } from "../src/tavern/auth-store.js";
 import {
   TavernBridge,
   classifyTavernError,
+  cleanupStaleChromiumProfileLocks,
+  detectLinuxSandboxRestriction,
   extractTavernResponseError,
+  findFallbackChromiumExecutables,
   formatTavernHttpError,
+  formatTavernLaunchError,
+  isChromiumSandboxLaunchError,
+  isMissingBrowserExecutableError,
+  resolveNoSandboxMode,
 } from "../src/tavern/bridge.js";
 import type { PwBrowserContext, PwModule, PwPage } from "../src/tavern/browser-types.js";
 import {
@@ -1931,6 +1938,7 @@ describe("Tavern Bridge Utilities & Routes", () => {
 
     const bridgeA = new TavernBridge(baseCfg, fakeDb, fakeSessionManager, {
       evalTimeoutMs: 120,
+      linuxSandboxRestricted: false,
       playwrightLoader: async () => ({
         chromium: {
           launchPersistentContext: async (_dir, opts) => {
@@ -2171,6 +2179,301 @@ describe("Tavern Bridge Utilities & Routes", () => {
       assert.deepEqual(tabs[0]!.deletedOnChar, [0], "drifted write must NOT delete on wrong character");
     } finally {
       await bridge.dispose();
+    }
+  });
+
+  it("detects Linux AppArmor/userns/container sandbox restrictions, discovers cached Playwright Chromium fallbacks, cleans stale locks, and formats errors safely", () => {
+    // 1. resolveNoSandboxMode respects explicit overrides and RELAY_TAVERN_NO_SANDBOX=0/1/auto
+    assert.equal(resolveNoSandboxMode(undefined, undefined), "auto");
+    assert.equal(resolveNoSandboxMode(undefined, "auto"), "auto");
+    assert.equal(resolveNoSandboxMode(undefined, "1"), "force_on");
+    assert.equal(resolveNoSandboxMode(undefined, "true"), "force_on");
+    assert.equal(resolveNoSandboxMode(undefined, "0"), "force_off");
+    assert.equal(resolveNoSandboxMode(undefined, "false"), "force_off");
+    assert.equal(resolveNoSandboxMode(false, "1"), "force_off");
+    assert.equal(resolveNoSandboxMode(true, "0"), "force_on");
+
+    // 2. detectLinuxSandboxRestriction handles Ubuntu 24.04 AppArmor, unpriv userns=0, containers, root, and non-Linux
+    assert.equal(detectLinuxSandboxRestriction({ platform: "darwin" }).restricted, false);
+    assert.equal(detectLinuxSandboxRestriction({ platform: "win32" }).restricted, false);
+
+    const ubuntu24 = detectLinuxSandboxRestriction({
+      platform: "linux",
+      getuid: () => 1000,
+      existsSync: () => false,
+      readFileSync: (p) =>
+        p === "/proc/sys/kernel/apparmor_restrict_unprivileged_userns" ? "1\n" : "1\n",
+    });
+    assert.equal(ubuntu24.restricted, true);
+    assert.ok(ubuntu24.reason?.includes("apparmor_restrict_unprivileged_userns=1"));
+
+    const usernsDisabled = detectLinuxSandboxRestriction({
+      platform: "linux",
+      getuid: () => 1000,
+      existsSync: () => false,
+      readFileSync: (p) => (p === "/proc/sys/kernel/unprivileged_userns_clone" ? "0\n" : ""),
+    });
+    assert.equal(usernsDisabled.restricted, true);
+
+    const container = detectLinuxSandboxRestriction({
+      platform: "linux",
+      getuid: () => 1000,
+      existsSync: (p) => p === "/.dockerenv",
+      readFileSync: () => "",
+    });
+    assert.equal(container.restricted, true);
+
+    const rootLinux = detectLinuxSandboxRestriction({
+      platform: "linux",
+      getuid: () => 0,
+      existsSync: () => false,
+      readFileSync: () => "",
+    });
+    assert.equal(rootLinux.restricted, true);
+
+    const unrestrictedLinux = detectLinuxSandboxRestriction({
+      platform: "linux",
+      getuid: () => 1000,
+      existsSync: () => false,
+      readFileSync: (p) =>
+        p === "/proc/sys/kernel/apparmor_restrict_unprivileged_userns" ? "0\n" : "1\n",
+    });
+    assert.equal(unrestrictedLinux.restricted, false);
+
+    // 3. findFallbackChromiumExecutables orders newest chromium_headless_shell before older/full revisions
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-pw-cache-"));
+    const makeFakeBin = (rel: string): string => {
+      const full = path.join(tmpDir!, rel);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      try {
+        fs.chmodSync(full, 0o755);
+      } catch {}
+      return full;
+    };
+    const oldShell = makeFakeBin(
+      path.join("chromium_headless_shell-1240", "chrome-headless-shell-linux-arm64", "chrome-headless-shell")
+    );
+    const newShell = makeFakeBin(
+      path.join("chromium_headless_shell-1255", "chrome-headless-shell-linux-arm64", "chrome-headless-shell")
+    );
+    const fullChrome = makeFakeBin(path.join("chromium-1255", "chrome-linux-arm64", "chrome"));
+
+    const found = findFallbackChromiumExecutables({
+      platform: "linux",
+      arch: "arm64",
+      cacheDirs: [tmpDir],
+      systemPaths: [],
+    });
+    assert.deepEqual(found, [newShell, oldShell, fullChrome]);
+
+    // 4. cleanupStaleChromiumProfileLocks removes only confirmed dead-PID locks on the same host
+    const removedDead: string[] = [];
+    const cleanedDead = cleanupStaleChromiumProfileLocks("/tmp/profile", {
+      platform: "linux",
+      hostname: () => "oci-arm-4c24g",
+      lstatSync: () => ({ isSymbolicLink: () => true }),
+      readlinkSync: () => "oci-arm-4c24g-99999",
+      kill: () => {
+        const err = new Error("No such process") as NodeJS.ErrnoException;
+        err.code = "ESRCH";
+        throw err;
+      },
+      rmSync: (p) => removedDead.push(path.basename(p)),
+    });
+    assert.equal(cleanedDead, true);
+    assert.deepEqual(removedDead, ["SingletonLock", "SingletonSocket", "SingletonCookie"]);
+
+    const removedLive: string[] = [];
+    const keptLive = cleanupStaleChromiumProfileLocks("/tmp/profile", {
+      platform: "linux",
+      hostname: () => "oci-arm-4c24g",
+      lstatSync: () => ({ isSymbolicLink: () => true }),
+      readlinkSync: () => "oci-arm-4c24g-12345",
+      kill: () => {},
+      rmSync: (p) => removedLive.push(path.basename(p)),
+    });
+    assert.equal(keptLive, false);
+    assert.deepEqual(removedLive, []);
+
+    // 5. Error classification & secret-safe formatting strip Playwright ASCII box art
+    const missingErr = new Error(
+      "browserType.launchPersistentContext: Executable doesn't exist at /home/ubuntu/.cache/ms-playwright/chromium_headless_shell-1259/chrome-headless-shell-linux-arm64/chrome-headless-shell\n╔════╗\n║ npx playwright install ║\n╚════╝"
+    );
+    assert.equal(isMissingBrowserExecutableError(missingErr), true);
+    assert.equal(isChromiumSandboxLaunchError(missingErr), false);
+    const fmtMissing = formatTavernLaunchError(missingErr);
+    assert.ok(fmtMissing.includes("无头浏览器可执行文件缺失"));
+    assert.equal(fmtMissing.includes("╔"), false);
+
+    const sandboxErr = new Error("Failed to launch browser: No usable sandbox! Update your kernel or pass --no-sandbox");
+    assert.equal(isChromiumSandboxLaunchError(sandboxErr), true);
+    assert.ok(formatTavernLaunchError(sandboxErr).includes("Chromium 沙箱启动失败"));
+
+    const secretErr = new Error("Unexpected failure token=super_secret_abc password=my_pass");
+    const fmtSecret = formatTavernLaunchError(secretErr);
+    assert.equal(fmtSecret.includes("super_secret_abc"), false);
+    assert.equal(fmtSecret.includes("my_pass"), false);
+    assert.ok(fmtSecret.includes("<REDACTED>"));
+  });
+
+  it("auto-recovers from missing Playwright Chromium revision, Linux AppArmor/sandbox crashes, and transient navigation probes while honoring RELAY_TAVERN_NO_SANDBOX=0", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-tavern-recovery-"));
+    const fakeDb = { getSetting: () => null } as unknown as RelayDatabase;
+    const fakeSessionManager = { emitExternal: () => {} } as unknown as SessionManager;
+    const cfg: AppConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      relayToken: "recovery-token",
+      dataDir: tmpDir,
+      uploadsDir: path.join(tmpDir, "uploads"),
+      dbPath: path.join(tmpDir, "relay.db"),
+      agentsConfigPath: path.join(tmpDir, "agents.json"),
+      defaultCwd: tmpDir,
+      homeDir: tmpDir,
+      stUrl: "http://127.0.0.1:8000",
+      stPublicUrl: "https://st.example.com",
+      tavernProfileDir: path.join(tmpDir, "profile"),
+      tavernAuthPath: path.join(tmpDir, "auth.enc.json"),
+      tavernEnabled: true,
+    };
+
+    const makeReadyContext = (navErrorsBeforeReady = 0): PwBrowserContext => {
+      let probeCalls = 0;
+      const page: PwPage = {
+        url: () => "http://127.0.0.1:8000/",
+        goto: async () => undefined,
+        reload: async () => undefined,
+        isClosed: () => false,
+        close: async () => undefined,
+        on: () => undefined,
+        exposeFunction: async () => undefined,
+        evaluate: async (fn: unknown) => {
+          if (typeof fn === "string") {
+            if (fn.includes("preloaderVisible")) {
+              probeCalls += 1;
+              if (probeCalls <= navErrorsBeforeReady) {
+                throw new Error(
+                  "page.evaluate: Execution context was destroyed, most likely because of a navigation."
+                );
+              }
+              return { isLogin: false, hasContext: true, charCount: 1, preloaderVisible: false } as never;
+            }
+            if (fn.includes("characterAvatar") && fn.includes("isLiveGenerating")) {
+              return {
+                characterId: 0,
+                characterName: "Seraphina",
+                characterAvatar: "s.png",
+                chatFile: "chat.jsonl",
+                isLiveGenerating: false,
+              } as never;
+            }
+          }
+          return undefined as never;
+        },
+      };
+      return {
+        pages: () => [page],
+        newPage: async () => page,
+        cookies: async () => [],
+        on: () => undefined,
+        close: async () => undefined,
+      };
+    };
+
+    // Case A: Exact 140 production scenario — Ubuntu 24.04 AppArmor (linuxSandboxRestricted=true) + Playwright rev 1259 missing -> falls back to cached rev 1255 with --no-sandbox AND survives transient navigation error!
+    const attemptsA: Array<{ args: string[]; executablePath?: string }> = [];
+    const fallbackBin = "/home/ubuntu/.cache/ms-playwright/chromium_headless_shell-1255/chrome-headless-shell-linux-arm64/chrome-headless-shell";
+    const bridgeA = new TavernBridge(cfg, fakeDb, fakeSessionManager, {
+      platform: "linux",
+      linuxSandboxRestricted: true,
+      fallbackExecutableFinder: () => [fallbackBin],
+      playwrightLoader: async () => ({
+        chromium: {
+          launchPersistentContext: async (_dir, opts) => {
+            const args = (opts.args as string[]) ?? [];
+            const executablePath = opts.executablePath as string | undefined;
+            attemptsA.push({ args, executablePath });
+            if (!executablePath) {
+              throw new Error(
+                "browserType.launchPersistentContext: Executable doesn't exist at /home/ubuntu/.cache/ms-playwright/chromium_headless_shell-1259/chrome-headless-shell-linux-arm64/chrome-headless-shell"
+              );
+            }
+            return makeReadyContext(2);
+          },
+        },
+      }),
+    });
+    try {
+      const st = await bridgeA.getStatus();
+      assert.equal(st.status.ready, true);
+      assert.equal(st.status.lastError, null);
+      assert.equal(attemptsA.length, 2);
+      assert.equal(attemptsA[0].executablePath, undefined);
+      assert.ok(attemptsA[0].args.includes("--no-sandbox"));
+      assert.equal(attemptsA[1].executablePath, fallbackBin);
+      assert.ok(attemptsA[1].args.includes("--no-sandbox"));
+    } finally {
+      await bridgeA.dispose();
+    }
+
+    // Case B: Unrestricted Linux probe, first launch hits sandbox error -> retries ONCE with --no-sandbox
+    const attemptsB: string[][] = [];
+    const bridgeB = new TavernBridge(cfg, fakeDb, fakeSessionManager, {
+      platform: "linux",
+      linuxSandboxRestricted: false,
+      playwrightLoader: async () => ({
+        chromium: {
+          launchPersistentContext: async (_dir, opts) => {
+            const args = (opts.args as string[]) ?? [];
+            attemptsB.push(args);
+            if (!args.includes("--no-sandbox")) {
+              throw new Error("FATAL:zygote_host_impl_linux.cc: No usable sandbox!");
+            }
+            return makeReadyContext(0);
+          },
+        },
+      }),
+    });
+    try {
+      const st = await bridgeB.getStatus();
+      assert.equal(st.status.ready, true);
+      assert.equal(attemptsB.length, 2);
+      assert.equal(attemptsB[0].includes("--no-sandbox"), false);
+      assert.equal(attemptsB[1].includes("--no-sandbox"), true);
+    } finally {
+      await bridgeB.dispose();
+    }
+
+    // Case C: Explicit noSandbox: false (RELAY_TAVERN_NO_SANDBOX=0) NEVER enables --no-sandbox even on restricted Linux & fails cleanly with HTTP 503 + formatted lastError
+    const attemptsC: string[][] = [];
+    const bridgeC = new TavernBridge(cfg, fakeDb, fakeSessionManager, {
+      platform: "linux",
+      linuxSandboxRestricted: true,
+      noSandbox: false,
+      playwrightLoader: async () => ({
+        chromium: {
+          launchPersistentContext: async (_dir, opts) => {
+            const args = (opts.args as string[]) ?? [];
+            attemptsC.push(args);
+            throw new Error("FATAL:zygote_host_impl_linux.cc: No usable sandbox!");
+          },
+        },
+      }),
+    });
+    try {
+      const st = await bridgeC.getStatus();
+      assert.equal(st.status.ready, false);
+      assert.ok(st.status.lastError?.includes("Chromium 沙箱启动失败"));
+      assert.equal(attemptsC.length, 1);
+      assert.equal(attemptsC[0].includes("--no-sandbox"), false);
+
+      await assert.rejects(
+        () => bridgeC.selectCharacter({ characterId: 0 }),
+        (err: unknown) => (err as { statusCode?: number }).statusCode === 503
+      );
+    } finally {
+      await bridgeC.dispose();
     }
   });
 });

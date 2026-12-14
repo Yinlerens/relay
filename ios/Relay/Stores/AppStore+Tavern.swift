@@ -1,5 +1,31 @@
 import SwiftUI
 
+/// Pure UI state classifier for `TavernStatus`, ensuring fatal startup errors never
+/// masquerade as an infinite "engine starting" loading state.
+enum TavernEngineDisplayState: Equatable, Sendable {
+    case disabled
+    case needsLogin
+    case startupFailed(String)
+    case starting
+    case ready
+
+    static func classify(_ status: TavernStatus) -> TavernEngineDisplayState {
+        if !status.enabled {
+            return .disabled
+        }
+        if status.needsLogin {
+            return .needsLogin
+        }
+        if status.ready {
+            return .ready
+        }
+        if let err = status.lastError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+            return .startupFailed(err)
+        }
+        return .starting
+    }
+}
+
 /// Pure merge logic for incremental/windowed SillyTavern chat state updates.
 enum TavernStateMerger {
     /// Merges an incremental/windowed server `TavernChatState` over a cached local conversation,
@@ -109,6 +135,7 @@ extension AppStore {
     }
 
     func syncTavernStatus(_ status: TavernStatus, notifyErrors: Bool) {
+        let wasReady = tavernStatus?.ready == true
         tavernStatus = status
         let activeGenIds = status.effectiveGeneratingCharacterIds
         tavernGeneratingCharIds = activeGenIds
@@ -161,6 +188,12 @@ extension AppStore {
             }
         } else {
             tavernGenerationErrors.removeAll()
+        }
+
+        if !wasReady && status.enabled && status.ready && !status.needsLogin && tavernCharacters.isEmpty && !isLoadingTavern && api != nil {
+            trackTask { [weak self] in
+                await self?.loadTavernOverview()
+            }
         }
     }
 
@@ -288,7 +321,7 @@ extension AppStore {
     }
 
     func loadTavernOverview() async {
-        guard let api else { return }
+        guard let api, !isLoadingTavern else { return }
         let sk = primaryServerKey
         if tavernCharacters.isEmpty, let cached = await RelayDiskCache.shared.loadTavernOverview(serverKey: sk) {
             var st = cached.status
@@ -297,7 +330,7 @@ extension AppStore {
             if tavernStatus == nil { tavernStatus = st }
             tavernCharacters = cached.characters
         }
-        isLoadingTavern = tavernCharacters.isEmpty
+        isLoadingTavern = true
         defer { isLoadingTavern = false }
         do {
             let statusRes = try await api.tavernStatus()
@@ -321,6 +354,9 @@ extension AppStore {
             }
         } catch {
             tavernError = error.localizedDescription
+            if tavernStatus?.ready == false {
+                showBanner("检查酒馆状态失败：\(error.localizedDescription)")
+            }
         }
     }
 
@@ -499,7 +535,7 @@ extension AppStore {
         } catch {
             guard tavernSelectSeqByChar[id] == seq else { return }
             Haptics.error()
-            if baselineForMerge == nil {
+            if baselineForMerge == nil || createNew || forceFull || tavernStatus?.ready == false {
                 showBanner("切换角色聊天失败：\(error.localizedDescription)")
             }
         }

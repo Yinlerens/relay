@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Tavern signature aesthetic
 
@@ -28,6 +29,12 @@ struct TavernCharacterListView<Header: View>: View {
     @State private var handle = ""
     @State private var password = ""
     @State private var revealPassword = false
+    @State private var isCheckingStatus = false
+
+    private var isActivelyStarting: Bool {
+        guard let status = store.tavernStatus else { return false }
+        return TavernEngineDisplayState.classify(status) == .starting
+    }
 
     private var filteredCharacters: [TavernCharacter] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -48,20 +55,25 @@ struct TavernCharacterListView<Header: View>: View {
                 .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 10, trailing: 20))
 
             if let status = store.tavernStatus {
-                if !status.enabled {
+                switch TavernEngineDisplayState.classify(status) {
+                case .disabled:
                     disabledState
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
-                } else if status.needsLogin {
+                case .needsLogin:
                     loginCard
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 12, leading: 20, bottom: 20, trailing: 20))
-                } else if !status.ready {
-                    startingState(status)
+                case .startupFailed(let startupError):
+                    startupErrorState(startupError)
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
-                } else {
+                case .starting:
+                    startingState
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                case .ready:
                     readyContent
                 }
             } else if let error = store.tavernError {
@@ -87,11 +99,26 @@ struct TavernCharacterListView<Header: View>: View {
             await store.loadTavernOverview()
         }
         .task {
-            if store.tavernStatus == nil || (store.tavernStatus?.ready == true && store.tavernCharacters.isEmpty) {
+            if store.tavernStatus == nil
+                || store.tavernStatus?.ready != true
+                || store.tavernCharacters.isEmpty {
                 await store.loadTavernOverview()
             }
             if handle.isEmpty, let first = store.tavernLoginUsers.first {
                 handle = first.handle
+            }
+        }
+        .task(id: isActivelyStarting) {
+            guard isActivelyStarting else { return }
+            for _ in 0..<6 {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled, isActivelyStarting else { return }
+                await store.loadTavernOverview()
+            }
+        }
+        .onChange(of: store.tavernStatus?.ready) { oldReady, newReady in
+            if newReady == true && oldReady != true && store.tavernCharacters.isEmpty {
+                Task { await store.loadTavernOverview() }
             }
         }
         .onChange(of: store.tavernLoginUsers) { _, users in
@@ -328,7 +355,14 @@ struct TavernCharacterListView<Header: View>: View {
         .padding(.vertical, 64)
     }
 
-    private func startingState(_ status: TavernStatus) -> some View {
+    private func recheckTavernStatus() async {
+        guard !isCheckingStatus else { return }
+        isCheckingStatus = true
+        defer { isCheckingStatus = false }
+        await store.loadTavernOverview()
+    }
+
+    private var startingState: some View {
         VStack(spacing: 14) {
             ZStack {
                 Circle()
@@ -340,27 +374,104 @@ struct TavernCharacterListView<Header: View>: View {
             Text("酒馆无头引擎启动中")
                 .font(RelayFont.display(20))
                 .foregroundStyle(Palette.textPrimary)
-            Text(status.lastError ?? "首次加载 SillyTavern 与扩展脚本通常需要数秒，请稍候。")
+            Text("首次加载 SillyTavern 与扩展脚本通常需要数秒，请稍候。")
                 .font(.system(size: 13.5))
                 .foregroundStyle(Palette.textSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 20)
             Button {
                 Haptics.tap()
-                Task { await store.loadTavernOverview() }
+                Task { await recheckTavernStatus() }
             } label: {
-                Text("重新检查")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(TavernTheme.tint)
-                    .padding(.horizontal, 22)
-                    .frame(height: 40)
-                    .glassCapsule(interactive: true, tint: TavernTheme.glow)
+                HStack(spacing: 7) {
+                    if isCheckingStatus || store.isLoadingTavern {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(TavernTheme.tint)
+                    }
+                    Text(isCheckingStatus || store.isLoadingTavern ? "检查中…" : "重新检查")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(TavernTheme.tint)
+                }
+                .padding(.horizontal, 22)
+                .frame(height: 40)
+                .glassCapsule(interactive: true, tint: TavernTheme.glow)
             }
             .buttonStyle(.pressable)
+            .disabled(isCheckingStatus || store.isLoadingTavern)
             .padding(.top, 4)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 48)
+    }
+
+    private func startupErrorState(_ message: String) -> some View {
+        VStack(spacing: 14) {
+            ZStack {
+                Circle()
+                    .fill(Palette.danger.opacity(0.14))
+                    .frame(width: 82, height: 82)
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(Palette.danger)
+            }
+            Text("酒馆无头引擎启动失败")
+                .font(RelayFont.display(20))
+                .foregroundStyle(Palette.textPrimary)
+            Text(message)
+                .font(.system(size: 13.5))
+                .foregroundStyle(Palette.textSecondary)
+                .multilineTextAlignment(.center)
+                .textSelection(.enabled)
+                .padding(.horizontal, 20)
+            HStack(spacing: 10) {
+                Button {
+                    Haptics.tap()
+                    Task { await recheckTavernStatus() }
+                } label: {
+                    HStack(spacing: 7) {
+                        if isCheckingStatus || store.isLoadingTavern {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(TavernTheme.tint)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        Text(isCheckingStatus || store.isLoadingTavern ? "重试中…" : "重新启动")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .foregroundStyle(TavernTheme.tint)
+                    .padding(.horizontal, 20)
+                    .frame(height: 40)
+                    .glassCapsule(interactive: true, tint: TavernTheme.glow)
+                }
+                .buttonStyle(.pressable)
+                .disabled(isCheckingStatus || store.isLoadingTavern)
+
+                Button {
+                    UIPasteboard.general.string = message
+                    Haptics.success()
+                    store.showBanner("已复制报错内容", isError: false)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text("复制报错")
+                            .font(.system(size: 13.5, weight: .medium))
+                    }
+                    .foregroundStyle(Palette.textSecondary)
+                    .padding(.horizontal, 16)
+                    .frame(height: 40)
+                    .background(Capsule().fill(Palette.fieldFill))
+                    .overlay(Capsule().stroke(Palette.hairline, lineWidth: 0.6))
+                }
+                .buttonStyle(.pressable)
+            }
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 44)
     }
 
     private var emptyCharactersState: some View {
