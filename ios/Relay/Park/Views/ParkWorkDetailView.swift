@@ -910,7 +910,8 @@ struct ParkWorkDetailView: View {
                                     .foregroundStyle(Palette.textPrimary)
                                     .lineLimit(2)
                                     .multilineTextAlignment(.leading)
-                                    .frame(width: 118, minHeight: 34, alignment: .topLeading)
+                                    .frame(width: 118, alignment: .topLeading)
+                                    .frame(minHeight: 34, alignment: .topLeading)
                             }
                         }
                         .buttonStyle(.plain)
