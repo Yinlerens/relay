@@ -517,9 +517,9 @@ final class ZzzTests: XCTestCase {
             loadPersistedSession: false
         )
 
-        var pushedBatches: [[ZzzAgentHistoryEntry]] = []
+        let pushedRecorder = ZzzTestRecorder<[ZzzAgentHistoryEntry]>()
         store.historyPushHandler = { entries in
-            pushedBatches.append(entries)
+            await pushedRecorder.append(entries)
         }
         var banners: [(String, Bool)] = []
         store.onBanner = { msg, isErr in
@@ -550,6 +550,7 @@ final class ZzzTests: XCTestCase {
         await store.hydrateAllAgentDetails()
 
         let requestedIds = await requestedActor.all()
+        let pushedBatches = await pushedRecorder.all()
         // Must stop immediately after 104 succeeds and 103 fails with .cookieExpired (never touching 102 or 101)
         XCTAssertEqual(requestedIds, [104, 103])
         XCTAssertEqual(pushedBatches.count, 1)
@@ -572,8 +573,8 @@ final class ZzzTests: XCTestCase {
             hydrationDelay: .zero,
             loadPersistedSession: false
         )
-        var repeatPushed: [[ZzzAgentHistoryEntry]] = []
-        storeRepeat.historyPushHandler = { repeatPushed.append($0) }
+        let repeatRecorder = ZzzTestRecorder<[ZzzAgentHistoryEntry]>()
+        storeRepeat.historyPushHandler = { await repeatRecorder.append($0) }
         storeRepeat.session = store.session
         storeRepeat.snapshot = ZzzCommunitySnapshot(
             loggedIn: true,
@@ -583,6 +584,7 @@ final class ZzzTests: XCTestCase {
             syncedAt: nil
         )
         await storeRepeat.hydrateAllAgentDetails()
+        let repeatPushed = await repeatRecorder.all()
         XCTAssertTrue(repeatPushed.isEmpty)
     }
 

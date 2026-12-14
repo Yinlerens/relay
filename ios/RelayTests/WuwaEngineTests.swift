@@ -606,18 +606,20 @@ final class WuwaEngineTests: XCTestCase {
             notice: nil
         )
 
-        var pushedBatches: [[WuwaResonatorHistoryEntry]] = []
+        let pushedRecorder = WuwaTestRecorder<[WuwaResonatorHistoryEntry]>()
         store.historyPushHandler = { entries in
-            pushedBatches.append(entries)
+            await pushedRecorder.append(entries)
         }
 
         // Refreshing unchanged detail must push zero entries (never re-pushing 1209 or old 1210 entries).
         await store.loadResonatorDetail(1210, forceRefresh: true)
-        XCTAssertTrue(pushedBatches.isEmpty)
+        let initialBatches = await pushedRecorder.all()
+        XCTAssertTrue(initialBatches.isEmpty)
 
         // Refreshing changed detail must push ONLY the 1 newly added entry for 1210.
         await responseBox.update(upgradedAimisi)
         await store.loadResonatorDetail(1210, forceRefresh: true)
+        let pushedBatches = await pushedRecorder.all()
         XCTAssertEqual(pushedBatches.count, 1)
         XCTAssertEqual(pushedBatches[0].count, 1)
         XCTAssertEqual(pushedBatches[0][0].resonatorId, 1210)

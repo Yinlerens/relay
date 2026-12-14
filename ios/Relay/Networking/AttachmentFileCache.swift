@@ -6,8 +6,8 @@ import Foundation
 final class AttachmentFileCache {
     static let shared = AttachmentFileCache()
 
-    private static let previewByteLimit: Int64 = 100 * 1024 * 1024
-    private static let previewMaxAgeSeconds: TimeInterval = 7 * 24 * 3600
+    private nonisolated static let previewByteLimit: Int64 = 100 * 1024 * 1024
+    private nonisolated static let previewMaxAgeSeconds: TimeInterval = 7 * 24 * 3600
 
     private var inflight: [String: Task<URL, Error>] = [:]
     private var generation: UInt64 = 0

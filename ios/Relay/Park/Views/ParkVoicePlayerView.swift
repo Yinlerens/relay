@@ -1,6 +1,7 @@
 import AVFoundation
 import MediaPlayer
 import Observation
+import os
 import SwiftUI
 
 private final class ParkVoiceRedirectGuardDelegate: NSObject, URLSessionTaskDelegate, Sendable {
@@ -42,14 +43,18 @@ private final class ParkVoiceAudioEngine {
     private var endObserver: NSObjectProtocol?
     private var playlist: [ParkVoiceNode] = []
     private var onNextTrackCallback: ((ParkVoiceNode) -> Void)?
-    nonisolated(unsafe) private var remoteCommandRegistrations: [ParkRemoteCommandRegistration] = []
+    @ObservationIgnored private let remoteCommandRegistrations = OSAllocatedUnfairLock(initialState: [ParkRemoteCommandRegistration]())
 
     init() {
         configureAudioSessionAndRemoteCommands()
     }
 
     deinit {
-        let remaining = remoteCommandRegistrations
+        let remaining = remoteCommandRegistrations.withLock { regs -> [ParkRemoteCommandRegistration] in
+            let snapshot = regs
+            regs.removeAll()
+            return snapshot
+        }
         if !remaining.isEmpty {
             Task { @MainActor in
                 for reg in remaining {
@@ -63,7 +68,7 @@ private final class ParkVoiceAudioEngine {
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.allowAirPlay, .allowBluetoothA2DP])
         try? AVAudioSession.sharedInstance().setActive(true)
 
-        guard remoteCommandRegistrations.isEmpty else { return }
+        guard remoteCommandRegistrations.withLock({ $0.isEmpty }) else { return }
 
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.isEnabled = true
@@ -88,19 +93,24 @@ private final class ParkVoiceAudioEngine {
             return .success
         }
 
-        remoteCommandRegistrations = [
+        let registrations = [
             ParkRemoteCommandRegistration(command: center.playCommand, token: playToken),
             ParkRemoteCommandRegistration(command: center.pauseCommand, token: pauseToken),
             ParkRemoteCommandRegistration(command: center.nextTrackCommand, token: nextToken),
             ParkRemoteCommandRegistration(command: center.previousTrackCommand, token: prevToken),
         ]
+        remoteCommandRegistrations.withLock { $0 = registrations }
     }
 
     private func teardownRemoteCommands() {
-        for reg in remoteCommandRegistrations {
+        let existing = remoteCommandRegistrations.withLock { regs -> [ParkRemoteCommandRegistration] in
+            let snapshot = regs
+            regs.removeAll()
+            return snapshot
+        }
+        for reg in existing {
             reg.command.removeTarget(reg.token)
         }
-        remoteCommandRegistrations.removeAll()
     }
 
     func play(
