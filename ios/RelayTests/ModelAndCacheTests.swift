@@ -42,10 +42,55 @@ final class ModelAndCacheTests: XCTestCase {
         XCTAssertEqual(try JSONDecoder().decode(ConfigValue.self, from: Data(#"42"#.utf8)).stringValue, "42")
     }
 
+    func testFlexIntAvoidsOverflowTrapAndFlexArraySkipsCorruptedItems() throws {
+        let json = Data(#"""
+        {
+          "id": "s-edge",
+          "agentId": "agy",
+          "title": "Edge",
+          "cwd": "/tmp",
+          "contextUsed": 1e300,
+          "contextSize": "200000",
+          "availableModels": [
+            { "modelId": "m1", "name": "Good Model 1" },
+            { "broken": true },
+            "corrupted-string",
+            { "modelId": "m2", "name": "Good Model 2" }
+          ]
+        }
+        """#.utf8)
+        let session = try JSONDecoder().decode(SessionSummary.self, from: json)
+        XCTAssertEqual(session.contextUsed, 0)
+        XCTAssertEqual(session.contextSize, 200_000)
+        XCTAssertEqual(session.availableModels.map(\.modelId), ["m1", "m2"])
+    }
+
+    func testCodeBuddyRateQuotaUsedFractionFollowsZeroToHundredScale() throws {
+        func decodeQuota(_ percent: Double) throws -> CodeBuddyRateQuota {
+            let data = Data(#"{"model":"claude","percent":\#(percent)}"#.utf8)
+            return try JSONDecoder().decode(CodeBuddyRateQuota.self, from: data)
+        }
+
+        let halfPercent = try decodeQuota(0.5)
+        XCTAssertEqual(halfPercent.usedFraction, 0.005, accuracy: 0.0001)
+        XCTAssertEqual(halfPercent.usedPercent, 1)
+
+        let onePercent = try decodeQuota(1.0)
+        XCTAssertEqual(onePercent.usedFraction, 0.01, accuracy: 0.0001)
+        XCTAssertEqual(onePercent.usedPercent, 1)
+
+        let fifty = try decodeQuota(50.0)
+        XCTAssertEqual(fifty.usedFraction, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(fifty.usedPercent, 50)
+
+        let capped = try decodeQuota(135.0)
+        XCTAssertEqual(capped.usedFraction, 1.0, accuracy: 0.0001)
+    }
+
     func testNormalizationHelpers() {
         XCTAssertEqual(
-            RelayAPI.normalizedBaseURL(from: "code.apps.makima.sbs/")?.absoluteString,
-            "https://code.apps.makima.sbs"
+            RelayAPI.normalizedBaseURL(from: "relay.example.com/")?.absoluteString,
+            "https://relay.example.com"
         )
         XCTAssertNil(RelayAPI.normalizedBaseURL(from: "   "))
 
@@ -83,7 +128,7 @@ final class ModelAndCacheTests: XCTestCase {
     func testHandleSocketMessageAttachmentsAndTurnCompletedAttachments() async {
         await MainActor.run {
             let store = AppStore()
-            let session = SessionSummary(id: "local-sess-1", agentId: "dsh", title: "DSH", cwd: "C:\\Users\\19195\\Documents\\dsh")
+            let session = SessionSummary(id: "local-sess-1", agentId: "local-agent", title: "Local", cwd: "C:\\Users\\dev\\workspace")
             store.upsertSession(session, isLocal: true)
             let msg = Message(
                 id: "msg-a1",

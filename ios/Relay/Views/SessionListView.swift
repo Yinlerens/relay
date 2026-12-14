@@ -20,19 +20,23 @@ struct SessionListView: View {
     @Environment(TgStore.self) private var tgStore
     @Environment(ParkStore.self) private var parkStore
     @AppStorage(SettingsKey.selectedGame) private var selectedGame: GameModule = .wuwa
-    @State private var agentPath = NavigationPath()
-    @State private var tavernPath = NavigationPath()
-    @State private var sessionTrail: [String] = []
+    @State private var agentPath: [String] = []
+    @State private var tavernPath: [TavernRoute] = []
     @State private var agentSearch = ""
     @State private var agentFilter: AgentFilter = .all
     @State private var tavernSearch = ""
     @State private var showSettings = false
+    @State private var showConnectServer = false
     @State private var showNewSession = false
     @State private var showNewSwarm = false
     @State private var showQuota = false
     @State private var renameTarget: SessionSummary?
     @State private var renameText = ""
     @State private var showRename = false
+
+    private var hasAnyAgentNode: Bool {
+        store.isPaired || store.isLocalNodeConfigured
+    }
 
     private var filtered: [SessionSummary] {
         let byFilter = store.topLevelSessions.filter { s in
@@ -111,7 +115,7 @@ struct SessionListView: View {
             }
 
             Tab("TG", systemImage: "paperplane.fill", value: HomeSection.tg) {
-                TgRootView(showSettings: $showSettings)
+                tgTab
             }
 
             Tab("游戏", systemImage: "gamecontroller.fill", value: HomeSection.games) {
@@ -126,9 +130,9 @@ struct SessionListView: View {
         .tint(tabTintColor)
         .onChange(of: store.homeSection) { _, newSection in
             Haptics.selection()
-            if newSection == .tavern && store.tavernStatus == nil {
+            if newSection == .tavern && store.isPaired && store.tavernStatus == nil {
                 Task { await store.loadTavernOverview() }
-            } else if newSection == .tg {
+            } else if newSection == .tg && store.isPaired {
                 Task { await tgStore.bootstrapIfNeeded() }
             } else if newSection == .games {
                 Task {
@@ -144,6 +148,9 @@ struct SessionListView: View {
         }
         .sheet(isPresented: $showSettings) {
             SettingsView()
+        }
+        .sheet(isPresented: $showConnectServer) {
+            ConnectServerSheet()
         }
         .sheet(isPresented: $showNewSession) {
             NewSessionSheet { created in
@@ -168,20 +175,17 @@ struct SessionListView: View {
             guard let targetCharId else { return }
             store.pendingOpenTavernCharacterId = nil
             store.homeSection = .tavern
-            if tavernPath.isEmpty {
-                openTavern(characterId: targetCharId)
-            } else if store.activeTavernCharacterId != targetCharId {
-                tavernPath = NavigationPath()
-                openTavern(characterId: targetCharId)
-            }
+            guard store.isPaired else { return }
+            openTavern(characterId: targetCharId)
         }
-        .onChange(of: agentPath.count) { _, newCount in
-            if newCount < sessionTrail.count {
-                sessionTrail = Array(sessionTrail.prefix(newCount))
+        .onChange(of: store.isPaired) { _, paired in
+            if !paired {
+                tavernPath.removeAll()
+                agentPath.removeAll { !store.isLocalSession($0) }
             }
         }
         .task(id: store.hasBootstrapped) {
-            if store.hasBootstrapped && store.quotas == nil {
+            if store.isPaired && store.hasBootstrapped && store.quotas == nil {
                 await store.loadQuotas()
             }
         }
@@ -201,17 +205,24 @@ struct SessionListView: View {
 
     private var agentTab: some View {
         NavigationStack(path: $agentPath) {
-            agentList
-                .background(AmbientBackground(tint: nil))
-                .navigationTitle("Relay")
-                .navigationBarTitleDisplayMode(.large)
-                .searchable(
-                    text: $agentSearch,
-                    placement: .navigationBarDrawer(displayMode: .automatic),
-                    prompt: "搜索会话"
-                )
-                .toolbar {
-                    settingsToolbarItem
+            Group {
+                if hasAnyAgentNode {
+                    agentList
+                        .searchable(
+                            text: $agentSearch,
+                            placement: .navigationBarDrawer(displayMode: .automatic),
+                            prompt: "搜索会话"
+                        )
+                } else {
+                    ConnectView(embedded: true)
+                }
+            }
+            .background(AmbientBackground(tint: nil))
+            .navigationTitle("Relay")
+            .navigationBarTitleDisplayMode(hasAnyAgentNode ? .large : .inline)
+            .toolbar {
+                settingsToolbarItem
+                if store.isPaired {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             showQuota = true
@@ -221,6 +232,8 @@ struct SessionListView: View {
                         }
                         .accessibilityLabel("限额与积分")
                     }
+                }
+                if hasAnyAgentNode {
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
                             Section("快速新建") {
@@ -235,10 +248,12 @@ struct SessionListView: View {
                                     }
                                 }
                             }
-                            Button {
-                                showNewSwarm = true
-                            } label: {
-                                Label("新建蜂群协作…", systemImage: SwarmTheme.style.symbol)
+                            if store.isPaired {
+                                Button {
+                                    showNewSwarm = true
+                                } label: {
+                                    Label("新建蜂群协作…", systemImage: SwarmTheme.style.symbol)
+                                }
                             }
                             Button {
                                 showNewSession = true
@@ -251,63 +266,103 @@ struct SessionListView: View {
                         .accessibilityLabel("新建会话")
                     }
                 }
-                .navigationDestination(for: String.self) { sessionId in
-                    ChatView(sessionId: sessionId)
-                        .toolbar(.hidden, for: .tabBar)
-                }
+            }
+            .navigationDestination(for: String.self) { sessionId in
+                ChatView(sessionId: sessionId)
+                    .toolbar(.hidden, for: .tabBar)
+            }
         }
     }
 
     private var tavernTab: some View {
         NavigationStack(path: $tavernPath) {
-            TavernCharacterListView(search: tavernSearch, header: { statusHeader }) { characterId in
-                openTavern(characterId: characterId)
+            Group {
+                if store.isPaired {
+                    TavernCharacterListView(search: tavernSearch, header: { statusHeader }) { characterId in
+                        openTavern(characterId: characterId)
+                    }
+                    .searchable(
+                        text: $tavernSearch,
+                        placement: .navigationBarDrawer(displayMode: .automatic),
+                        prompt: "搜索角色"
+                    )
+                } else {
+                    ServerPairingRequiredView(
+                        title: "连接主服务端以使用酒馆",
+                        subtitle: "酒馆桥接运行在你的自托管 Relay 服务端上；游戏与搜索模块无需配对即可直接使用。",
+                        symbol: "book.pages.fill",
+                        tint: TavernTheme.tint
+                    ) {
+                        showConnectServer = true
+                    }
+                }
             }
             .background(AmbientBackground(tint: TavernTheme.glow))
             .navigationTitle("酒馆")
             .navigationBarTitleDisplayMode(.large)
-            .searchable(
-                text: $tavernSearch,
-                placement: .navigationBarDrawer(displayMode: .automatic),
-                prompt: "搜索角色"
-            )
             .toolbar {
                 settingsToolbarItem
-                ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
-                        Button {
-                            Task { await store.reloadTavern() }
-                        } label: {
-                            Label("同步原版配置", systemImage: "arrow.triangle.2.circlepath")
-                        }
-                        .disabled(store.isReloadingTavern)
+                if store.isPaired {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Menu {
+                            Button {
+                                Task { await store.reloadTavern() }
+                            } label: {
+                                Label("同步原版配置", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            .disabled(store.isReloadingTavern)
 
-                        if let publicURL = store.tavernStatus?.publicURL {
-                            Link(destination: publicURL) {
-                                Label("在浏览器打开原版网页", systemImage: "safari")
+                            if let publicURL = store.tavernStatus?.publicURL {
+                                Link(destination: publicURL) {
+                                    Label("在浏览器打开原版网页", systemImage: "safari")
+                                }
+                            }
+
+                            Divider()
+
+                            Button {
+                                Task { await store.loadTavernOverview() }
+                            } label: {
+                                Label("刷新角色列表", systemImage: "arrow.clockwise")
+                            }
+                        } label: {
+                            if store.isReloadingTavern {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "ellipsis.circle")
                             }
                         }
-
-                        Divider()
-
-                        Button {
-                            Task { await store.loadTavernOverview() }
-                        } label: {
-                            Label("刷新角色列表", systemImage: "arrow.clockwise")
-                        }
-                    } label: {
-                        if store.isReloadingTavern {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Image(systemName: "ellipsis.circle")
-                        }
+                        .accessibilityLabel("酒馆菜单")
                     }
-                    .accessibilityLabel("酒馆菜单")
                 }
             }
             .navigationDestination(for: TavernRoute.self) { route in
                 TavernChatView(characterId: route.characterId)
                     .toolbar(.hidden, for: .tabBar)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var tgTab: some View {
+        if store.isPaired {
+            TgRootView(showSettings: $showSettings)
+        } else {
+            NavigationStack {
+                ServerPairingRequiredView(
+                    title: "连接主服务端以使用 Telegram",
+                    subtitle: "Telegram 客户端通过自托管 Relay 服务端转发 MTProto 与稀疏流媒体加速。",
+                    symbol: "paperplane.fill",
+                    tint: TgTheme.tint
+                ) {
+                    showConnectServer = true
+                }
+                .background(AmbientBackground(tint: TgTheme.glow))
+                .navigationTitle("Telegram")
+                .navigationBarTitleDisplayMode(.large)
+                .toolbar {
+                    settingsToolbarItem
+                }
             }
         }
     }
@@ -339,11 +394,11 @@ struct SessionListView: View {
                     .listRowInsets(EdgeInsets(top: 0, leading: 20, bottom: 6, trailing: 20))
             }
 
-            if store.topLevelSessions.isEmpty && store.hasBootstrapped {
+            if store.topLevelSessions.isEmpty && (store.hasBootstrapped || !store.isPaired) {
                 emptyState
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
-            } else if !store.hasBootstrapped {
+            } else if store.isPaired && !store.hasBootstrapped && store.topLevelSessions.isEmpty {
                 HStack {
                     Spacer()
                     ProgressView()
@@ -400,7 +455,8 @@ struct SessionListView: View {
                 filterChip("全部", filter: .all, tint: Palette.textPrimary)
                 ForEach(store.agents) { agent in
                     let style = store.style(for: agent.id)
-                    filterChip(agent.name, systemImage: style.symbol, filter: .agent(agent.id), tint: style.tint)
+                    let label = store.isLocalAgent(agent.id) ? "\(agent.name)·电脑" : agent.name
+                    filterChip(label, systemImage: style.symbol, filter: .agent(agent.id), tint: style.tint)
                 }
                 if hasSwarms {
                     filterChip("蜂群", systemImage: SwarmTheme.style.symbol, filter: .swarm, tint: SwarmTheme.style.tint)
@@ -500,16 +556,35 @@ struct SessionListView: View {
 
     private var statusHeader: some View {
         HStack(spacing: 8) {
-            Circle()
-                .fill(statusColor)
-                .frame(width: 7, height: 7)
-                .shadow(color: statusColor.opacity(0.7), radius: 3)
-            Text(statusText)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundStyle(Palette.textSecondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .contentTransition(.opacity)
+            if store.isPaired {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 7, height: 7)
+                    .shadow(color: statusColor.opacity(0.7), radius: 3)
+                Text(statusText)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(store.socketState == .authFailed ? Palette.danger : Palette.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .contentTransition(.opacity)
+            } else {
+                Button {
+                    Haptics.tap(.soft)
+                    showConnectServer = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "link.badge.plus")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("连接主服务端")
+                    }
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color(hex: 0x6E73F0))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(Color(hex: 0x6E73F0).opacity(0.12)))
+                }
+                .buttonStyle(.pressable)
+            }
             Spacer()
             if store.homeSection == .agent {
                 if store.isLocalNodeConfigured {
@@ -526,9 +601,9 @@ struct SessionListView: View {
                             Image(systemName: "desktopcomputer")
                                 .font(.system(size: 10.5, weight: .semibold))
                             Circle()
-                                .fill(online ? Palette.success : Palette.textTertiary)
+                                .fill(online ? Palette.success : (store.localSocketState == .authFailed ? Palette.danger : Palette.textTertiary))
                                 .frame(width: 5.5, height: 5.5)
-                            Text(online ? "电脑在线" : "电脑离线")
+                            Text(online ? "电脑在线" : (store.localSocketState == .authFailed ? "鉴权失效" : "电脑离线"))
                         }
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(online ? Palette.textPrimary : Palette.textTertiary)
@@ -549,29 +624,31 @@ struct SessionListView: View {
                         .padding(.vertical, 4)
                         .background(Capsule().fill(Palette.fieldFill))
                 }
-                Button {
-                    showQuota = true
-                    Haptics.tap(.soft)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "gauge.with.dots.needle.bottom.50percent")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text(quotaChipText)
-                            .monospacedDigit()
-                            .contentTransition(.numericText())
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(Palette.textTertiary)
+                if store.isPaired {
+                    Button {
+                        showQuota = true
+                        Haptics.tap(.soft)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "gauge.with.dots.needle.bottom.50percent")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text(quotaChipText)
+                                .monospacedDigit()
+                                .contentTransition(.numericText())
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundStyle(Palette.textTertiary)
+                        }
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Palette.textSecondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Palette.fieldFill))
+                        .overlay(Capsule().stroke(Palette.hairline, lineWidth: 0.5))
                     }
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Palette.textSecondary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(Palette.fieldFill))
-                    .overlay(Capsule().stroke(Palette.hairline, lineWidth: 0.5))
+                    .buttonStyle(.pressable)
+                    .accessibilityLabel("限额与积分")
                 }
-                .buttonStyle(.pressable)
-                .accessibilityLabel("限额与积分")
             } else if store.isTavernGenerating {
                 HStack(spacing: 4) {
                     PulseDot(color: TavernTheme.tint, size: 5)
@@ -605,7 +682,7 @@ struct SessionListView: View {
         switch store.socketState {
         case .connected: return Palette.success
         case .connecting: return Palette.warning
-        case .disconnected, .idle: return Palette.danger
+        case .disconnected, .idle, .authFailed: return Palette.danger
         }
     }
 
@@ -614,6 +691,7 @@ struct SessionListView: View {
         case .connected: return "已连接 · \(store.serverHost)"
         case .connecting: return "正在连接 · \(store.serverHost)"
         case .disconnected: return "连接中断，正在重试…"
+        case .authFailed: return "鉴权失效，请重新连接"
         case .idle: return "未连接"
         }
     }
@@ -666,37 +744,36 @@ struct SessionListView: View {
         }
     }
 
-    /// Safely navigates to `targetId` without pushing duplicates onto the stack.
+    /// Strongly-typed navigation stack update: deduplicates and swaps sibling swarm workers cleanly.
     private func openSession(_ targetId: String) {
-        if agentPath.count == sessionTrail.count {
-            if sessionTrail.last == targetId { return }
-            if let existingIndex = sessionTrail.firstIndex(of: targetId) {
-                let drop = sessionTrail.count - 1 - existingIndex
-                if drop > 0 {
-                    agentPath.removeLast(drop)
-                    sessionTrail.removeLast(drop)
-                }
-                return
+        if agentPath.last == targetId { return }
+        if let existingIndex = agentPath.firstIndex(of: targetId) {
+            let drop = agentPath.count - 1 - existingIndex
+            if drop > 0 {
+                agentPath.removeLast(drop)
             }
-            if sessionTrail.count >= 2,
-               let topId = sessionTrail.last,
-               let topSwarm = store.swarm(forSessionId: topId),
-               let targetSwarm = store.swarm(forSessionId: targetId),
-               topSwarm.id == targetSwarm.id,
-               topId != topSwarm.coordinatorSessionId {
-                agentPath.removeLast(1)
-                sessionTrail.removeLast(1)
-                agentPath.append(targetId)
-                sessionTrail.append(targetId)
-                return
-            }
+            return
+        }
+        if agentPath.count >= 2,
+           let topId = agentPath.last,
+           let topSwarm = store.swarm(forSessionId: topId),
+           let targetSwarm = store.swarm(forSessionId: targetId),
+           topSwarm.id == targetSwarm.id,
+           topId != topSwarm.coordinatorSessionId {
+            agentPath[agentPath.count - 1] = targetId
+            return
         }
         agentPath.append(targetId)
-        sessionTrail.append(targetId)
     }
 
     private func openTavern(characterId: Int) {
-        tavernPath.append(TavernRoute(characterId: characterId))
+        let route = TavernRoute(characterId: characterId)
+        if tavernPath.last == route { return }
+        if tavernPath.isEmpty {
+            tavernPath.append(route)
+        } else {
+            tavernPath = [route]
+        }
     }
 }
 
@@ -708,7 +785,7 @@ struct SessionRow: View {
 
     var body: some View {
         let style = store.style(for: session.agentId)
-        let agentName = store.agent(for: session.agentId)?.name ?? session.agentId
+        let agentName = store.agent(for: session.agentId)?.name ?? store.rawAgentId(for: session.agentId)
         let swarm = session.isSwarmCoordinator ? store.swarm(forSessionId: session.id) : nil
         let isRunning = session.isRunning || (swarm?.isAnyRunning ?? false)
 

@@ -69,7 +69,7 @@ final class MermaidAssetSchemeHandler: NSObject, WKURLSchemeHandler {
             "Content-Type": "application/javascript; charset=utf-8",
             "Content-Length": "\(data.count)",
             "Cache-Control": "public, max-age=86400",
-            "Access-Control-Allow-Origin": "*",
+            "X-Content-Type-Options": "nosniff",
         ]
         let response: URLResponse = HTTPURLResponse(
             url: requestURL,
@@ -457,6 +457,7 @@ private struct MermaidWebViewRepresentable: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.setURLSchemeHandler(context.coordinator.schemeHandler, forURLScheme: "relay-mermaid")
 
@@ -587,6 +588,7 @@ private struct MermaidWebViewRepresentable: UIViewRepresentable {
         <html>
         <head>
         <meta charset="utf-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' relay-mermaid:; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';">
         <meta name="viewport" content="\(viewport)">
         <style>
           html, body {
@@ -751,10 +753,18 @@ private struct MermaidWebViewRepresentable: UIViewRepresentable {
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction
         ) async -> WKNavigationActionPolicy {
-            if navigationAction.navigationType == .linkActivated {
+            guard navigationAction.targetFrame?.isMainFrame == true,
+                  navigationAction.navigationType == .other else {
                 return .cancel
             }
-            return .allow
+            guard let url = navigationAction.request.url else {
+                return .allow
+            }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "relay-mermaid" || url.absoluteString.lowercased() == "about:blank" {
+                return .allow
+            }
+            return .cancel
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

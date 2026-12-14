@@ -136,11 +136,12 @@ struct LightboxView: View {
         .environment(\.colorScheme, .dark)
         .statusBarHidden(!chromeVisible)
         .task(id: attachment.id) {
-            if let cached = AttachmentImageCache.shared.cached(attachment.id) {
+            let resolvedAPI = sessionId.flatMap({ store.api(forSession: $0) }) ?? store.api
+            if let cached = AttachmentImageCache.shared.cached(attachment.id, scopeKey: resolvedAPI?.cacheScopeKey) {
                 image = cached
                 return
             }
-            guard let api = sessionId.flatMap({ store.api(forSession: $0) }) ?? store.api else { return }
+            guard let api = resolvedAPI else { return }
             let loaded = await AttachmentImageCache.shared.image(for: attachment.id, api: api)
             withAnimation(.easeOut(duration: 0.25)) { image = loaded }
         }

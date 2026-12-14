@@ -1,59 +1,145 @@
 import Foundation
 
 /// Downloads and materializes non-image attachments to local temporary files for `QuickLook` preview.
+/// Performs all filesystem checks/writes off `@MainActor`, scopes previews per server, and enforces a 100 MB LRU cap.
 @MainActor
 final class AttachmentFileCache {
     static let shared = AttachmentFileCache()
 
+    private static let previewByteLimit: Int64 = 100 * 1024 * 1024
+    private static let previewMaxAgeSeconds: TimeInterval = 7 * 24 * 3600
+
     private var inflight: [String: Task<URL, Error>] = [:]
+    private var generation: UInt64 = 0
 
     private init() {}
 
     func localPreviewURL(for attachment: Attachment, api: RelayAPI) async throws -> URL {
-        let previewRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("RelayPreviews", isDirectory: true)
-            .appendingPathComponent(safeComponent(attachment.id), isDirectory: true)
-        let safeFilename = Self.sanitizedFilename(attachment.filename, mimeType: attachment.mimeType)
-        let targetURL = previewRoot.appendingPathComponent(safeFilename)
-
-        if FileManager.default.fileExists(atPath: targetURL.path) {
-            return targetURL
-        }
-        if let running = inflight[attachment.id] {
+        let scope = api.cacheScopeKey
+        let flightKey = "\(scope)|\(attachment.id)"
+        if let running = inflight[flightKey] {
             return try await running.value
         }
 
+        let capturedGen = generation
+        let diskServerKey = RelayDiskCache.serverKey(for: api.baseURL.absoluteString)
+        let safeId = Self.safeComponent(attachment.id)
+        let safeFilename = Self.sanitizedFilename(attachment.filename, mimeType: attachment.mimeType)
+        let previewRoot = Self.previewRootDirectory()
+        let itemDir = previewRoot
+            .appendingPathComponent(scope, isDirectory: true)
+            .appendingPathComponent(safeId, isDirectory: true)
+        let targetURL = itemDir.appendingPathComponent(safeFilename)
+
         let task = Task.detached(priority: .userInitiated) { () async throws -> URL in
-            let diskKey = "att:\(attachment.id)"
+            try Task.checkCancellation()
+            let fm = FileManager.default
+            if fm.fileExists(atPath: targetURL.path) {
+                try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: targetURL.path)
+                return targetURL
+            }
+
+            let diskGen = await RelayDiskCache.shared.currentGeneration()
+            let diskKey = "att:\(scope):\(attachment.id)"
             let data: Data
-            if let disk = await RelayDiskCache.shared.loadAsset(key: diskKey) {
+            if let disk = await RelayDiskCache.shared.loadAsset(key: diskKey, serverKey: diskServerKey) {
                 data = disk.data
             } else {
+                try Task.checkCancellation()
                 data = try await api.uploadData(id: attachment.id)
-                await RelayDiskCache.shared.saveAsset(key: diskKey, data: data, mimeType: attachment.mimeType)
+                try Task.checkCancellation()
+                await RelayDiskCache.shared.saveAsset(
+                    key: diskKey,
+                    data: data,
+                    mimeType: attachment.mimeType,
+                    serverKey: diskServerKey,
+                    expectedGeneration: diskGen
+                )
             }
-            try FileManager.default.createDirectory(at: previewRoot, withIntermediateDirectories: true)
+
+            try Task.checkCancellation()
+            try fm.createDirectory(at: itemDir, withIntermediateDirectories: true)
             try data.write(to: targetURL, options: [.atomic])
+            Self.prunePreviewsIfNeeded(root: previewRoot)
             return targetURL
         }
-        inflight[attachment.id] = task
+
+        inflight[flightKey] = task
         defer {
-            if inflight[attachment.id] == task {
-                inflight[attachment.id] = nil
+            if inflight[flightKey] == task {
+                inflight[flightKey] = nil
             }
         }
-        return try await task.value
+        let resultURL = try await task.value
+        if generation != capturedGen {
+            // `clear()` raced with this preview download; remove the freshly written file.
+            Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: itemDir)
+            }
+            throw CancellationError()
+        }
+        return resultURL
     }
 
     func clear() {
-        for (_, task) in inflight { task.cancel() }
+        generation &+= 1
+        let tasks = Array(inflight.values)
         inflight.removeAll()
-        let previewRoot = FileManager.default.temporaryDirectory
-            .appendingPathComponent("RelayPreviews", isDirectory: true)
-        try? FileManager.default.removeItem(at: previewRoot)
+        for task in tasks { task.cancel() }
+        let root = Self.previewRootDirectory()
+        Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: root)
+        }
     }
 
-    private func safeComponent(_ raw: String) -> String {
+    private nonisolated static func previewRootDirectory() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("RelayPreviews", isDirectory: true)
+    }
+
+    private nonisolated static func prunePreviewsIfNeeded(root: URL) {
+        struct Entry {
+            let url: URL
+            let size: Int64
+            let mtime: Date
+        }
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        let cutoff = Date().addingTimeInterval(-previewMaxAgeSeconds)
+        var entries: [Entry] = []
+        var total: Int64 = 0
+
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey]),
+                  vals.isRegularFile == true else { continue }
+            let size = Int64(vals.fileSize ?? 0)
+            let mtime = vals.contentModificationDate ?? .distantPast
+            if mtime < cutoff {
+                try? fm.removeItem(at: fileURL)
+                continue
+            }
+            total += size
+            entries.append(Entry(url: fileURL, size: size, mtime: mtime))
+        }
+
+        guard total > previewByteLimit else { return }
+        let target = Int64(Double(previewByteLimit) * 0.75)
+        entries.sort { $0.mtime < $1.mtime }
+        for entry in entries {
+            guard total > target else { break }
+            try? fm.removeItem(at: entry.url)
+            total -= entry.size
+        }
+    }
+
+    private nonisolated static func safeComponent(_ raw: String) -> String {
         let cleaned = raw.unicodeScalars.map { CharacterSet.alphanumerics.contains($0) || $0 == "-" ? Character($0) : "_" }
         let s = String(cleaned)
         return s.isEmpty ? "file" : s
@@ -63,6 +149,8 @@ final class AttachmentFileCache {
         let base = (raw as NSString).lastPathComponent
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "_")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if !base.isEmpty {
             return base

@@ -93,7 +93,7 @@ final class TavernStateMergerTests: XCTestCase {
           "enabled": true,
           "ready": true,
           "needsLogin": false,
-          "publicUrl": "https://st.apps.makima.sbs",
+          "publicUrl": "https://st.example.com",
           "currentCharacterId": 1,
           "isGenerating": true,
           "generatingCharacterIds": [0, 2]
@@ -174,9 +174,9 @@ final class TavernStateMergerTests: XCTestCase {
     }
 
     func testRelayFormatHandlesWindowsAndPosixPaths() {
-        XCTAssertEqual(RelayFormat.lastPathComponent("C:\\Users\\19195\\Desktop"), "Desktop")
+        XCTAssertEqual(RelayFormat.lastPathComponent("C:\\Users\\dev\\Desktop"), "Desktop")
         XCTAssertEqual(RelayFormat.lastPathComponent("/home/ubuntu/relay"), "relay")
-        XCTAssertEqual(RelayFormat.shortPath("C:\\Users\\19195\\Desktop\\project"), "…\\Desktop\\project")
+        XCTAssertEqual(RelayFormat.shortPath("C:\\Users\\dev\\Desktop\\project"), "…\\Desktop\\project")
         XCTAssertEqual(RelayFormat.shortPath("/home/ubuntu/work/relay"), "…/work/relay")
     }
 
@@ -184,7 +184,7 @@ final class TavernStateMergerTests: XCTestCase {
     func testAppStoreMergesAndRoutesPrimaryAndLocalSessionsWithoutCrossOverwrite() {
         let store = AppStore()
         store.primaryAgents = [AgentInfo(id: "agy", name: "Antigravity")]
-        store.localAgents = [AgentInfo(id: "dsh", name: "DeepSeek Harness", accent: "amber")]
+        store.localAgents = [AgentInfo(id: "local-pc", name: "Local Agent", accent: "amber")]
 
         let primarySess = SessionSummary(
             id: "p-1",
@@ -195,24 +195,24 @@ final class TavernStateMergerTests: XCTestCase {
         )
         let localSess = SessionSummary(
             id: "l-1",
-            agentId: "dsh",
-            title: "PC DSH Task",
-            cwd: "C:\\Users\\19195\\Desktop",
+            agentId: "local-pc",
+            title: "PC Local Task",
+            cwd: "C:\\Users\\dev\\Desktop",
             updatedAt: 200
         )
         store.upsertSession(primarySess, isLocal: false)
         store.upsertSession(localSess, isLocal: true)
 
-        XCTAssertEqual(store.agents.map(\.id), ["agy", "dsh"])
+        XCTAssertEqual(store.agents.map(\.id), ["agy", "local-pc"])
         XCTAssertEqual(store.sessions.map(\.id), ["l-1", "p-1"])
-        XCTAssertTrue(store.isLocalAgent("dsh"))
+        XCTAssertTrue(store.isLocalAgent("local-pc"))
         XCTAssertFalse(store.isLocalAgent("agy"))
         XCTAssertTrue(store.isLocalSession("l-1"))
         XCTAssertFalse(store.isLocalSession("p-1"))
 
         // Local WebSocket session_created routes to localSessions cleanly
         let wsCreated = """
-        {"type":"session_created","sessionId":"l-2","payload":{"session":{"id":"l-2","agentId":"dsh","title":"New PC Chat","cwd":"C:\\\\Users\\\\19195\\\\Desktop","updatedAt":300}}}
+        {"type":"session_created","sessionId":"l-2","payload":{"session":{"id":"l-2","agentId":"local-pc","title":"New PC Chat","cwd":"C:\\\\Users\\\\dev\\\\Desktop","updatedAt":300}}}
         """
         store.handleSocketData(Data(wsCreated.utf8), isLocal: true)
         XCTAssertTrue(store.isLocalSession("l-2"))
@@ -221,5 +221,42 @@ final class TavernStateMergerTests: XCTestCase {
         // Disconnecting primary does not strip local node data
         store.signOut()
         XCTAssertTrue(store.isLocalSession("l-1"))
+    }
+
+    @MainActor
+    func testTavernFinalizedIgnoresStaleChatFileAndMultiCharErrorsDoNotLoopNotify() {
+        let store = AppStore()
+        store.resetTavernState()
+
+        let current = makeState(
+            charId: 5,
+            chatFile: "ChapterTwo.jsonl",
+            messages: [TavernMessage(mesId: 0, name: "Seraphina", rawText: "第二章开场", renderedHash: "c2")]
+        )
+        store.applyTavernState(current, expectedCharacterId: 5, persist: false)
+
+        // Late finalized event belonging to ChapterOne must NOT overwrite ChapterTwo
+        let staleFinalized = """
+        {"type":"tavern_message_finalized","payload":{"characterId":5,"chatFile":"ChapterOne.jsonl","isGenerating":false,"message":{"mesId":0,"name":"Seraphina","rawText":"第一章旧终态","renderedHash":"c1","isStreaming":false}}}
+        """
+        store.handleSocketData(Data(staleFinalized.utf8), isLocal: false)
+        XCTAssertEqual(store.tavernState(for: 5)?.messages.first?.rawText, "第二章开场")
+
+        // Multiple characters failing simultaneously should record each error ID once without repeating
+        let errA = TavernGenerationError(id: "err-a", characterId: 1, characterName: "Alice", kind: "rate_limit", message: "429 A")
+        let errB = TavernGenerationError(id: "err-b", characterId: 2, characterName: "Bob", kind: "server", message: "500 B")
+        let status = TavernStatus(
+            enabled: true,
+            ready: true,
+            generationErrorsByCharacter: ["1": errA, "2": errB]
+        )
+        store.syncTavernStatus(status, notifyErrors: true)
+        XCTAssertTrue(store.notifiedTavernErrorIds.contains("err-a"))
+        XCTAssertTrue(store.notifiedTavernErrorIds.contains("err-b"))
+        let countAfterFirst = store.notifiedTavernErrorIds.count
+
+        // Re-receiving the same multi-character error status must not duplicate entries or re-trigger
+        store.syncTavernStatus(status, notifyErrors: true)
+        XCTAssertEqual(store.notifiedTavernErrorIds.count, countAfterFirst)
     }
 }

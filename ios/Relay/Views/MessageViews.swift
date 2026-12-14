@@ -842,11 +842,12 @@ private struct AssistantNaturalImageView: View {
             }
         }
         .task(id: attachmentId) {
-            if let hit = AttachmentImageCache.shared.cached(attachmentId) {
+            let resolvedAPI = sessionId.flatMap({ store.api(forSession: $0) }) ?? store.api
+            if let hit = AttachmentImageCache.shared.cached(attachmentId, scopeKey: resolvedAPI?.cacheScopeKey) {
                 image = hit
                 return
             }
-            guard let api = sessionId.flatMap({ store.api(forSession: $0) }) ?? store.api else {
+            guard let api = resolvedAPI else {
                 failed = true
                 return
             }

@@ -99,7 +99,42 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
-// MARK: - Native SwiftUI HTML / iframe card for SillyTavern blocks
+// MARK: - Pending user-confirmed bridge action
+
+private enum PendingCardBridgeAction: Identifiable, Equatable {
+    case slash(String)
+    case send(String)
+
+    var id: String {
+        switch self {
+        case .slash(let cmd): return "slash|\(cmd)"
+        case .send(let text): return "send|\(text)"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .slash: return "允许卡片执行酒馆指令？"
+        case .send: return "允许卡片发送消息？"
+        }
+    }
+
+    var confirmButtonTitle: String {
+        switch self {
+        case .slash: return "执行指令"
+        case .send: return "发送消息"
+        }
+    }
+
+    var previewText: String {
+        switch self {
+        case .slash(let cmd): return String(cmd.prefix(240))
+        case .send(let text): return String(text.prefix(240))
+        }
+    }
+}
+
+// MARK: - Sandboxed SwiftUI HTML / iframe card for SillyTavern blocks
 
 struct TavernHTMLCardView: View {
     let blockId: String
@@ -117,6 +152,7 @@ struct TavernHTMLCardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
     @State private var measuredHeight: CGFloat
+    @State private var pendingAction: PendingCardBridgeAction? = nil
 
     init(
         blockId: String,
@@ -186,8 +222,12 @@ struct TavernHTMLCardView: View {
                             measuredHeight = clamped
                         }
                     },
-                    onSlash: onSlash,
-                    onSend: onSend,
+                    onSlashRequest: { cmd in
+                        pendingAction = .slash(cmd)
+                    },
+                    onSendRequest: { text in
+                        pendingAction = .send(text)
+                    },
                     onFillDraft: onFillDraft
                 )
                 .frame(maxWidth: .infinity)
@@ -205,10 +245,73 @@ struct TavernHTMLCardView: View {
         .onChange(of: cacheKey) { _, _ in
             measuredHeight = initialHeight
         }
+        .alert(
+            pendingAction?.title ?? "",
+            isPresented: Binding(
+                get: { pendingAction != nil },
+                set: { if !$0 { pendingAction = nil } }
+            ),
+            presenting: pendingAction
+        ) { action in
+            Button(action.confirmButtonTitle) {
+                pendingAction = nil
+                switch action {
+                case .slash(let cmd):
+                    onSlash(cmd)
+                case .send(let text):
+                    onSend(text)
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingAction = nil
+            }
+        } message: { action in
+            Text(action.previewText)
+        }
     }
 }
 
-// MARK: - UIViewRepresentable WKWebView wrapper
+// MARK: - Sandboxed UIViewRepresentable WKWebView wrapper
+
+enum TavernHTMLSandboxPolicy {
+    /// Strict Content Security Policy: restricts assets/network exclusively to same-origin `relay-st:`
+    /// and inline style/script blocks; blocks all external `connect-src`, `img-src`, `script-src`, frames & forms.
+    static let cspContent =
+        "default-src 'none'; script-src 'unsafe-inline' relay-st:; style-src 'unsafe-inline' relay-st:; img-src relay-st: data: blob:; font-src relay-st: data:; media-src relay-st: data: blob:; connect-src relay-st:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';"
+
+    /// Whitelist navigation policy evaluator (extracted for deterministic unit testing).
+    static func navigationDecision(
+        url: URL?,
+        isMainFrame: Bool,
+        isLinkActivated: Bool
+    ) -> (allowInWebView: Bool, openExternally: URL?) {
+        if isLinkActivated,
+           let url,
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return (false, url)
+        }
+        guard isMainFrame, !isLinkActivated else {
+            return (false, nil)
+        }
+        guard let url else {
+            return (true, nil)
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "relay-st" || url.absoluteString.lowercased() == "about:blank" {
+            return (true, nil)
+        }
+        return (false, nil)
+    }
+
+    /// Strips untrusted `<meta http-equiv="refresh">` or conflicting CSP meta tags from card HTML.
+    static func stripUnsafeMetaTags(from html: String) -> String {
+        let pattern = #/<meta[^>]+http-equiv\s*=\s*["']?\s*(?:refresh|content-security-policy)\s*["']?[^>]*>/#.ignoresCase()
+        var output = html
+        output.replace(pattern, with: "")
+        return output
+    }
+}
 
 private struct TavernWebViewRepresentable: UIViewRepresentable {
     let api: RelayAPI
@@ -219,8 +322,8 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
     let isDark: Bool
     let openURL: OpenURLAction
     var onHeightChange: (CGFloat) -> Void
-    var onSlash: (String) -> Void
-    var onSend: (String) -> Void
+    var onSlashRequest: (String) -> Void
+    var onSendRequest: (String) -> Void
     var onFillDraft: (String) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -228,14 +331,16 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
             api: api,
             openURL: openURL,
             onHeightChange: onHeightChange,
-            onSlash: onSlash,
-            onSend: onSend,
+            onSlashRequest: onSlashRequest,
+            onSendRequest: onSendRequest,
             onFillDraft: onFillDraft
         )
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        // Ephemeral non-persistent data store isolates every card's cookies/storage/cache.
+        config.websiteDataStore = .nonPersistent()
         config.allowsInlineMediaPlayback = true
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.setURLSchemeHandler(context.coordinator.schemeHandler, forURLScheme: "relay-st")
@@ -257,17 +362,19 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
         webView.scrollView.showsHorizontalScrollIndicator = false
         webView.scrollView.contentInsetAdjustmentBehavior = .never
 
-        loadDocumentIfNeeded(into: webView, coordinator: context.coordinator)
+        syncDocumentAndVariables(into: webView, coordinator: context.coordinator)
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
+        // Keep the scheme handler's API token/baseURL live across reconnects and token refreshes.
+        context.coordinator.schemeHandler.updateAPI(api)
         context.coordinator.openURL = openURL
         context.coordinator.onHeightChange = onHeightChange
-        context.coordinator.onSlash = onSlash
-        context.coordinator.onSend = onSend
+        context.coordinator.onSlashRequest = onSlashRequest
+        context.coordinator.onSendRequest = onSendRequest
         context.coordinator.onFillDraft = onFillDraft
-        loadDocumentIfNeeded(into: webView, coordinator: context.coordinator)
+        syncDocumentAndVariables(into: webView, coordinator: context.coordinator)
     }
 
     static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
@@ -281,23 +388,35 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
         webView.loadHTMLString("", baseURL: nil)
     }
 
-    private func loadDocumentIfNeeded(into webView: WKWebView, coordinator: Coordinator) {
-        let signature = "\(renderedHash)|\(isDark ? 1 : 0)|\(html.hashValue)|\(variablesJSON.hashValue)|\(mvuDataJSON.hashValue)"
-        guard coordinator.lastSignature != signature else { return }
-        coordinator.lastSignature = signature
-        let document = Self.composeDocument(
-            html: html,
-            variablesJSON: variablesJSON,
-            mvuDataJSON: mvuDataJSON,
-            isDark: isDark
-        )
-        let baseURL = URL(string: "relay-st://asset/")
-        coordinator.lastLoadedDocument = document
-        coordinator.lastBaseURL = baseURL
-        webView.loadHTMLString(document, baseURL: baseURL)
+    /// Reloads the full HTML document ONLY when card HTML, renderedHash, theme, or per-message MVU changes.
+    /// Global `variablesJSON` updates are pushed incrementally via JavaScript so historical cards never reload.
+    private func syncDocumentAndVariables(into webView: WKWebView, coordinator: Coordinator) {
+        let docSignature = "\(renderedHash)|\(isDark ? 1 : 0)|\(html.utf8.count)|\(html.hashValue)|\(mvuDataJSON.utf8.count)|\(mvuDataJSON.hashValue)"
+        if coordinator.lastDocumentSignature != docSignature {
+            coordinator.lastDocumentSignature = docSignature
+            coordinator.lastVariablesJSON = variablesJSON
+            coordinator.isDocumentLoaded = false
+            coordinator.pendingVariablesUpdate = nil
+            let document = Self.composeDocument(
+                html: html,
+                variablesJSON: variablesJSON,
+                mvuDataJSON: mvuDataJSON,
+                isDark: isDark
+            )
+            let baseURL = URL(string: "relay-st://asset/")
+            coordinator.lastLoadedDocument = document
+            coordinator.lastBaseURL = baseURL
+            webView.loadHTMLString(document, baseURL: baseURL)
+            return
+        }
+
+        if coordinator.lastVariablesJSON != variablesJSON {
+            coordinator.lastVariablesJSON = variablesJSON
+            coordinator.pushVariablesUpdate(variablesJSON, into: webView)
+        }
     }
 
-    // MARK: Document composition (ST CSS variables + Mvu/CatGodOracle/localStorage/parent shims + bidirectional resize)
+    // MARK: Document composition (CSP + ST CSS variables + shims + user-gesture bridge gate + resize)
 
     private static func composeDocument(
         html: String,
@@ -305,6 +424,7 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
         mvuDataJSON: String,
         isDark: Bool
     ) -> String {
+        let cleanedHTML = TavernHTMLSandboxPolicy.stripUnsafeMetaTags(from: html)
         let safeVars = sanitizeJSONForScript(variablesJSON)
         let safeMvu = sanitizeJSONForScript(mvuDataJSON)
         let themeName = isDark ? "dark" : "light"
@@ -341,6 +461,7 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
               """
 
         let headInjection = """
+        <meta http-equiv="Content-Security-Policy" content="\(TavernHTMLSandboxPolicy.cspContent)">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
         <style id="relay-st-theme">
         \(themeVars)
@@ -366,7 +487,33 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
           window.__RELAY_VARS__ = __vars;
           window.__RELAY_MVU__ = __mvu;
 
-          // Safe localStorage fallback for custom relay-st:// scheme (avoids SecurityError)
+          // Incremental variable update hook invoked by native without reloading the card document.
+          window.__RELAY_UPDATE_VARS__ = function(nextVars) {
+            if (nextVars && typeof nextVars === "object") {
+              __vars = nextVars;
+              window.__RELAY_VARS__ = nextVars;
+              try {
+                window.dispatchEvent(new CustomEvent("relay:variablesUpdated", { detail: nextVars }));
+              } catch (e) {}
+            }
+          };
+
+          // Track genuine trusted user gestures so page-load scripts cannot silently trigger slash/send bridges.
+          var __lastTrustedInteractionAt = 0;
+          function __markUserGesture(ev) {
+            if (ev && ev.isTrusted === true) {
+              __lastTrustedInteractionAt = Date.now();
+            }
+          }
+          document.addEventListener("pointerdown", __markUserGesture, true);
+          document.addEventListener("touchstart", __markUserGesture, true);
+          document.addEventListener("click", __markUserGesture, true);
+          document.addEventListener("keydown", __markUserGesture, true);
+          function __hasRecentUserGesture() {
+            return __lastTrustedInteractionAt > 0 && (Date.now() - __lastTrustedInteractionAt) <= 2500;
+          }
+
+          // Isolated in-memory storage shim for non-persistent relay-st:// cards.
           var __memMap = Object.create(null);
           __memMap["CatGod_Oracle_UI"] = JSON.stringify({ theme: __theme });
           var __memStorage = {
@@ -377,32 +524,18 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
             key: function(i) { var keys = Object.keys(__memMap); return i >= 0 && i < keys.length ? keys[i] : null; },
             get length() { return Object.keys(__memMap).length; }
           };
-          var __storageOk = false;
           try {
-            window.localStorage.setItem("__relay_ls_probe__", "1");
-            window.localStorage.removeItem("__relay_ls_probe__");
-            __storageOk = true;
-            try {
-              var existingUI = JSON.parse(window.localStorage.getItem("CatGod_Oracle_UI") || "{}");
-              existingUI.theme = __theme;
-              window.localStorage.setItem("CatGod_Oracle_UI", JSON.stringify(existingUI));
-            } catch (e2) {}
-          } catch (e) {
-            try {
-              Object.defineProperty(window, "localStorage", {
-                configurable: true,
-                get: function() { return __memStorage; }
-              });
-            } catch (e3) {}
-          }
-          if (!__storageOk) {
-            try {
-              Object.defineProperty(window, "sessionStorage", {
-                configurable: true,
-                get: function() { return __memStorage; }
-              });
-            } catch (e4) {}
-          }
+            Object.defineProperty(window, "localStorage", {
+              configurable: true,
+              get: function() { return __memStorage; }
+            });
+          } catch (e) {}
+          try {
+            Object.defineProperty(window, "sessionStorage", {
+              configurable: true,
+              get: function() { return __memStorage; }
+            });
+          } catch (e2) {}
 
           function deepClone(obj) {
             try { return JSON.parse(JSON.stringify(obj)); } catch (e) { return {}; }
@@ -439,7 +572,10 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
           function postSlash(cmd) {
             try {
               if (typeof cmd === "string" && cmd.trim().length > 0) {
-                window.webkit.messageHandlers.relaySlash.postMessage(cmd);
+                window.webkit.messageHandlers.relaySlash.postMessage({
+                  text: cmd,
+                  userActivated: __hasRecentUserGesture()
+                });
               }
             } catch (e) {}
             return Promise.resolve("");
@@ -447,15 +583,21 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
           function postSend(text) {
             try {
               if (typeof text === "string" && text.trim().length > 0) {
-                window.webkit.messageHandlers.relaySend.postMessage(text);
+                window.webkit.messageHandlers.relaySend.postMessage({
+                  text: text,
+                  userActivated: __hasRecentUserGesture()
+                });
               }
             } catch (e) {}
             return Promise.resolve();
           }
           function postFillDraft(text) {
             try {
-              if (typeof text === "string") {
-                window.webkit.messageHandlers.relayFillDraft.postMessage(text);
+              if (typeof text === "string" && __hasRecentUserGesture()) {
+                window.webkit.messageHandlers.relayFillDraft.postMessage({
+                  text: text,
+                  userActivated: true
+                });
               }
             } catch (e) {}
           }
@@ -485,11 +627,9 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
             version: "relay"
           });
 
-          // Persistent extensionSettings + SillyTavern context shims
           var __extensionSettings = {};
           var __fillDraftTimer = 0;
 
-          // Off-screen real DOM nodes for send_textarea & send_but so native prototype descriptors & events work
           var __taDesc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value");
           var __nativeTASetter = __taDesc && __taDesc.set;
           var __nativeTAGetter = __taDesc && __taDesc.get;
@@ -545,7 +685,6 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
             __triggerVirtualSend();
           });
 
-          // TavernHelper & SillyTavern context shims
           window.TavernHelper = Object.assign(window.TavernHelper || {}, {
             getVariables: function() { return cloneVars(); },
             getAllVariables: function() { return cloneVars(); },
@@ -586,7 +725,6 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
             return null;
           };
 
-          // Listen for explicit resizeIframe postMessage calls from status cards
           window.addEventListener("message", function(ev) {
             try {
               var d = ev && ev.data;
@@ -629,7 +767,6 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
             var scrollH = Math.ceil(body.scrollHeight || 0);
             var vpH = Math.ceil(window.innerHeight || 0);
             if (childH > 0) {
-              // Allow shrinking below viewport height when collapsible cards close, while growing cleanly on overflow.
               return scrollH > vpH + 2 ? Math.max(childH, scrollH) : childH;
             }
             return Math.max(scrollH, Math.ceil(docEl ? docEl.scrollHeight : 0));
@@ -682,9 +819,9 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
         </script>
         """
 
-        let lower = html.lowercased()
+        let lower = cleanedHTML.lowercased()
         if lower.contains("<html") || lower.contains("<!doctype") {
-            var doc = html
+            var doc = cleanedHTML
             if let headRange = doc.range(of: "<head>", options: .caseInsensitive) {
                 doc.insert(contentsOf: "\n" + headInjection + "\n", at: headRange.upperBound)
             } else if let htmlRange = doc.range(of: "<html[^>]*>", options: [.regularExpression, .caseInsensitive]) {
@@ -708,14 +845,14 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
         \(headInjection)
         </head>
         <body>
-        \(html)
+        \(cleanedHTML)
         \(tailInjection)
         </body>
         </html>
         """
     }
 
-    private static func sanitizeJSONForScript(_ raw: String) -> String {
+    static func sanitizeJSONForScript(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let candidate = trimmed.isEmpty ? "{}" : trimmed
         return candidate
@@ -731,28 +868,41 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
         let schemeHandler: TavernAssetSchemeHandler
         var openURL: OpenURLAction
         var onHeightChange: (CGFloat) -> Void
-        var onSlash: (String) -> Void
-        var onSend: (String) -> Void
+        var onSlashRequest: (String) -> Void
+        var onSendRequest: (String) -> Void
         var onFillDraft: (String) -> Void
-        var lastSignature: String = ""
+        var lastDocumentSignature: String = ""
+        var lastVariablesJSON: String = ""
         var lastLoadedDocument: String = ""
         var lastBaseURL: URL? = nil
+        var isDocumentLoaded: Bool = false
+        var pendingVariablesUpdate: String? = nil
         private var reloadTimestamps: [Date] = []
 
         init(
             api: RelayAPI,
             openURL: OpenURLAction,
             onHeightChange: @escaping (CGFloat) -> Void,
-            onSlash: @escaping (String) -> Void,
-            onSend: @escaping (String) -> Void,
+            onSlashRequest: @escaping (String) -> Void,
+            onSendRequest: @escaping (String) -> Void,
             onFillDraft: @escaping (String) -> Void
         ) {
             self.schemeHandler = TavernAssetSchemeHandler(api: api)
             self.openURL = openURL
             self.onHeightChange = onHeightChange
-            self.onSlash = onSlash
-            self.onSend = onSend
+            self.onSlashRequest = onSlashRequest
+            self.onSendRequest = onSendRequest
             self.onFillDraft = onFillDraft
+        }
+
+        func pushVariablesUpdate(_ variablesJSON: String, into webView: WKWebView) {
+            guard isDocumentLoaded else {
+                pendingVariablesUpdate = variablesJSON
+                return
+            }
+            let safe = TavernWebViewRepresentable.sanitizeJSONForScript(variablesJSON)
+            let script = "window.__RELAY_UPDATE_VARS__ && window.__RELAY_UPDATE_VARS__(\(safe));"
+            webView.evaluateJavaScript(script, completionHandler: nil)
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -765,25 +915,49 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
                     }
                 }
             case "relaySlash":
-                if let cmd = message.body as? String, !cmd.isEmpty {
-                    Task { @MainActor [weak self] in
-                        self?.onSlash(cmd)
-                    }
+                guard isDocumentLoaded,
+                      let payload = message.body as? [String: Any],
+                      (payload["userActivated"] as? Bool) == true,
+                      let cmd = payload["text"] as? String,
+                      !cmd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    // Reject silent page-load or non-user-initiated slash invocations.
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    self?.onSlashRequest(cmd)
                 }
             case "relaySend":
-                if let text = message.body as? String, !text.isEmpty {
-                    Task { @MainActor [weak self] in
-                        self?.onSend(text)
-                    }
+                guard isDocumentLoaded,
+                      let payload = message.body as? [String: Any],
+                      (payload["userActivated"] as? Bool) == true,
+                      let text = payload["text"] as? String,
+                      !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    // Reject silent page-load or non-user-initiated message sends.
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    self?.onSendRequest(text)
                 }
             case "relayFillDraft":
-                if let text = message.body as? String {
-                    Task { @MainActor [weak self] in
-                        self?.onFillDraft(text)
-                    }
+                guard isDocumentLoaded,
+                      let payload = message.body as? [String: Any],
+                      (payload["userActivated"] as? Bool) == true,
+                      let text = payload["text"] as? String else {
+                    return
+                }
+                Task { @MainActor [weak self] in
+                    self?.onFillDraft(text)
                 }
             default:
                 break
+            }
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            isDocumentLoaded = true
+            if let queued = pendingVariablesUpdate {
+                pendingVariablesUpdate = nil
+                pushVariablesUpdate(queued, into: webView)
             }
         }
 
@@ -791,14 +965,15 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
             _ webView: WKWebView,
             decidePolicyFor navigationAction: WKNavigationAction
         ) async -> WKNavigationActionPolicy {
-            if navigationAction.navigationType == .linkActivated,
-               let url = navigationAction.request.url,
-               let scheme = url.scheme?.lowercased(),
-               scheme == "http" || scheme == "https" {
-                openURL(url)
-                return .cancel
+            let decision = TavernHTMLSandboxPolicy.navigationDecision(
+                url: navigationAction.request.url,
+                isMainFrame: navigationAction.targetFrame?.isMainFrame ?? false,
+                isLinkActivated: navigationAction.navigationType == .linkActivated
+            )
+            if let external = decision.openExternally {
+                openURL(external)
             }
-            return .allow
+            return decision.allowInWebView ? .allow : .cancel
         }
 
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
@@ -807,6 +982,7 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
             reloadTimestamps.removeAll { now.timeIntervalSince($0) > 30 }
             guard reloadTimestamps.count < 3 else { return }
             reloadTimestamps.append(now)
+            isDocumentLoaded = false
             webView.loadHTMLString(lastLoadedDocument, baseURL: lastBaseURL)
         }
     }

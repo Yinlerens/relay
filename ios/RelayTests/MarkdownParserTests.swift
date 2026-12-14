@@ -102,7 +102,7 @@ final class MarkdownParserTests: XCTestCase {
             subgraph Apps["业务应用层 (127.0.0.1 内网回环)"]
                 RELAY["Relay Control Plane (:18660)"]
             end
-            IOS -->|"code.apps.makima.sbs (HTTPS/WSS)"| RELAY
+            IOS -->|"relay.example.com (HTTPS/WSS)"| RELAY
         ```
         """
         let nodes = MarkdownParser.parse(md)

@@ -187,10 +187,10 @@ struct CodeBuddyRateQuota: Decodable, Identifiable, Sendable {
         resetAt = c.flexOptionalDouble(.resetAt)
     }
 
-    /// Tolerates both a 0–100 percent and a 0–1 fraction coming straight from the CodeBuddy CLI.
+    /// Usage fraction in `0...1` derived from the server's `0...100` percentage value.
     var usedFraction: Double {
-        let fraction = (percent > 0 && percent < 1) ? percent : percent / 100
-        return min(1, max(0, fraction))
+        guard percent.isFinite else { return 0 }
+        return min(1, max(0, percent / 100.0))
     }
 
     var usedPercent: Int { Int((usedFraction * 100).rounded()) }
@@ -207,10 +207,7 @@ struct CodeBuddyRateQuota: Decodable, Identifiable, Sendable {
 
 enum QuotaDates {
     static func parseISO8601(_ text: String) -> Date? {
-        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(text) {
-            return date
-        }
-        return try? Date.ISO8601FormatStyle().parse(text)
+        SharedDateFormatters.parseISO8601Date(text)
     }
 
     /// `4小时41分后重置` / `2天3小时后重置` / `12分钟后重置`

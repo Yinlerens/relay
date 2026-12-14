@@ -2,11 +2,13 @@ import Foundation
 
 // MARK: - Flexible decoding helpers
 
+private struct IgnoredJSONElement: Decodable {}
+
 extension KeyedDecodingContainer {
     func flexString(_ key: Key, default value: String = "") -> String {
         if let s = try? decodeIfPresent(String.self, forKey: key) { return s }
         if let i = try? decodeIfPresent(Int.self, forKey: key) { return String(i) }
-        if let d = try? decodeIfPresent(Double.self, forKey: key) { return String(d) }
+        if let d = try? decodeIfPresent(Double.self, forKey: key), d.isFinite { return String(d) }
         return value
     }
 
@@ -16,20 +18,38 @@ extension KeyedDecodingContainer {
     }
 
     func flexDouble(_ key: Key, default value: Double = 0) -> Double {
-        if let d = try? decodeIfPresent(Double.self, forKey: key) { return d }
+        if let d = try? decodeIfPresent(Double.self, forKey: key), d.isFinite { return d }
         if let i = try? decodeIfPresent(Int.self, forKey: key) { return Double(i) }
-        if let s = try? decodeIfPresent(String.self, forKey: key), let d = Double(s) { return d }
+        if let s = try? decodeIfPresent(String.self, forKey: key),
+           let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)),
+           d.isFinite {
+            return d
+        }
         return value
     }
 
     func flexOptionalDouble(_ key: Key) -> Double? {
-        if let d = try? decodeIfPresent(Double.self, forKey: key) { return d }
+        if let d = try? decodeIfPresent(Double.self, forKey: key), d.isFinite { return d }
         if let i = try? decodeIfPresent(Int.self, forKey: key) { return Double(i) }
+        if let s = try? decodeIfPresent(String.self, forKey: key),
+           let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)),
+           d.isFinite {
+            return d
+        }
         return nil
     }
 
     func flexInt(_ key: Key, default value: Int = 0) -> Int {
-        Int(flexDouble(key, default: Double(value)))
+        if let i = try? decodeIfPresent(Int.self, forKey: key) { return i }
+        if let s = try? decodeIfPresent(String.self, forKey: key) {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let i = Int(trimmed) { return i }
+            if let d = Double(trimmed), let safe = Self.safeInt(from: d) { return safe }
+        }
+        if let d = try? decodeIfPresent(Double.self, forKey: key), let safe = Self.safeInt(from: d) {
+            return safe
+        }
+        return value
     }
 
     func flexBool(_ key: Key, default value: Bool = false) -> Bool {
@@ -38,8 +58,39 @@ extension KeyedDecodingContainer {
         return value
     }
 
+    /// Lossy element-by-element array decoder: skips malformed items instead of dropping the whole array.
     func flexArray<T: Decodable>(_ type: T.Type, _ key: Key) -> [T] {
-        (try? decodeIfPresent([T].self, forKey: key)) ?? []
+        guard contains(key) else { return [] }
+        guard var container = try? nestedUnkeyedContainer(forKey: key) else {
+            return []
+        }
+        var results: [T] = []
+        if let count = container.count {
+            results.reserveCapacity(count)
+        }
+        while !container.isAtEnd {
+            if let item = try? container.decode(T.self) {
+                results.append(item)
+            } else {
+                // Advance past the corrupted element; break if container cannot advance to avoid infinite loop.
+                let before = container.currentIndex
+                _ = try? container.decode(IgnoredJSONElement.self)
+                if container.currentIndex == before {
+                    break
+                }
+            }
+        }
+        return results
+    }
+
+    private static func safeInt(from d: Double) -> Int? {
+        guard d.isFinite else { return nil }
+        let truncated = d.rounded(.towardZero)
+        // Stay comfortably within Int64 representable Double bounds to prevent Swift runtime traps.
+        guard truncated >= -9_007_199_254_740_992, truncated <= 9_007_199_254_740_992 else {
+            return nil
+        }
+        return Int(exactly: truncated)
     }
 }
 
@@ -58,8 +109,12 @@ enum ConfigValue: Codable, Hashable, Sendable {
             self = .bool(b)
         } else if let s = try? container.decode(String.self) {
             self = .string(s)
-        } else if let d = try? container.decode(Double.self) {
-            self = .string(d == d.rounded() ? String(Int(d)) : String(d))
+        } else if let d = try? container.decode(Double.self), d.isFinite {
+            if d == d.rounded(), let intVal = Int(exactly: d) {
+                self = .string(String(intVal))
+            } else {
+                self = .string(String(d))
+            }
         } else {
             throw DecodingError.dataCorruptedError(
                 in: container,
@@ -646,10 +701,16 @@ struct WSTurnErrorPayload: Decodable, Sendable {
     var session: SessionSummary?
 }
 
-// MARK: - Config mutation
+// MARK: - Config mutation & Node scope
 
 enum ConfigKind: String, Sendable {
     case model
     case mode
     case config
+}
+
+/// Distinguishes the primary self-hosted Relay server from a secondary LAN PC node.
+enum RelayNodeScope: String, Codable, Hashable, Sendable {
+    case primary
+    case local
 }

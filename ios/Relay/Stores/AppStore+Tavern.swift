@@ -73,6 +73,8 @@ extension AppStore {
         tavernLoadingOlderCharIds.removeAll()
         tavernMutatingCharIds.removeAll()
         tavernSelectSeqByChar.removeAll()
+        notifiedTavernErrorIds.removeAll()
+        notifiedTavernErrorOrder.removeAll()
         isLoadingTavern = false
         isLoggingInTavern = false
         isReloadingTavern = false
@@ -85,8 +87,16 @@ extension AppStore {
     }
 
     func notifyTavernGenerationError(_ err: TavernGenerationError) {
-        guard err.id != lastNotifiedTavernErrorId else { return }
-        lastNotifiedTavernErrorId = err.id
+        guard !notifiedTavernErrorIds.contains(err.id) else { return }
+        notifiedTavernErrorIds.insert(err.id)
+        notifiedTavernErrorOrder.append(err.id)
+        if notifiedTavernErrorOrder.count > 200 {
+            let dropCount = notifiedTavernErrorOrder.count - 150
+            for evicted in notifiedTavernErrorOrder.prefix(dropCount) {
+                notifiedTavernErrorIds.remove(evicted)
+            }
+            notifiedTavernErrorOrder.removeFirst(dropCount)
+        }
         Haptics.error()
         showBanner(err.message, isError: true, tavernCharacterId: err.characterId)
         let charLabel = err.characterName ?? "角色"
@@ -138,7 +148,7 @@ extension AppStore {
             }
             tavernGenerationErrors = nextErrors
             if notifyErrors {
-                for err in nextErrors.values where err.id != lastNotifiedTavernErrorId {
+                for err in nextErrors.values where !notifiedTavernErrorIds.contains(err.id) {
                     notifyTavernGenerationError(err)
                 }
             }
@@ -146,7 +156,7 @@ extension AppStore {
             if let cid = err.characterId ?? status.currentCharacterId {
                 tavernGenerationErrors[cid] = err
             }
-            if notifyErrors && err.id != lastNotifiedTavernErrorId {
+            if notifyErrors && !notifiedTavernErrorIds.contains(err.id) {
                 notifyTavernGenerationError(err)
             }
         } else {
@@ -219,8 +229,9 @@ extension AppStore {
     }
 
     func cachedTavernConversation(characterId: Int, chatFile: String?) async -> CachedTavernConversation? {
+        let sk = primaryServerKey
         if !latestChatHydrated {
-            latestChatByChar = await RelayDiskCache.shared.loadLatestChatByChar()
+            latestChatByChar = await RelayDiskCache.shared.loadLatestChatByChar(serverKey: sk)
             latestChatHydrated = true
         }
         let targetChat = chatFile ?? latestChatByChar[characterId] ?? tavernCharacter(id: characterId)?.chat
@@ -229,7 +240,7 @@ extension AppStore {
         if let hit = tavernConversationMemory[memKey] {
             return hit
         }
-        if let disk = await RelayDiskCache.shared.loadTavernConversation(characterId: characterId, chatFile: targetChat) {
+        if let disk = await RelayDiskCache.shared.loadTavernConversation(characterId: characterId, chatFile: targetChat, serverKey: sk) {
             tavernConversationMemory[memKey] = disk
             return disk
         }
@@ -261,9 +272,10 @@ extension AppStore {
         tavernConversationMemory[memKey] = cached
         latestChatByChar[charId] = chatFile
         let latestMap = latestChatByChar
-        Task {
-            await RelayDiskCache.shared.saveTavernConversation(cached)
-            await RelayDiskCache.shared.saveLatestChatByChar(latestMap)
+        let sk = primaryServerKey
+        trackTask {
+            await RelayDiskCache.shared.saveTavernConversation(cached, serverKey: sk)
+            await RelayDiskCache.shared.saveLatestChatByChar(latestMap, serverKey: sk)
         }
     }
 
@@ -277,7 +289,8 @@ extension AppStore {
 
     func loadTavernOverview() async {
         guard let api else { return }
-        if tavernCharacters.isEmpty, let cached = await RelayDiskCache.shared.loadTavernOverview() {
+        let sk = primaryServerKey
+        if tavernCharacters.isEmpty, let cached = await RelayDiskCache.shared.loadTavernOverview(serverKey: sk) {
             var st = cached.status
             st.isGenerating = false
             st.generatingCharacterIds = []
@@ -304,7 +317,7 @@ extension AppStore {
                     characters: charsRes.characters,
                     updatedAt: Date().timeIntervalSince1970 * 1000
                 )
-                Task { await RelayDiskCache.shared.saveTavernOverview(snapshot) }
+                trackTask { await RelayDiskCache.shared.saveTavernOverview(snapshot, serverKey: sk) }
             }
         } catch {
             tavernError = error.localizedDescription
@@ -343,6 +356,7 @@ extension AppStore {
 
     func reloadTavern() async {
         guard let api, !isReloadingTavern else { return }
+        let sk = primaryServerKey
         isReloadingTavern = true
         defer { isReloadingTavern = false }
         do {
@@ -356,7 +370,7 @@ extension AppStore {
                 characters: res.characters,
                 updatedAt: Date().timeIntervalSince1970 * 1000
             )
-            Task { await RelayDiskCache.shared.saveTavernOverview(overview) }
+            trackTask { await RelayDiskCache.shared.saveTavernOverview(overview, serverKey: sk) }
             Haptics.success()
             showBanner("已同步原版酒馆配置", isError: false)
             if let activeCharId = activeTavernCharacterId {
@@ -370,15 +384,16 @@ extension AppStore {
 
     func loadTavernChats(characterId: Int) async {
         guard let api else { return }
+        let sk = primaryServerKey
         if tavernChats[characterId] == nil,
-           let cached = await RelayDiskCache.shared.loadTavernChats(characterId: characterId) {
+           let cached = await RelayDiskCache.shared.loadTavernChats(characterId: characterId, serverKey: sk) {
             tavernChats[characterId] = cached
         }
         do {
             let res = try await api.tavernCharacterChats(characterId: characterId)
             tavernChats[characterId] = res.chats
             let snapshot = res.chats
-            Task { await RelayDiskCache.shared.saveTavernChats(snapshot, characterId: characterId) }
+            trackTask { await RelayDiskCache.shared.saveTavernChats(snapshot, characterId: characterId, serverKey: sk) }
         } catch {
             if tavernChats[characterId] == nil {
                 showBanner("读取历史聊天失败：\(error.localizedDescription)")
@@ -479,7 +494,7 @@ extension AppStore {
             applyTavernState(merged, expectedCharacterId: id, persist: true)
             if createNew {
                 Haptics.success()
-                Task { await self.loadTavernChats(characterId: id) }
+                trackTask { await self.loadTavernChats(characterId: id) }
             }
         } catch {
             guard tavernSelectSeqByChar[id] == seq else { return }
@@ -593,6 +608,7 @@ extension AppStore {
         Haptics.tap(.rigid)
         do {
             _ = try await api.tavernStop(characterId: characterId)
+            streamBuffer.dropTavern(characterId: characterId)
             tavernGeneratingCharIds.remove(characterId)
             if var cur = tavernStates[characterId] {
                 for idx in cur.messages.indices where cur.messages[idx].isStreaming {

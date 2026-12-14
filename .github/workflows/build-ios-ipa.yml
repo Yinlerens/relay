@@ -13,19 +13,36 @@ on:
 permissions:
   contents: write
 
-concurrency:
-  group: build-ios-ipa-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    name: Archive Relay (unsigned)
+    name: Test & Archive Relay (unsigned)
     runs-on: macos-latest
     timeout-minutes: 45
+    concurrency:
+      group: build-ios-ipa-${{ github.ref }}
+      cancel-in-progress: true
+
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      ipa_filename: ${{ steps.meta.outputs.ipa_filename }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Resolve build metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          VERSION="1.0.${GITHUB_RUN_NUMBER}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          IPA_FILENAME="Relay-${VERSION}.ipa"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "ipa_filename=${IPA_FILENAME}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
       - name: Select newest Xcode (prefer Xcode 26 for Liquid Glass)
         run: |
@@ -39,7 +56,12 @@ jobs:
           swift --version
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          set -euo pipefail
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
 
       - name: Generate Xcode project
         run: |
@@ -54,7 +76,7 @@ jobs:
           cd ios
           mkdir -p build
           SIM_UDID=$(python3 - <<'PY'
-          import json, re, subprocess
+          import json, re, subprocess, sys
           data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
           candidates = []
           for runtime, devs in data.get("devices", {}).items():
@@ -69,7 +91,6 @@ jobs:
               raise SystemExit("No available iOS Simulator iPhone device found")
           candidates.sort(reverse=True)
           best = candidates[0]
-          import sys
           print(f"Using simulator: {best[3]} ({best[4]}) -> {best[2]}", file=sys.stderr)
           print(best[2])
           PY
@@ -97,15 +118,15 @@ jobs:
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
             -archivePath "$PWD/build/Relay.xcarchive" \
-            MARKETING_VERSION="1.0.${GITHUB_RUN_NUMBER}" \
-            CURRENT_PROJECT_VERSION="${GITHUB_RUN_NUMBER}" \
+            MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
+            CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             DEVELOPMENT_TEAM="" \
             | tee build/xcodebuild.log
 
-      - name: Package Relay-unsigned.ipa
+      - name: Package versioned unsigned IPA
         run: |
           set -euo pipefail
           cd ios
@@ -122,38 +143,115 @@ jobs:
           mkdir -p build/Payload
           cp -R "${APP_PATH}" build/Payload/
           cd build
-          /usr/bin/zip -qry Relay-unsigned.ipa Payload
-          ls -lh Relay-unsigned.ipa
+          IPA_NAME="${{ steps.meta.outputs.ipa_filename }}"
+          /usr/bin/zip -qry "${IPA_NAME}" Payload
+          cp ../Relay/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png icon.png
+          ls -lh "${IPA_NAME}" icon.png
 
-      - name: Generate SideStore source.json
-        run: |
-          set -euo pipefail
-          cp ios/Relay/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png ios/build/icon.png
-          python3 .github/scripts/generate_sidestore_source.py
-
-      - name: Upload IPA artifact
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Relay-unsigned-ipa
-          path: ios/build/Relay-unsigned.ipa
+          path: |
+            ios/build/${{ steps.meta.outputs.ipa_filename }}
+            ios/build/icon.png
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish rolling latest release
+  release:
+    name: Publish rolling latest release (main only)
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Serialize releases strictly with cancel-in-progress disabled so IPA and source.json stay atomic.
+    concurrency:
+      group: release-ios-ipa-main
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download built IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Relay-unsigned-ipa
+          path: ios/build
+
+      - name: Fetch previous SideStore source.json (if present)
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          SHORT_SHA="${GITHUB_SHA::7}"
-          VERSION="1.0.${GITHUB_RUN_NUMBER}"
-          NOTES="Auto-built unsigned iOS IPA for SideStore / Feather.\n\n- Version: \`${VERSION}\` (build ${GITHUB_RUN_NUMBER})\n- Commit: \`${SHORT_SHA}\`\n- SideStore Source: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/latest/source.json\n- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          if gh release view latest >/dev/null 2>&1; then
+            gh release download latest --pattern "source.json" --output ios/build/previous-source.json || true
+          fi
+
+      - name: Generate SideStore source.json (with rolling version history)
+        env:
+          IPA_FILENAME: ${{ needs.build.outputs.ipa_filename }}
+        run: |
+          set -euo pipefail
+          PREV_ARG=""
+          if [ -f ios/build/previous-source.json ]; then
+            PREV_ARG="--previous-source ios/build/previous-source.json"
+          fi
+          python3 .github/scripts/generate_sidestore_source.py \
+            --ipa "ios/build/${IPA_FILENAME}" \
+            --ipa-filename "${IPA_FILENAME}" \
+            --max-versions 10 \
+            ${PREV_ARG}
+
+      - name: Publish versioned IPA and atomic source.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_FILENAME: ${{ needs.build.outputs.ipa_filename }}
+          VERSION: ${{ needs.build.outputs.version }}
+          BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
+          SHORT_SHA: ${{ needs.build.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          NOTES="Auto-built unsigned iOS IPA for SideStore / Feather.\n\n- Version: \`${VERSION}\` (build ${BUILD_NUMBER})\n- IPA: \`${IPA_FILENAME}\`\n- Commit: \`${SHORT_SHA}\`\n- SideStore Source: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/latest/source.json\n- Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
           if gh release view latest >/dev/null 2>&1; then
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git tag -f latest "${GITHUB_SHA}"
             git push -f origin refs/tags/latest
-            gh release upload latest ios/build/Relay-unsigned.ipa ios/build/source.json ios/build/icon.png --clobber
+
+            # 1. Upload the new versioned IPA and icon first so existing source.json stays valid during transfer.
+            gh release upload latest "ios/build/${IPA_FILENAME}" ios/build/icon.png --clobber
+            # 2. Atomically publish updated source.json pointing at the newly uploaded versioned IPA.
+            gh release upload latest ios/build/source.json --clobber
             gh release edit latest --title "Relay ${VERSION} (${SHORT_SHA})" --notes "$(printf '%b' "$NOTES")"
+
+            # 3. Prune obsolete versioned IPA assets not referenced by source.json.
+            python3 - <<'PY'
+            import json, subprocess
+
+            with open("ios/build/source.json", "r", encoding="utf-8") as f:
+                src = json.load(f)
+            keep_names = {"source.json", "icon.png"}
+            for app in src.get("apps", []):
+                for v in app.get("versions", []):
+                    url = v.get("downloadURL", "")
+                    if url:
+                        keep_names.add(url.rsplit("/", 1)[-1])
+
+            rel = json.loads(subprocess.check_output(["gh", "release", "view", "latest", "--json", "assets"], text=True))
+            for asset in rel.get("assets", []):
+                name = asset.get("name", "")
+                if name.endswith(".ipa") and name not in keep_names:
+                    print(f"Deleting obsolete release asset: {name}")
+                    subprocess.run(["gh", "release", "delete-asset", "latest", name, "--yes"], check=False)
+            PY
           else
-            gh release create latest ios/build/Relay-unsigned.ipa ios/build/source.json ios/build/icon.png --target "${GITHUB_SHA}" --title "Relay ${VERSION} (${SHORT_SHA})" --notes "$(printf '%b' "$NOTES")"
+            gh release create latest \
+              "ios/build/${IPA_FILENAME}" \
+              ios/build/icon.png \
+              ios/build/source.json \
+              --target "${GITHUB_SHA}" \
+              --title "Relay ${VERSION} (${SHORT_SHA})" \
+              --notes "$(printf '%b' "$NOTES")"
           fi

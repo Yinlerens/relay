@@ -54,8 +54,9 @@ extension AppStore {
     }
 
     func hydrateDraftsIfEmpty() async {
+        let sk = primaryServerKey
         guard agentDrafts.isEmpty && tavernDrafts.isEmpty,
-              let cached = await RelayDiskCache.shared.loadDrafts() else { return }
+              let cached = await RelayDiskCache.shared.loadDrafts(serverKey: sk) else { return }
         if agentDrafts.isEmpty {
             agentDrafts = cached.agent.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         }
@@ -73,6 +74,7 @@ extension AppStore {
 
     private func scheduleDraftsPersist() {
         draftsSaveTask?.cancel()
+        let sk = primaryServerKey
         let snapshot = CachedDrafts(
             agent: agentDrafts.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
             tavern: tavernDrafts.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -80,7 +82,7 @@ extension AppStore {
         draftsSaveTask = Task {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
-            await RelayDiskCache.shared.saveDrafts(snapshot)
+            await RelayDiskCache.shared.saveDrafts(snapshot, serverKey: sk)
         }
     }
 }

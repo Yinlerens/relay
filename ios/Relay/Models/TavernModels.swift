@@ -5,8 +5,22 @@ import Foundation
 extension KeyedDecodingContainer {
     func flexOptionalInt(_ key: Key) -> Int? {
         if let i = try? decodeIfPresent(Int.self, forKey: key) { return i }
-        if let d = try? decodeIfPresent(Double.self, forKey: key) { return Int(d) }
-        if let s = try? decodeIfPresent(String.self, forKey: key), let i = Int(s) { return i }
+        if let s = try? decodeIfPresent(String.self, forKey: key) {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let i = Int(trimmed) { return i }
+            if let d = Double(trimmed), d.isFinite {
+                let trunc = d.rounded(.towardZero)
+                if trunc >= -9_007_199_254_740_992 && trunc <= 9_007_199_254_740_992 {
+                    return Int(exactly: trunc)
+                }
+            }
+        }
+        if let d = try? decodeIfPresent(Double.self, forKey: key), d.isFinite {
+            let trunc = d.rounded(.towardZero)
+            if trunc >= -9_007_199_254_740_992 && trunc <= 9_007_199_254_740_992 {
+                return Int(exactly: trunc)
+            }
+        }
         return nil
     }
 }
@@ -58,7 +72,9 @@ enum JSONAnyValue: Codable, Hashable, Sendable {
 
     static func encodeVariablesJSON(_ variables: [String: JSONAnyValue]) -> String {
         guard !variables.isEmpty else { return "{}" }
-        guard let data = try? JSONEncoder().encode(variables),
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(variables),
               let str = String(data: data, encoding: .utf8) else {
             return "{}"
         }
@@ -391,7 +407,12 @@ struct TavernMessage: Codable, Identifiable, Hashable, Sendable {
     var blocks: [TavernRenderBlock]
     var renderedHash: String
     var isStreaming: Bool
-    var mvuData: [String: JSONAnyValue]?
+    var mvuData: [String: JSONAnyValue]? {
+        didSet {
+            cachedMvuDataJSON = Self.computeMvuDataJSON(mvuData)
+        }
+    }
+    private var cachedMvuDataJSON: String
 
     var id: Int { mesId }
 
@@ -430,6 +451,7 @@ struct TavernMessage: Codable, Identifiable, Hashable, Sendable {
         self.renderedHash = renderedHash
         self.isStreaming = isStreaming
         self.mvuData = mvuData
+        self.cachedMvuDataJSON = Self.computeMvuDataJSON(mvuData)
     }
 
     init(from decoder: Decoder) throws {
@@ -447,12 +469,62 @@ struct TavernMessage: Codable, Identifiable, Hashable, Sendable {
         blocks = c.flexArray(TavernRenderBlock.self, .blocks)
         renderedHash = c.flexString(.renderedHash)
         isStreaming = c.flexBool(.isStreaming)
-        mvuData = try? c.decodeIfPresent([String: JSONAnyValue].self, forKey: .mvuData)
+        let decodedMvu = try? c.decodeIfPresent([String: JSONAnyValue].self, forKey: .mvuData)
+        mvuData = decodedMvu
+        cachedMvuDataJSON = Self.computeMvuDataJSON(decodedMvu)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(mesId, forKey: .mesId)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(avatarUrl, forKey: .avatarUrl)
+        try c.encode(isUser, forKey: .isUser)
+        try c.encode(isSystem, forKey: .isSystem)
+        try c.encode(sendDate, forKey: .sendDate)
+        try c.encode(rawText, forKey: .rawText)
+        try c.encode(reasoning, forKey: .reasoning)
+        try c.encode(swipeId, forKey: .swipeId)
+        try c.encode(swipeCount, forKey: .swipeCount)
+        try c.encode(blocks, forKey: .blocks)
+        try c.encode(renderedHash, forKey: .renderedHash)
+        try c.encode(isStreaming, forKey: .isStreaming)
+        try c.encodeIfPresent(mvuData, forKey: .mvuData)
+    }
+
+    static func == (lhs: TavernMessage, rhs: TavernMessage) -> Bool {
+        lhs.mesId == rhs.mesId
+            && lhs.name == rhs.name
+            && lhs.avatarUrl == rhs.avatarUrl
+            && lhs.isUser == rhs.isUser
+            && lhs.isSystem == rhs.isSystem
+            && lhs.sendDate == rhs.sendDate
+            && lhs.rawText == rhs.rawText
+            && lhs.reasoning == rhs.reasoning
+            && lhs.swipeId == rhs.swipeId
+            && lhs.swipeCount == rhs.swipeCount
+            && lhs.blocks == rhs.blocks
+            && lhs.renderedHash == rhs.renderedHash
+            && lhs.isStreaming == rhs.isStreaming
+            && lhs.mvuData == rhs.mvuData
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(mesId)
+        hasher.combine(renderedHash)
+        hasher.combine(rawText)
+        hasher.combine(isStreaming)
+        hasher.combine(swipeId)
+        hasher.combine(swipeCount)
     }
 
     var mvuDataJSON: String {
-        guard let mvuData, !mvuData.isEmpty else { return "{}" }
-        return JSONAnyValue.encodeVariablesJSON(mvuData)
+        cachedMvuDataJSON
+    }
+
+    private static func computeMvuDataJSON(_ data: [String: JSONAnyValue]?) -> String {
+        guard let data, !data.isEmpty else { return "{}" }
+        return JSONAnyValue.encodeVariablesJSON(data)
     }
 }
 

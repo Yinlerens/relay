@@ -22,6 +22,7 @@ final class TavernAssetCache {
     private let rawCache = NSCache<NSString, CachedRawAsset>()
     private var inflight: [String: Task<UIImage?, Never>] = [:]
     private var inflightRaw: [String: Task<(Data, String?), Error>] = [:]
+    private var generation: UInt64 = 0
 
     private init() {
         cache.countLimit = 220
@@ -37,20 +38,23 @@ final class TavernAssetCache {
 
     func store(_ image: UIImage, for key: String) {
         let canonical = RelayDiskCache.normalizeAssetKey(key)
-        let pixels = image.size.width * image.size.height * image.scale * image.scale
-        cache.setObject(image, forKey: canonical as NSString, cost: Int(pixels * 4))
+        cache.setObject(image, forKey: canonical as NSString, cost: SharedImageDiskCache.imageMemoryCost(image))
     }
 
     func clear() {
+        generation &+= 1
         cache.removeAllObjects()
         rawCache.removeAllObjects()
-        for (_, task) in inflight { task.cancel() }
+        let imgTasks = Array(inflight.values)
         inflight.removeAll()
-        for (_, task) in inflightRaw { task.cancel() }
+        for task in imgTasks { task.cancel() }
+        let rawTasks = Array(inflightRaw.values)
         inflightRaw.removeAll()
+        for task in rawTasks { task.cancel() }
     }
 
-    /// Two-tier raw asset loader (48MB memory NSCache -> RelayDiskCache -> network) with concurrent deduplication.
+    /// Two-tier raw asset loader (48MB memory NSCache -> RelayDiskCache -> network) with concurrent deduplication
+    /// and generation fencing so `clear()` never suffers stale write-backs.
     func rawAsset(for pathOrUrl: String, api: RelayAPI) async throws -> (data: Data, mimeType: String?) {
         let trimmed = pathOrUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw RelayAPIError.invalidURL }
@@ -64,12 +68,25 @@ final class TavernAssetCache {
             return (value.0, value.1)
         }
 
+        let capturedGen = generation
+        let diskServerKey = RelayDiskCache.serverKey(for: api.baseURL.absoluteString)
+
         let task = Task.detached(priority: .userInitiated) { () async throws -> (Data, String?) in
-            if let disk = await RelayDiskCache.shared.loadAsset(key: canonical) {
+            try Task.checkCancellation()
+            let diskGen = await RelayDiskCache.shared.currentGeneration()
+            if let disk = await RelayDiskCache.shared.loadAsset(key: canonical, serverKey: diskServerKey) {
                 return (disk.data, disk.mimeType)
             }
+            try Task.checkCancellation()
             let fetched = try await api.tavernAssetData(pathOrRelativeUrl: trimmed)
-            await RelayDiskCache.shared.saveAsset(key: canonical, data: fetched.data, mimeType: fetched.mimeType)
+            try Task.checkCancellation()
+            await RelayDiskCache.shared.saveAsset(
+                key: canonical,
+                data: fetched.data,
+                mimeType: fetched.mimeType,
+                serverKey: diskServerKey,
+                expectedGeneration: diskGen
+            )
             return (fetched.data, fetched.mimeType)
         }
         inflightRaw[canonical] = task
@@ -79,7 +96,9 @@ final class TavernAssetCache {
             }
         }
         let result = try await task.value
-        rawCache.setObject(CachedRawAsset(data: result.0, mimeType: result.1), forKey: canonical as NSString, cost: result.0.count)
+        if generation == capturedGen && !Task.isCancelled {
+            rawCache.setObject(CachedRawAsset(data: result.0, mimeType: result.1), forKey: canonical as NSString, cost: result.0.count)
+        }
         return (result.0, result.1)
     }
 
@@ -91,8 +110,12 @@ final class TavernAssetCache {
         if let hit = cache.object(forKey: canonical as NSString) { return hit }
         if let running = inflight[canonical] { return await running.value }
 
+        let capturedGen = generation
+
         let task = Task.detached(priority: .userInitiated) { () async -> UIImage? in
+            if Task.isCancelled { return nil }
             guard let (data, _) = try? await TavernAssetCache.shared.rawAsset(for: trimmed, api: api),
+                  !Task.isCancelled,
                   let decoded = UIImage(data: data) else {
                 return nil
             }
@@ -103,7 +126,7 @@ final class TavernAssetCache {
         if inflight[canonical] == task {
             inflight[canonical] = nil
         }
-        if let result {
+        if let result, generation == capturedGen, !Task.isCancelled {
             store(result, for: canonical)
         }
         return result
@@ -336,24 +359,29 @@ struct TavernImageViewer: View {
 // MARK: - WKURLSchemeHandler for `relay-st://asset?path=...`
 
 /// Proxies SillyTavern assets inside `WKWebView` using Bearer auth without ever embedding tokens in HTML.
+/// Enforces same-origin access (no wildcard CORS) and accepts live `RelayAPI` updates across token/server switches.
 @MainActor
 final class TavernAssetSchemeHandler: NSObject, WKURLSchemeHandler {
-    private let api: RelayAPI
+    private var api: RelayAPI
     private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
 
     init(api: RelayAPI) {
         self.api = api
     }
 
+    func updateAPI(_ newAPI: RelayAPI) {
+        self.api = newAPI
+    }
+
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         let key = ObjectIdentifier(urlSchemeTask)
         let requestURL = urlSchemeTask.request.url ?? URL(string: "relay-st://asset")!
         let rawURL = requestURL.absoluteString
-        let api = self.api
+        let currentAPI = self.api
 
         let task = Task { @MainActor [weak self] in
             do {
-                let (data, serverMime) = try await TavernAssetCache.shared.rawAsset(for: rawURL, api: api)
+                let (data, serverMime) = try await TavernAssetCache.shared.rawAsset(for: rawURL, api: currentAPI)
                 guard let self, self.activeTasks.removeValue(forKey: key) != nil, !Task.isCancelled else {
                     return
                 }
@@ -362,7 +390,7 @@ final class TavernAssetSchemeHandler: NSObject, WKURLSchemeHandler {
                     "Content-Type": resolved.headerValue,
                     "Content-Length": "\(data.count)",
                     "Cache-Control": "private, max-age=3600",
-                    "Access-Control-Allow-Origin": "*",
+                    "X-Content-Type-Options": "nosniff",
                 ]
                 let response: URLResponse = HTTPURLResponse(
                     url: requestURL,

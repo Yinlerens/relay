@@ -17,6 +17,7 @@ struct SettingsView: View {
     @State private var revealLocalToken = false
     @State private var confirmRemoveLocal = false
     @State private var confirmSignOut = false
+    @State private var showConnectServer = false
     @State private var showQuota = false
     @State private var cacheStats: RelayCacheStats? = nil
     @State private var clearingCache = false
@@ -33,49 +34,71 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    HStack(spacing: 14) {
-                        RelayMark(size: 40)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(store.serverHost)
-                                .font(.system(size: 16, weight: .semibold))
-                                .foregroundStyle(Palette.textPrimary)
-                                .lineLimit(1)
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(store.socketState == .connected ? Palette.success : Palette.warning)
-                                    .frame(width: 6, height: 6)
-                                Text(store.socketState == .connected ? "实时通道已连接" : "实时通道重连中")
+                    if store.isPaired {
+                        HStack(spacing: 14) {
+                            RelayMark(size: 40)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(store.serverHost)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(Palette.textPrimary)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(primaryStatusColor)
+                                        .frame(width: 6, height: 6)
+                                    Text(primaryStatusText)
+                                        .font(.system(size: 12.5))
+                                        .foregroundStyle(store.socketState == .authFailed ? Palette.danger : Palette.textSecondary)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        LabeledContent("Agents", value: "\(store.agents.count)")
+                        LabeledContent("会话", value: "\(store.sessions.count)")
+                        Button {
+                            Haptics.tap()
+                            showQuota = true
+                        } label: {
+                            HStack(spacing: 12) {
+                                Label("限额与积分用量", systemImage: "gauge.with.dots.needle.bottom.50percent")
+                                    .foregroundStyle(Palette.textPrimary)
+                                Spacer()
+                                if let usage = store.quotas?.codebuddy, usage.available {
+                                    Text("今日 \(RelayFormat.credits(usage.todayCredits))")
+                                        .font(.system(size: 13))
+                                        .monospacedDigit()
+                                        .foregroundStyle(Palette.textSecondary)
+                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(Palette.textTertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        HStack(spacing: 14) {
+                            RelayMark(size: 40)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("未连接主服务端")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(Palette.textPrimary)
+                                Text("本地游戏与搜索模块可直接离线使用")
                                     .font(.system(size: 12.5))
                                     .foregroundStyle(Palette.textSecondary)
                             }
                         }
-                    }
-                    .padding(.vertical, 4)
-                    LabeledContent("Agents", value: "\(store.agents.count)")
-                    LabeledContent("会话", value: "\(store.sessions.count)")
-                    Button {
-                        Haptics.tap()
-                        showQuota = true
-                    } label: {
-                        HStack(spacing: 12) {
-                            Label("限额与积分用量", systemImage: "gauge.with.dots.needle.bottom.50percent")
-                                .foregroundStyle(Palette.textPrimary)
-                            Spacer()
-                            if let usage = store.quotas?.codebuddy, usage.available {
-                                Text("今日 \(RelayFormat.credits(usage.todayCredits))")
-                                    .font(.system(size: 13))
-                                    .monospacedDigit()
-                                    .foregroundStyle(Palette.textSecondary)
-                            }
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Palette.textTertiary)
+                        .padding(.vertical, 4)
+
+                        Button {
+                            Haptics.tap()
+                            showConnectServer = true
+                        } label: {
+                            Label("连接主服务端", systemImage: "link.badge.plus")
                         }
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                 } header: {
-                    Text("连接")
+                    Text("主服务端连接")
                 }
 
                 Section {
@@ -96,7 +119,7 @@ struct SettingsView: View {
                                         .frame(width: 6, height: 6)
                                     Text(localNodeStatusText)
                                         .font(.system(size: 12.5))
-                                        .foregroundStyle(Palette.textSecondary)
+                                        .foregroundStyle(store.localSocketState == .authFailed ? Palette.danger : Palette.textSecondary)
                                 }
                             }
                             Spacer()
@@ -118,9 +141,9 @@ struct SettingsView: View {
                     HStack {
                         Group {
                             if revealLocalToken {
-                                TextField("访问令牌（局域网可留空）", text: $localTokenDraft)
+                                TextField("访问令牌（若服务端开启鉴权则必填）", text: $localTokenDraft)
                             } else {
-                                SecureField("访问令牌（局域网可留空）", text: $localTokenDraft)
+                                SecureField("访问令牌（若服务端开启鉴权则必填）", text: $localTokenDraft)
                             }
                         }
                         .font(RelayFont.mono(14))
@@ -176,9 +199,9 @@ struct SettingsView: View {
                         }
                     }
                 } header: {
-                    Text("局域网电脑节点 (DSH)")
+                    Text("局域网电脑节点")
                 } footer: {
-                    Text("在同一 Wi-Fi / 局域网下直连你当前电脑的 DeepSeek Harness（DSH）；离开局域网时自动静默离线，不影响公网服务端与酒馆功能。")
+                    Text("在同一 Wi-Fi / 局域网下直连电脑上的本地 Relay 节点；离开局域网时自动静默离线，且与主服务端会话和缓存严格隔离。")
                 }
 
                 Section {
@@ -260,33 +283,35 @@ struct SettingsView: View {
                     Text("酒馆或 Agent 遇到 429 限流、安全审核拦截等错误时，前台展示横幅与聊天报错卡；退到后台短时间内由本机推送提醒（长期锁屏可配合下方 Bark）。")
                 }
 
-                Section {
-                    TextField("https://api.day.app/你的Key", text: $barkDraft)
-                        .font(RelayFont.mono(14))
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    Button {
-                        saveBark(test: false)
-                    } label: {
-                        Label("保存", systemImage: "tray.and.arrow.down")
-                    }
-                    .disabled(savingBark || barkDraft == store.barkUrl)
-                    Button {
-                        saveBark(test: true)
-                    } label: {
-                        Label("保存并发送测试推送", systemImage: "bell.badge")
-                    }
-                    .disabled(savingBark || barkDraft.trimmingCharacters(in: .whitespaces).isEmpty)
-                } header: {
-                    HStack {
-                        Text("Bark 推送")
-                        if savingBark {
-                            ProgressView().controlSize(.mini)
+                if store.isPaired {
+                    Section {
+                        TextField("https://api.day.app/你的Key", text: $barkDraft)
+                            .font(RelayFont.mono(14))
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button {
+                            saveBark(test: false)
+                        } label: {
+                            Label("保存", systemImage: "tray.and.arrow.down")
                         }
+                        .disabled(savingBark || barkDraft == store.barkUrl)
+                        Button {
+                            saveBark(test: true)
+                        } label: {
+                            Label("保存并发送测试推送", systemImage: "bell.badge")
+                        }
+                        .disabled(savingBark || barkDraft.trimmingCharacters(in: .whitespaces).isEmpty)
+                    } header: {
+                        HStack {
+                            Text("Bark 推送")
+                            if savingBark {
+                                ProgressView().controlSize(.mini)
+                            }
+                        }
+                    } footer: {
+                        Text("任务完成或出错时，服务端会通过 Bark 推送到你的 iPhone。留空并保存即可关闭。")
                     }
-                } footer: {
-                    Text("任务完成或出错时，服务端会通过 Bark 推送到你的 iPhone。留空并保存即可关闭。")
                 }
 
                 Section {
@@ -298,6 +323,12 @@ struct SettingsView: View {
                         "图片与脚本缓存",
                         value: RelayFormat.bytes(cacheStats?.assetsBytes ?? 0)
                     )
+                    if (cacheStats?.externalBytes ?? 0) > 0 {
+                        LabeledContent(
+                            "扩展模块缓存",
+                            value: RelayFormat.bytes(cacheStats?.externalBytes ?? 0)
+                        )
+                    }
                     LabeledContent(
                         "总占用",
                         value: RelayFormat.bytes(cacheStats?.totalBytes ?? 0)
@@ -306,9 +337,9 @@ struct SettingsView: View {
                         Haptics.tap()
                         confirmClearCache = true
                     } label: {
-                        Label(clearingCache ? "正在清理…" : "清空本地缓存", systemImage: "trash")
+                        Label(clearingCache ? "正在清理…" : "清空全部本地缓存", systemImage: "trash")
                     }
-                    .disabled(clearingCache || (cacheStats?.totalBytes ?? 0) == 0)
+                    .disabled(clearingCache)
                 } header: {
                     HStack {
                         Text("存储与缓存")
@@ -317,22 +348,24 @@ struct SettingsView: View {
                         }
                     }
                 } footer: {
-                    Text("用于秒开历史对话、头像、前端卡片图片与脚本；自动按 LRU 控制占用上限。")
+                    Text("统计并清理全部历史服务器及扩展模块（酒馆/TG/游戏/搜索）的本机缓存，自动按 LRU 控制占用上限。")
                 }
 
                 Section {
                     LabeledContent("版本", value: version)
-                    LabeledContent("隐私", value: "零遥测 · 自托管")
-                    LabeledContent("权限", value: "服务端自动批准")
+                    LabeledContent("部署方式", value: "个人自托管")
+                    LabeledContent("最低系统", value: "iOS 26.0")
                 } header: {
                     Text("关于")
                 }
 
-                Section {
-                    Button(role: .destructive) {
-                        confirmSignOut = true
-                    } label: {
-                        Label("断开连接并退出", systemImage: "rectangle.portrait.and.arrow.right")
+                if store.isPaired {
+                    Section {
+                        Button(role: .destructive) {
+                            confirmSignOut = true
+                        } label: {
+                            Label("断开主服务端连接", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
                     }
                 }
             }
@@ -346,22 +379,22 @@ struct SettingsView: View {
                         .fontWeight(.semibold)
                 }
             }
-            .confirmationDialog("断开与服务端的连接？", isPresented: $confirmSignOut, titleVisibility: .visible) {
+            .confirmationDialog("断开与主服务端的连接？", isPresented: $confirmSignOut, titleVisibility: .visible) {
                 Button("断开连接", role: .destructive) {
                     dismiss()
                     store.signOut()
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("服务端地址与令牌将从钥匙串中移除，会话数据仍保留在服务端。")
+                Text("主服务端地址与令牌将从钥匙串中移除，会话数据仍保留在服务端，本地游戏与搜索功能不受影响。")
             }
-            .confirmationDialog("清空本地缓存？", isPresented: $confirmClearCache, titleVisibility: .visible) {
-                Button("清空本地缓存", role: .destructive) {
+            .confirmationDialog("清空全部本地缓存？", isPresented: $confirmClearCache, titleVisibility: .visible) {
+                Button("清空全部本地缓存", role: .destructive) {
                     clearCache()
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("仅清除本机缓存的对话历史、图片与脚本资源，不会影响服务端数据，也不会退出登录。")
+                Text("将清除本机缓存的全部历史服务器对话、图片、脚本及各扩展模块图片缓存，不会影响服务端数据，也不会退出登录。")
             }
             .confirmationDialog("移除局域网电脑节点？", isPresented: $confirmRemoveLocal, titleVisibility: .visible) {
                 Button("移除节点", role: .destructive) {
@@ -371,7 +404,7 @@ struct SettingsView: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("将从本机移除电脑节点配置与缓存，电脑端的 DSH 会话记录不受影响。")
+                Text("将从本机移除局域网电脑节点配置与隔离缓存，电脑端的会话记录不受影响。")
             }
             .onAppear {
                 barkDraft = store.barkUrl
@@ -379,11 +412,14 @@ struct SettingsView: View {
                 localTokenDraft = store.localToken
             }
             .task {
-                cacheStats = await RelayDiskCache.shared.computeStats()
+                cacheStats = await store.computeTotalCacheStats()
                 notificationAuthStatus = await NotificationManager.shared.authorizationStatus()
             }
             .sheet(isPresented: $showQuota) {
                 QuotaSheet()
+            }
+            .sheet(isPresented: $showConnectServer) {
+                ConnectServerSheet()
             }
         }
         .presentationDragIndicator(.visible)
@@ -398,10 +434,29 @@ struct SettingsView: View {
         }
     }
 
+    private var primaryStatusColor: Color {
+        switch store.socketState {
+        case .connected: return Palette.success
+        case .connecting: return Palette.warning
+        case .disconnected, .idle, .authFailed: return Palette.danger
+        }
+    }
+
+    private var primaryStatusText: String {
+        switch store.socketState {
+        case .connected: return "实时通道已连接"
+        case .connecting: return "实时通道连接中…"
+        case .disconnected: return "实时通道重连中"
+        case .authFailed: return "鉴权失效，请重新连接"
+        case .idle: return "未连接"
+        }
+    }
+
     private var localNodeStatusColor: Color {
         switch store.localSocketState {
         case .connected: return Palette.success
         case .connecting: return Palette.warning
+        case .authFailed: return Palette.danger
         case .disconnected, .idle: return Palette.textTertiary
         }
     }
@@ -410,6 +465,7 @@ struct SettingsView: View {
         switch store.localSocketState {
         case .connected: return "电脑在线"
         case .connecting: return "连接电脑中…"
+        case .authFailed: return "鉴权失效，请更新令牌"
         case .disconnected, .idle: return "局域网未连接"
         }
     }
@@ -430,7 +486,7 @@ struct SettingsView: View {
         clearingCache = true
         Task {
             await store.clearLocalCache()
-            cacheStats = await RelayDiskCache.shared.computeStats()
+            cacheStats = await store.computeTotalCacheStats()
             clearingCache = false
         }
     }

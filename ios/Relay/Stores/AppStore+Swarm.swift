@@ -5,7 +5,7 @@ extension AppStore {
 
     func fetchAgentModels(agentId: String) async -> AgentModelsResponse? {
         guard let api else { return nil }
-        return try? await api.agentModels(agentId: agentId)
+        return try? await api.agentModels(agentId: rawAgentId(for: agentId))
     }
 
     func createSwarm(
@@ -23,14 +23,14 @@ extension AppStore {
             let created = try await api.createSwarm(
                 title: title,
                 cwd: cwd,
-                coordinatorAgentId: coordinatorAgentId,
+                coordinatorAgentId: coordinatorAgentId.map { rawAgentId(for: $0) },
                 coordinatorModelId: coordinatorModelId,
-                defaultWorkerAgentId: defaultWorkerAgentId,
+                defaultWorkerAgentId: defaultWorkerAgentId.map { rawAgentId(for: $0) },
                 defaultWorkerModelId: defaultWorkerModelId
             )
             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
                 upsertSwarm(created.swarm)
-                upsertSession(created.session)
+                upsertSession(created.session, isLocal: false)
             }
             if messages[created.session.id] == nil { messages[created.session.id] = [] }
             if swarmBoardMessages[created.swarm.id] == nil { swarmBoardMessages[created.swarm.id] = [] }
@@ -45,7 +45,8 @@ extension AppStore {
 
     func loadSwarm(_ id: String) async {
         guard let api else { return }
-        if swarmBoardMessages[id] == nil, let cached = await RelayDiskCache.shared.loadSwarmDetail(id: id) {
+        let sk = primaryServerKey
+        if swarmBoardMessages[id] == nil, let cached = await RelayDiskCache.shared.loadSwarmDetail(id: id, serverKey: sk) {
             if swarm(id: id) == nil { upsertSwarm(cached.swarm) }
             swarmBoardMessages[id] = cached.messages.sorted { $0.seq < $1.seq }
         }
@@ -61,7 +62,7 @@ extension AppStore {
                 messages: sorted,
                 updatedAt: Date().timeIntervalSince1970 * 1000
             )
-            Task { await RelayDiskCache.shared.saveSwarmDetail(snapshot) }
+            trackTask { await RelayDiskCache.shared.saveSwarmDetail(snapshot, serverKey: sk) }
         } catch {
             if let apiError = error as? RelayAPIError, case .server(let status, _) = apiError, status == 404 {
                 removeSwarmLocally(id)
@@ -89,14 +90,14 @@ extension AppStore {
                 swarmId: swarmId,
                 name: cleanName,
                 brief: cleanBrief,
-                agentId: agentId,
+                agentId: agentId.map { rawAgentId(for: $0) },
                 modelId: modelId,
                 workspace: workspace
             )
             withAnimation(.spring(response: 0.4, dampingFraction: 0.86)) {
                 upsertSwarm(res.swarm)
             }
-            Task { await self.loadSwarm(swarmId) }
+            trackTask { await self.loadSwarm(swarmId) }
             Haptics.success()
             showBanner("已派发工人 @\(res.member.name)", isError: false)
             return res.member
@@ -147,12 +148,17 @@ extension AppStore {
 
     func deleteSwarm(_ id: String) async {
         guard let api else { return }
+        let sk = primaryServerKey
         let swarmSnapshot = swarm(id: id)
-        let sessionSnapshots = sessions.filter { $0.swarmId == id || $0.id == swarmSnapshot?.coordinatorSessionId }
-        let removedIds = Set(sessionSnapshots.map(\.id))
+        let memberSessionIds = Set((swarmSnapshot?.members.map(\.sessionId) ?? []) + [swarmSnapshot?.coordinatorSessionId].compactMap { $0 })
+        let sessionSnapshots = primarySessions.filter {
+            $0.swarmId == id || memberSessionIds.contains($0.id)
+        }
+        let removedIds = Set(sessionSnapshots.map(\.id)).union(memberSessionIds)
         withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
             swarms.removeAll { $0.id == id }
-            sessions.removeAll { removedIds.contains($0.id) }
+            primarySessions.removeAll { removedIds.contains($0.id) }
+            rebuildMergedAgentsAndSessions()
         }
         swarmBoardMessages[id] = nil
         for sid in removedIds {
@@ -162,11 +168,16 @@ extension AppStore {
         Haptics.tap(.medium)
         do {
             try await api.deleteSwarm(id: id)
-            Task { await RelayDiskCache.shared.deleteSwarmDetail(id: id) }
+            trackTask {
+                await RelayDiskCache.shared.deleteSwarmDetail(id: id, serverKey: sk)
+                for sid in removedIds {
+                    await RelayDiskCache.shared.deleteAgentSession(id: sid, scope: .primary, serverKey: sk)
+                }
+            }
         } catch {
             withAnimation {
                 if let swarmSnapshot { upsertSwarm(swarmSnapshot) }
-                for s in sessionSnapshots { upsertSession(s) }
+                for s in sessionSnapshots { upsertSession(s, isLocal: false) }
             }
             showBanner("删除蜂群失败：\(error.localizedDescription)")
         }
@@ -184,16 +195,27 @@ extension AppStore {
     }
 
     func removeSwarmLocally(_ id: String) {
-        let coordId = swarm(id: id)?.coordinatorSessionId
-        let removedIds = Set(sessions.filter { $0.swarmId == id || (coordId != nil && $0.id == coordId) }.map(\.id))
+        let sk = primaryServerKey
+        let swarmSnapshot = swarm(id: id)
+        let memberSessionIds = Set((swarmSnapshot?.members.map(\.sessionId) ?? []) + [swarmSnapshot?.coordinatorSessionId].compactMap { $0 })
+        let removedIds = Set(
+            primarySessions.filter { $0.swarmId == id || memberSessionIds.contains($0.id) }.map(\.id)
+        ).union(memberSessionIds)
         withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
             swarms.removeAll { $0.id == id }
-            sessions.removeAll { removedIds.contains($0.id) }
+            primarySessions.removeAll { removedIds.contains($0.id) }
+            rebuildMergedAgentsAndSessions()
         }
         swarmBoardMessages[id] = nil
         for sid in removedIds {
             messages[sid] = nil
             removeAgentDraft(for: sid)
+        }
+        trackTask {
+            await RelayDiskCache.shared.deleteSwarmDetail(id: id, serverKey: sk)
+            for sid in removedIds {
+                await RelayDiskCache.shared.deleteAgentSession(id: sid, scope: .primary, serverKey: sk)
+            }
         }
     }
 

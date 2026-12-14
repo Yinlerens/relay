@@ -4,23 +4,29 @@ import UIKit
 final class RelayAppDelegate: NSObject, UIApplicationDelegate {
     func application(
         _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        // Register UNUserNotificationCenter delegate at launch so cold-start notification taps are never dropped.
+        NotificationManager.shared.configure()
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
         supportedInterfaceOrientationsFor window: UIWindow?
     ) -> UIInterfaceOrientationMask {
-        if UIDevice.current.userInterfaceIdiom == .pad {
-            return .all
-        }
-        return TgOrientationLock.allowLandscape ? .allButUpsideDown : .portrait
+        RelayOrientationLock.supportedInterfaceOrientations(for: window)
     }
 }
 
 @main
 struct RelayApp: App {
     @UIApplicationDelegateAdaptor(RelayAppDelegate.self) private var appDelegate
-    @State private var store = AppStore()
-    @State private var wuwaStore = WuwaStore()
-    @State private var zzzStore = ZzzStore()
-    @State private var tgStore = TgStore()
-    @State private var parkStore = ParkStore()
+    @State private var store: AppStore
+    @State private var wuwaStore: WuwaStore
+    @State private var zzzStore: ZzzStore
+    @State private var tgStore: TgStore
+    @State private var parkStore: ParkStore
     @AppStorage(SettingsKey.appearance) private var appearance: AppearanceMode = .system
 
     init() {
@@ -33,6 +39,58 @@ struct RelayApp: App {
         if let serif = large.fontDescriptor.withDesign(.serif) {
             UINavigationBar.appearance().largeTitleTextAttributes = [.font: UIFont(descriptor: serif, size: 34)]
         }
+
+        // Synchronous composition root: wire all store dependencies before any `.task` runs (eliminates startup races).
+        let appStore = AppStore()
+        let wuwa = WuwaStore()
+        let zzz = ZzzStore()
+        let tg = TgStore()
+        let park = ParkStore()
+
+        appStore.tgStore = tg
+        wuwa.relayAPIProvider = { [weak appStore] in appStore?.api }
+        wuwa.onBanner = { [weak appStore] message, isError in
+            appStore?.showBanner(message, isError: isError)
+        }
+        zzz.relayAPIProvider = { [weak appStore] in appStore?.api }
+        zzz.onBanner = { [weak appStore] message, isError in
+            appStore?.showBanner(message, isError: isError)
+        }
+        tg.relayAPIProvider = { [weak appStore] in appStore?.api }
+        tg.onBanner = { [weak appStore] message, isError in
+            appStore?.showBanner(message, isError: isError)
+        }
+        park.onBanner = { [weak appStore] message, isError in
+            appStore?.showBanner(message, isError: isError)
+        }
+
+        // Register external module caches into the shared cache coordinator for unified Settings stats & clearing.
+        SharedCacheCoordinator.shared.register(
+            id: "wuwa.images",
+            usageBytes: { await SharedCacheCoordinator.cachesSubdirectoryBytes(named: "WuwaArtCache") },
+            clear: { await WuwaImageCache.shared.clear() }
+        )
+        SharedCacheCoordinator.shared.register(
+            id: "zzz.images",
+            usageBytes: { await SharedCacheCoordinator.cachesSubdirectoryBytes(named: "ZzzArtCache") },
+            clear: { await ZzzImageCache.shared.clear() }
+        )
+        SharedCacheCoordinator.shared.register(
+            id: "tg.images",
+            usageBytes: { await SharedCacheCoordinator.cachesSubdirectoryBytes(named: "TgMediaThumbs") },
+            clear: { await TgImageCache.shared.clear() }
+        )
+        SharedCacheCoordinator.shared.register(
+            id: "park.images",
+            usageBytes: { await SharedCacheCoordinator.cachesSubdirectoryBytes(named: "RelayParkImages") },
+            clear: { await ParkImageLoader.shared.clearCache() }
+        )
+
+        _store = State(initialValue: appStore)
+        _wuwaStore = State(initialValue: wuwa)
+        _zzzStore = State(initialValue: zzz)
+        _tgStore = State(initialValue: tg)
+        _parkStore = State(initialValue: park)
     }
 
     var body: some Scene {
@@ -45,23 +103,6 @@ struct RelayApp: App {
                 .environment(parkStore)
                 .onAppear {
                     appearance.applyToWindows()
-                    NotificationManager.shared.configure()
-                    store.tgStore = tgStore
-                    wuwaStore.relayAPIProvider = { [weak store] in store?.api }
-                    wuwaStore.onBanner = { [weak store] message, isError in
-                        store?.showBanner(message, isError: isError)
-                    }
-                    zzzStore.relayAPIProvider = { [weak store] in store?.api }
-                    zzzStore.onBanner = { [weak store] message, isError in
-                        store?.showBanner(message, isError: isError)
-                    }
-                    tgStore.relayAPIProvider = { [weak store] in store?.api }
-                    tgStore.onBanner = { [weak store] message, isError in
-                        store?.showBanner(message, isError: isError)
-                    }
-                    parkStore.onBanner = { [weak store] message, isError in
-                        store?.showBanner(message, isError: isError)
-                    }
                 }
                 .onChange(of: appearance) { _, mode in
                     mode.applyToWindows()
@@ -80,83 +121,88 @@ struct RootView: View {
     @Environment(ParkStore.self) private var parkStore
     @Environment(\.scenePhase) private var scenePhase
 
+    private var pairingAlertTitle: String {
+        guard let req = store.pendingPairing else { return "" }
+        return req.isLocal ? "连接到新的局域网电脑节点？" : "连接到新的 Relay 服务端？"
+    }
+
     var body: some View {
-        ZStack {
-            if store.isPaired {
-                SessionListView()
-                    .transition(.opacity.combined(with: .scale(scale: 1.02)))
-            } else {
-                ConnectView()
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
-            }
-        }
-        .animation(.spring(response: 0.55, dampingFraction: 0.88), value: store.isPaired)
-        .overlay(alignment: .top) {
-            if let banner = store.banner {
-                BannerView(banner: banner)
-                    .padding(.top, 4)
-                    .padding(.horizontal, 20)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                    .onTapGesture {
-                        if let cid = banner.tavernCharacterId {
-                            store.pendingOpenTavernCharacterId = cid
-                        } else if let sid = banner.sessionId {
-                            store.requestOpenSession(sid)
+        // Super-app shell is always accessible so local modules (Games / Park) work without requiring server pairing.
+        SessionListView()
+            .overlay(alignment: .top) {
+                if let banner = store.banner {
+                    BannerView(banner: banner)
+                        .padding(.top, 4)
+                        .padding(.horizontal, 20)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .onTapGesture {
+                            if let cid = banner.tavernCharacterId {
+                                store.pendingOpenTavernCharacterId = cid
+                            } else if let sid = banner.sessionId {
+                                store.requestOpenSession(sid)
+                            }
+                            withAnimation(.easeOut(duration: 0.2)) { store.banner = nil }
                         }
-                        withAnimation(.easeOut(duration: 0.2)) { store.banner = nil }
-                    }
+                }
             }
-        }
-        .task(id: store.isPaired) {
-            if store.isPaired {
+            .task(id: "\(store.isPaired)|\(store.isLocalNodeConfigured)") {
                 await store.start()
-                if wuwaStore.hasBootstrapped {
-                    await wuwaStore.syncFromRelayServer()
-                }
-                if zzzStore.hasBootstrapped {
-                    await zzzStore.syncFromRelayServer()
-                }
-            }
-        }
-        .onChange(of: scenePhase) { _, phase in
-            store.scenePhaseChanged(phase)
-            parkStore.handleScenePhase(phase)
-        }
-        .overlay {
-            if parkStore.shouldShowBackgroundShield(scenePhase: scenePhase, activeHomeSection: store.homeSection) {
-                ZStack {
-                    Rectangle()
-                        .fill(.ultraThinMaterial)
-                        .ignoresSafeArea()
-                    VStack(spacing: 12) {
-                        Image(systemName: "lock.shield.fill")
-                            .font(.system(size: 36, weight: .semibold))
-                            .foregroundStyle(ParkTheme.tint)
-                        Text("Relay 隐私防窥保护中")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(Palette.textSecondary)
+                if store.isPaired {
+                    if wuwaStore.hasBootstrapped {
+                        await wuwaStore.syncFromRelayServer()
+                    }
+                    if zzzStore.hasBootstrapped {
+                        await zzzStore.syncFromRelayServer()
                     }
                 }
-                .transition(.opacity)
             }
-        }
-        .alert(
-            "连接到新的 Relay 服务端？",
-            isPresented: Binding(
-                get: { store.pendingPairing != nil },
-                set: { presented in
-                    if !presented { store.pendingPairing = nil }
+            .onChange(of: scenePhase) { _, phase in
+                store.scenePhaseChanged(phase)
+                parkStore.handleScenePhase(phase)
+            }
+            .overlay {
+                if parkStore.shouldShowBackgroundShield(scenePhase: scenePhase, activeHomeSection: store.homeSection) {
+                    ZStack {
+                        Rectangle()
+                            .fill(.ultraThinMaterial)
+                            .ignoresSafeArea()
+                        VStack(spacing: 12) {
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 36, weight: .semibold))
+                                .foregroundStyle(ParkTheme.tint)
+                            Text("Relay 隐私防窥保护中")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(Palette.textSecondary)
+                        }
+                    }
+                    .transition(.opacity)
                 }
-            ),
-            presenting: store.pendingPairing
-        ) { request in
-            Button("连接") {
-                Task { await store.confirmPairing(request) }
             }
-            Button("取消", role: .cancel) {}
-        } message: { request in
-            Text("\(request.serverURL)\n令牌将安全保存在钥匙串中。")
-        }
+            .alert(
+                pairingAlertTitle,
+                isPresented: Binding(
+                    get: { store.pendingPairing != nil },
+                    set: { presented in
+                        if !presented { store.pendingPairing = nil }
+                    }
+                ),
+                presenting: store.pendingPairing
+            ) { request in
+                Button("连接") {
+                    Task { await store.confirmPairing(request) }
+                }
+                Button("取消", role: .cancel) {}
+            } message: { request in
+                if request.isLocal {
+                    if request.isPrivateLANHost {
+                        Text("\(request.serverURL)\n该节点仅用于局域网 Agent 会话，访问令牌将保存在系统钥匙串中。")
+                    } else {
+                        Text("\(request.serverURL)\n警告：该地址不是局域网/私有网络地址，请确认来源完全可信后再连接。令牌将保存在系统钥匙串中。")
+                    }
+                } else {
+                    Text("\(request.serverURL)\n令牌将安全保存在系统钥匙串中。")
+                }
+            }
     }
 }
 

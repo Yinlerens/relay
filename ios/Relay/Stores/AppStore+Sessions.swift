@@ -6,16 +6,18 @@ extension AppStore {
     func createSession(agentId: String, cwd: String? = nil) async -> SessionSummary? {
         guard let targetApi = api(forAgent: agentId) else { return nil }
         let local = isLocalAgent(agentId)
+        let rawAgent = rawAgentId(for: agentId)
         creatingAgentIds.insert(agentId)
         defer { creatingAgentIds.remove(agentId) }
         do {
-            let created = try await targetApi.createSession(agentId: agentId, cwd: cwd)
+            let created = try await targetApi.createSession(agentId: rawAgent, cwd: cwd)
             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
                 upsertSession(created, isLocal: local)
             }
-            if messages[created.id] == nil { messages[created.id] = [] }
+            let routeId = routingTable.routeSessionId(forRaw: created.id, isLocal: local)
+            if messages[routeId] == nil { messages[routeId] = [] }
             Haptics.success()
-            return created
+            return session(routeId) ?? created
         } catch {
             Haptics.error()
             showBanner("新建会话失败：\(error.localizedDescription)")
@@ -25,9 +27,19 @@ extension AppStore {
 
     func loadSession(_ id: String) async {
         guard api(forSession: id) != nil else { return }
+        let scope = nodeScope(forSession: id)
+        let sk = cacheServerKey(forScope: scope)
+        let rawId = rawSessionId(for: id)
         if messages[id] == nil {
-            if let cached = await RelayDiskCache.shared.loadAgentSession(id: id) {
-                messages[id] = cached.messages.sorted { $0.createdAt < $1.createdAt }
+            if let cached = await RelayDiskCache.shared.loadAgentSession(id: rawId, scope: scope, serverKey: sk) {
+                let normalized = cached.messages
+                    .map { msg -> Message in
+                        var copy = msg
+                        copy.sessionId = id
+                        return copy
+                    }
+                    .sorted { $0.createdAt < $1.createdAt }
+                messages[id] = normalized
             } else {
                 loadingSessions.insert(id)
             }
@@ -39,25 +51,35 @@ extension AppStore {
     func reloadMessages(_ id: String) async {
         guard let targetApi = api(forSession: id) else { return }
         let local = isLocalSession(id)
+        let scope: RelayNodeScope = local ? .local : .primary
+        let sk = cacheServerKey(forScope: scope)
+        let rawId = rawSessionId(for: id)
         do {
-            let detail = try await targetApi.session(id: id)
+            let detail = try await targetApi.session(id: rawId)
             flushDeltas()
-            if session(detail.session.id) != detail.session {
-                upsertSession(detail.session, isLocal: local)
-            }
-            let sorted = detail.messages.sorted { $0.createdAt < $1.createdAt }
-            if messages[id] != sorted {
-                messages[id] = sorted
+            upsertSession(detail.session, isLocal: local)
+            let routeId = routingTable.routeSessionId(forRaw: detail.session.id, isLocal: local)
+            let sorted = detail.messages
+                .map { msg -> Message in
+                    var copy = msg
+                    copy.sessionId = routeId
+                    return copy
+                }
+                .sorted { $0.createdAt < $1.createdAt }
+            if messages[routeId] != sorted {
+                messages[routeId] = sorted
             }
             let snapshot = CachedAgentSession(
                 session: detail.session,
                 messages: sorted,
                 updatedAt: Date().timeIntervalSince1970 * 1000
             )
-            Task { await RelayDiskCache.shared.saveAgentSession(snapshot) }
+            trackTask {
+                await RelayDiskCache.shared.saveAgentSession(snapshot, scope: scope, serverKey: sk)
+            }
         } catch {
             if let apiError = error as? RelayAPIError, case .server(let status, _) = apiError, status == 404 {
-                removeSessionLocally(id)
+                removeSessionLocally(id, expectedScope: scope)
             } else if messages[id] == nil {
                 showBanner(error.localizedDescription)
             }
@@ -68,13 +90,14 @@ extension AppStore {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let targetApi = api(forSession: id), !trimmed.isEmpty else { return }
         let local = isLocalSession(id)
-        let previous = session(id)
+        let rawId = rawSessionId(for: id)
+        let previous = rawSessionSnapshot(routeId: id, isLocal: local)
         if var s = previous {
             s.title = trimmed
             replaceSessionInPlace(s, isLocal: local)
         }
         do {
-            let updated = try await targetApi.renameSession(id: id, title: trimmed)
+            let updated = try await targetApi.renameSession(id: rawId, title: trimmed)
             replaceSessionInPlace(updated, isLocal: local)
             Haptics.success()
         } catch {
@@ -86,7 +109,8 @@ extension AppStore {
     func setPinned(_ id: String, pinned: Bool) async {
         guard let targetApi = api(forSession: id) else { return }
         let local = isLocalSession(id)
-        let previous = session(id)
+        let rawId = rawSessionId(for: id)
+        let previous = rawSessionSnapshot(routeId: id, isLocal: local)
         if var s = previous {
             s.pinned = pinned
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
@@ -95,7 +119,7 @@ extension AppStore {
         }
         Haptics.selection()
         do {
-            let updated = try await targetApi.setSessionPinned(id: id, pinned: pinned)
+            let updated = try await targetApi.setSessionPinned(id: rawId, pinned: pinned)
             withAnimation(.spring(response: 0.36, dampingFraction: 0.86)) {
                 upsertSession(updated, isLocal: local)
             }
@@ -111,21 +135,26 @@ extension AppStore {
     func delete(_ id: String) async {
         guard let targetApi = api(forSession: id) else { return }
         let local = isLocalSession(id)
-        let snapshot = session(id)
+        let scope: RelayNodeScope = local ? .local : .primary
+        let sk = cacheServerKey(forScope: scope)
+        let rawId = rawSessionId(for: id)
+        let snapshot = rawSessionSnapshot(routeId: id, isLocal: local)
         withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
             if local {
-                localSessions.removeAll { $0.id == id }
+                localSessions.removeAll { $0.id == rawId }
             } else {
-                primarySessions.removeAll { $0.id == id }
+                primarySessions.removeAll { $0.id == rawId }
             }
             rebuildMergedAgentsAndSessions()
         }
         Haptics.tap(.medium)
         do {
-            try await targetApi.deleteSession(id: id)
+            try await targetApi.deleteSession(id: rawId)
             messages[id] = nil
             removeAgentDraft(for: id)
-            Task { await RelayDiskCache.shared.deleteAgentSession(id: id) }
+            trackTask {
+                await RelayDiskCache.shared.deleteAgentSession(id: rawId, scope: scope, serverKey: sk)
+            }
         } catch {
             if let snapshot {
                 withAnimation { upsertSession(snapshot, isLocal: local) }
@@ -161,8 +190,10 @@ extension AppStore {
     // MARK: - Config switching
 
     func setConfig(sessionId: String, kind: ConfigKind, configId: String? = nil, value: ConfigValue) async {
-        guard let targetApi = api(forSession: sessionId), let previous = session(sessionId) else { return }
+        guard let targetApi = api(forSession: sessionId) else { return }
         let local = isLocalSession(sessionId)
+        let rawId = rawSessionId(for: sessionId)
+        guard let previous = rawSessionSnapshot(routeId: sessionId, isLocal: local) else { return }
         let key = configKey(sessionId, kind, configId)
         guard !pendingConfigKeys.contains(key) else { return }
 
@@ -191,7 +222,7 @@ extension AppStore {
         pendingConfigKeys.insert(key)
         defer { pendingConfigKeys.remove(key) }
         do {
-            let updated = try await targetApi.setConfig(sessionId: sessionId, kind: kind, configId: configId, value: value)
+            let updated = try await targetApi.setConfig(sessionId: rawId, kind: kind, configId: configId, value: value)
             withAnimation(.snappy(duration: 0.25)) {
                 replaceSessionInPlace(updated, isLocal: local)
             }
@@ -209,6 +240,7 @@ extension AppStore {
         guard let targetApi = api(forSession: sessionId) else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
+        let rawId = rawSessionId(for: sessionId)
 
         let localId = "local-\(UUID().uuidString)"
         let local = Message(
@@ -226,13 +258,17 @@ extension AppStore {
         Haptics.tap(.soft)
 
         do {
-            let result = try await targetApi.prompt(sessionId: sessionId, text: trimmed, attachmentIds: attachments.map(\.id))
+            let result = try await targetApi.prompt(sessionId: rawId, text: trimmed, attachmentIds: attachments.map(\.id))
             if var list = messages[sessionId] {
                 list.removeAll { $0.id == localId }
                 messages[sessionId] = list
             }
-            insertIfAbsent(result.userMessage)
-            insertIfAbsent(result.assistantMessage)
+            var userMsg = result.userMessage
+            userMsg.sessionId = sessionId
+            var assistantMsg = result.assistantMessage
+            assistantMsg.sessionId = sessionId
+            insertIfAbsent(userMsg)
+            insertIfAbsent(assistantMsg)
             return true
         } catch {
             withAnimation {
@@ -250,9 +286,10 @@ extension AppStore {
 
     func cancel(sessionId: String) async {
         guard let targetApi = api(forSession: sessionId) else { return }
+        let rawId = rawSessionId(for: sessionId)
         Haptics.tap(.rigid)
         do {
-            _ = try await targetApi.cancel(sessionId: sessionId)
+            _ = try await targetApi.cancel(sessionId: rawId)
         } catch {
             showBanner("停止失败：\(error.localizedDescription)")
         }
@@ -282,19 +319,30 @@ extension AppStore {
 
     // MARK: - Local session & message helpers
 
+    private func rawSessionSnapshot(routeId: String, isLocal: Bool) -> SessionSummary? {
+        let rawId = rawSessionId(for: routeId)
+        if isLocal {
+            return localSessions.first(where: { $0.id == rawId })
+        }
+        return primarySessions.first(where: { $0.id == rawId })
+    }
+
     func upsertSession(_ s: SessionSummary, isLocal: Bool? = nil) {
         let targetLocal = isLocal ?? (isLocalSession(s.id) || (primarySessions.first(where: { $0.id == s.id }) == nil && isLocalAgent(s.agentId)))
+        var raw = s
+        raw.id = rawSessionId(for: s.id)
         if targetLocal {
-            if let idx = localSessions.firstIndex(where: { $0.id == s.id }) {
-                localSessions[idx] = s
+            raw.agentId = rawAgentId(for: s.agentId)
+            if let idx = localSessions.firstIndex(where: { $0.id == raw.id }) {
+                localSessions[idx] = raw
             } else {
-                localSessions.append(s)
+                localSessions.append(raw)
             }
         } else {
-            if let idx = primarySessions.firstIndex(where: { $0.id == s.id }) {
-                primarySessions[idx] = s
+            if let idx = primarySessions.firstIndex(where: { $0.id == raw.id }) {
+                primarySessions[idx] = raw
             } else {
-                primarySessions.append(s)
+                primarySessions.append(raw)
             }
         }
         rebuildMergedAgentsAndSessions()
@@ -303,38 +351,65 @@ extension AppStore {
     /// Replace without reordering (used for config / rename so rows don't jump).
     func replaceSessionInPlace(_ s: SessionSummary, isLocal: Bool? = nil) {
         let targetLocal = isLocal ?? isLocalSession(s.id)
+        var raw = s
+        raw.id = rawSessionId(for: s.id)
         if targetLocal {
-            if let idx = localSessions.firstIndex(where: { $0.id == s.id }) {
-                localSessions[idx] = s
+            raw.agentId = rawAgentId(for: s.agentId)
+            if let idx = localSessions.firstIndex(where: { $0.id == raw.id }) {
+                localSessions[idx] = raw
             }
         } else {
-            if let idx = primarySessions.firstIndex(where: { $0.id == s.id }) {
-                primarySessions[idx] = s
+            if let idx = primarySessions.firstIndex(where: { $0.id == raw.id }) {
+                primarySessions[idx] = raw
             }
         }
-        if let idx = sessions.firstIndex(where: { $0.id == s.id }) {
-            sessions[idx] = s
+        let routeId = routingTable.routeSessionId(forRaw: raw.id, isLocal: targetLocal)
+        if let idx = sessions.firstIndex(where: { $0.id == routeId }) {
+            var routed = raw
+            routed.id = routeId
+            if targetLocal, let mappedAgent = routingTable.localAgentRouteByRawId[raw.agentId] {
+                routed.agentId = mappedAgent
+            }
+            sessions[idx] = routed
         } else {
-            upsertSession(s, isLocal: targetLocal)
+            upsertSession(raw, isLocal: targetLocal)
         }
     }
 
-    func removeSessionLocally(_ id: String) {
+    func removeSessionLocally(_ id: String, expectedScope: RelayNodeScope? = nil) {
+        let rawId = rawSessionId(for: id)
+        let targetScope = expectedScope ?? nodeScope(forSession: id)
+        if let expectedScope, session(id) != nil, nodeScope(forSession: id) != expectedScope {
+            // Never allow a delete event from one node to remove another node's session.
+            return
+        }
         withAnimation(.spring(response: 0.4, dampingFraction: 0.9)) {
-            localSessions.removeAll { $0.id == id }
-            primarySessions.removeAll { $0.id == id }
+            if targetScope == .local {
+                localSessions.removeAll { $0.id == rawId }
+            } else {
+                primarySessions.removeAll { $0.id == rawId }
+            }
             rebuildMergedAgentsAndSessions()
         }
         messages[id] = nil
         removeAgentDraft(for: id)
+        let sk = cacheServerKey(forScope: targetScope)
+        trackTask {
+            await RelayDiskCache.shared.deleteAgentSession(id: rawId, scope: targetScope, serverKey: sk)
+        }
     }
 
     func setRunning(_ sessionId: String, _ running: Bool) {
-        if let idx = localSessions.firstIndex(where: { $0.id == sessionId }), localSessions[idx].isRunning != running {
-            localSessions[idx].isRunning = running
-        }
-        if let idx = primarySessions.firstIndex(where: { $0.id == sessionId }), primarySessions[idx].isRunning != running {
-            primarySessions[idx].isRunning = running
+        let local = isLocalSession(sessionId)
+        let rawId = rawSessionId(for: sessionId)
+        if local {
+            if let idx = localSessions.firstIndex(where: { $0.id == rawId }), localSessions[idx].isRunning != running {
+                localSessions[idx].isRunning = running
+            }
+        } else {
+            if let idx = primarySessions.firstIndex(where: { $0.id == rawId }), primarySessions[idx].isRunning != running {
+                primarySessions[idx].isRunning = running
+            }
         }
         guard let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
         if sessions[idx].isRunning != running {
@@ -343,11 +418,16 @@ extension AppStore {
     }
 
     func updateSessionCommands(_ sessionId: String, _ commands: [SlashCommand]) {
-        if let idx = localSessions.firstIndex(where: { $0.id == sessionId }) {
-            localSessions[idx].availableCommands = commands
-        }
-        if let idx = primarySessions.firstIndex(where: { $0.id == sessionId }) {
-            primarySessions[idx].availableCommands = commands
+        let local = isLocalSession(sessionId)
+        let rawId = rawSessionId(for: sessionId)
+        if local {
+            if let idx = localSessions.firstIndex(where: { $0.id == rawId }) {
+                localSessions[idx].availableCommands = commands
+            }
+        } else {
+            if let idx = primarySessions.firstIndex(where: { $0.id == rawId }) {
+                primarySessions[idx].availableCommands = commands
+            }
         }
         if let idx = sessions.firstIndex(where: { $0.id == sessionId }) {
             sessions[idx].availableCommands = commands
@@ -355,13 +435,18 @@ extension AppStore {
     }
 
     func updateSessionUsage(_ sessionId: String, contextUsed: Int, contextSize: Int) {
-        if let idx = localSessions.firstIndex(where: { $0.id == sessionId }) {
-            if contextSize > 0 { localSessions[idx].contextSize = contextSize }
-            localSessions[idx].contextUsed = contextUsed
-        }
-        if let idx = primarySessions.firstIndex(where: { $0.id == sessionId }) {
-            if contextSize > 0 { primarySessions[idx].contextSize = contextSize }
-            primarySessions[idx].contextUsed = contextUsed
+        let local = isLocalSession(sessionId)
+        let rawId = rawSessionId(for: sessionId)
+        if local {
+            if let idx = localSessions.firstIndex(where: { $0.id == rawId }) {
+                if contextSize > 0 { localSessions[idx].contextSize = contextSize }
+                localSessions[idx].contextUsed = contextUsed
+            }
+        } else {
+            if let idx = primarySessions.firstIndex(where: { $0.id == rawId }) {
+                if contextSize > 0 { primarySessions[idx].contextSize = contextSize }
+                primarySessions[idx].contextUsed = contextUsed
+            }
         }
         if let idx = sessions.firstIndex(where: { $0.id == sessionId }) {
             if contextSize > 0 { sessions[idx].contextSize = contextSize }
