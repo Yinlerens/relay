@@ -63,9 +63,9 @@ struct ParkNovelReaderView: View {
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 28)
 
-                    HStack(spacing: 12) {
+                    ParkFlowLayout(horizontalSpacing: 10, verticalSpacing: 10) {
                         if let u = err.url ?? ParkJSRuntime.shared.cachedManifest(for: workItem.sourceKey)?.homepage {
-                            Button("内置网页登录/验证") {
+                            Button {
                                 let mf = ParkJSRuntime.shared.cachedManifest(for: workItem.sourceKey)
                                 webVerifyRequest = ParkWebSheetRequest(
                                     title: workItem.sourceName,
@@ -73,28 +73,39 @@ struct ParkNovelReaderView: View {
                                     sourceKey: workItem.sourceKey,
                                     domains: mf?.domains ?? []
                                 )
+                            } label: {
+                                Text("内置网页登录/验证")
+                                    .font(.system(size: 13.5, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 10)
+                                    .background(ParkTheme.tint, in: Capsule())
                             }
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 9)
-                            .background(ParkTheme.tint, in: Capsule())
+                            .buttonStyle(.pressable)
                         }
-                        Button("重试") {
+                        Button {
                             Task { await loadCurrentChapter() }
+                        } label: {
+                            Text("重试")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(theme.foreground)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(theme.foreground.opacity(0.1), in: Capsule())
                         }
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(theme.foreground)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
-                        .background(theme.foreground.opacity(0.1), in: Capsule())
+                        .buttonStyle(.plain)
                     }
+                    .padding(.horizontal, 24)
                 }
             } else if let content = chapterContent {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: CGFloat(parkStore.novelLineSpacing + 8)) {
-                            Color.clear.frame(height: 16).id("chapter-top")
+                            Color.clear.frame(height: 56).id("chapter-top")
 
                             Text(content.title.isEmpty ? currentChapter.title : content.title)
                                 .font(.system(
@@ -103,6 +114,7 @@ struct ParkNovelReaderView: View {
                                     design: parkStore.novelUseSerif ? .serif : .default
                                 ))
                                 .foregroundStyle(theme.foreground)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .padding(.bottom, 6)
 
                             ForEach(Array(content.paragraphs.enumerated()), id: \.offset) { idx, paragraph in
@@ -119,20 +131,24 @@ struct ParkNovelReaderView: View {
                             }
 
                             // End-of-chapter navigation card
-                            VStack(spacing: 12) {
+                            VStack(spacing: 14) {
                                 Divider().overlay(theme.secondaryForeground.opacity(0.25))
-                                HStack(spacing: 12) {
+                                HStack(spacing: 10) {
                                     if let prev = previousChapter {
                                         Button {
                                             switchChapter(to: prev, scrollProxy: proxy)
                                         } label: {
                                             Text("上一章")
                                                 .font(.system(size: 14, weight: .medium))
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
                                                 .foregroundStyle(theme.foreground)
-                                                .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 12)
-                                                .background(theme.foreground.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                                                .padding(.horizontal, 18)
+                                                .padding(.vertical, 13)
+                                                .background(theme.foreground.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                         }
+                                        .buttonStyle(.plain)
+                                        .layoutPriority(1)
                                     }
 
                                     if let next = nextChapter {
@@ -142,22 +158,25 @@ struct ParkNovelReaderView: View {
                                             Text("下一章 · \(next.title)")
                                                 .font(.system(size: 14, weight: .semibold))
                                                 .lineLimit(1)
+                                                .truncationMode(.tail)
                                                 .foregroundStyle(.white)
                                                 .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 12)
-                                                .padding(.horizontal, 12)
-                                                .background(ParkTheme.tint, in: RoundedRectangle(cornerRadius: 12))
+                                                .padding(.vertical, 13)
+                                                .padding(.horizontal, 14)
+                                                .background(ParkTheme.tint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                         }
+                                        .buttonStyle(.pressable)
                                     } else {
                                         Text("已读完最后一章")
                                             .font(.system(size: 13))
                                             .foregroundStyle(theme.secondaryForeground)
-                                            .padding(.vertical, 10)
+                                            .frame(maxWidth: .infinity)
+                                            .padding(.vertical, 12)
                                     }
                                 }
                             }
-                            .padding(.top, 18)
-                            .padding(.bottom, 84)
+                            .padding(.top, 20)
+                            .padding(.bottom, 108)
                         }
                         .padding(.horizontal, 22)
                         .contentShape(Rectangle())
@@ -183,7 +202,7 @@ struct ParkNovelReaderView: View {
         .statusBarHidden(!showControls)
         .sheet(isPresented: $showTypographySheet) {
             novelTypographySheet
-                .presentationDetents([.height(310)])
+                .presentationDetents([.height(410), .medium])
         }
         .sheet(isPresented: $showChapterDrawer) {
             chapterDrawerSheet
@@ -215,7 +234,7 @@ struct ParkNovelReaderView: View {
     }
 
     private func topHUD(theme: ParkNovelPaperTheme) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
                 dismiss()
             } label: {
@@ -225,19 +244,22 @@ struct ParkNovelReaderView: View {
                     .frame(width: 36, height: 36)
                     .background(theme.foreground.opacity(0.08), in: Circle())
             }
+            .buttonStyle(.plain)
+            .fixedSize()
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(workItem.title)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(theme.foreground)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 Text(currentChapter.title)
                     .font(.system(size: 11.5))
                     .foregroundStyle(theme.secondaryForeground)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Button {
                 parkStore.toggleFavorite(workItem)
@@ -246,41 +268,54 @@ struct ParkNovelReaderView: View {
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(parkStore.isFavorite(workItem) ? ParkTheme.tint : theme.foreground)
                     .frame(width: 36, height: 36)
+                    .background(theme.foreground.opacity(0.08), in: Circle())
             }
+            .buttonStyle(.plain)
+            .fixedSize()
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(theme.background.opacity(0.95))
+        .background(theme.background.opacity(0.96), ignoresSafeAreaEdges: .top)
         .overlay(alignment: .bottom) {
             Divider().overlay(theme.secondaryForeground.opacity(0.18))
         }
     }
 
     private func bottomHUD(theme: ParkNovelPaperTheme) -> some View {
-        HStack {
+        HStack(spacing: 4) {
             Button {
                 if let prev = previousChapter { currentChapter = prev }
             } label: {
                 VStack(spacing: 4) {
                     Image(systemName: "backward.end.fill")
-                    Text("上一章").font(.system(size: 11))
+                    Text("上一章")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .disabled(previousChapter == nil)
             .opacity(previousChapter == nil ? 0.35 : 1)
-
-            Spacer()
 
             Button {
                 showChapterDrawer = true
             } label: {
                 VStack(spacing: 4) {
                     Image(systemName: "list.bullet")
-                    Text("目录 (\(allChapters.count))").font(.system(size: 11))
+                    Text("目录")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
-
-            Spacer()
+            .buttonStyle(.plain)
 
             Button {
                 let nextTheme: ParkNovelPaperTheme = (theme == .obsidian) ? .parchment : .obsidian
@@ -288,39 +323,56 @@ struct ParkNovelReaderView: View {
             } label: {
                 VStack(spacing: 4) {
                     Image(systemName: theme == .obsidian ? "sun.max.fill" : "moon.fill")
-                    Text(theme == .obsidian ? "日间" : "夜间").font(.system(size: 11))
+                    Text(theme == .obsidian ? "日间" : "夜间")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
-
-            Spacer()
+            .buttonStyle(.plain)
 
             Button {
                 showTypographySheet = true
             } label: {
                 VStack(spacing: 4) {
                     Image(systemName: "textformat.size")
-                    Text("排版").font(.system(size: 11))
+                    Text("排版")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
-
-            Spacer()
+            .buttonStyle(.plain)
 
             Button {
                 if let next = nextChapter { currentChapter = next }
             } label: {
                 VStack(spacing: 4) {
                     Image(systemName: "forward.end.fill")
-                    Text("下一章").font(.system(size: 11))
+                    Text("下一章")
+                        .font(.system(size: 11, weight: .medium))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
             .disabled(nextChapter == nil)
             .opacity(nextChapter == nil ? 0.35 : 1)
         }
         .font(.system(size: 16, weight: .medium))
         .foregroundStyle(theme.foreground)
-        .padding(.horizontal, 24)
-        .padding(.vertical, 12)
-        .background(theme.background.opacity(0.96))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(theme.background.opacity(0.97), ignoresSafeAreaEdges: .bottom)
         .overlay(alignment: .top) {
             Divider().overlay(theme.secondaryForeground.opacity(0.18))
         }
@@ -328,84 +380,153 @@ struct ParkNovelReaderView: View {
 
     private var novelTypographySheet: some View {
         @Bindable var bindablePark = parkStore
+        let swatchColumns = [
+            GridItem(.flexible(), spacing: 10),
+            GridItem(.flexible(), spacing: 10),
+        ]
 
         return NavigationStack {
-            VStack(alignment: .leading, spacing: 18) {
-                // Paper Theme Swatches
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("护眼纸张背景")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(Palette.textSecondary)
-                    HStack(spacing: 10) {
-                        ForEach(ParkNovelPaperTheme.allCases) { t in
-                            let selected = parkStore.novelTheme == t
-                            Button {
-                                Haptics.selection()
-                                parkStore.novelTheme = t
-                            } label: {
-                                Text(t.title)
-                                    .font(.system(size: 13, weight: selected ? .bold : .medium))
-                                    .foregroundStyle(t.foreground)
-                                    .frame(maxWidth: .infinity)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    // Paper Theme Swatches (2x2 grid so CJK names never wrap on narrow or large-text screens)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("护眼纸张背景")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(Palette.textSecondary)
+
+                        LazyVGrid(columns: swatchColumns, spacing: 10) {
+                            ForEach(ParkNovelPaperTheme.allCases) { t in
+                                let selected = parkStore.novelTheme == t
+                                Button {
+                                    Haptics.selection()
+                                    parkStore.novelTheme = t
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Circle()
+                                            .fill(t.foreground)
+                                            .frame(width: 8, height: 8)
+                                        Text(t.title)
+                                            .font(.system(size: 13.5, weight: selected ? .bold : .medium))
+                                            .lineLimit(1)
+                                            .foregroundStyle(t.foreground)
+                                        Spacer(minLength: 4)
+                                        if selected {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .font(.system(size: 14))
+                                                .foregroundStyle(ParkTheme.tint)
+                                        }
+                                    }
+                                    .padding(.horizontal, 12)
                                     .padding(.vertical, 11)
-                                    .background(t.background, in: RoundedRectangle(cornerRadius: 12))
+                                    .background(t.background, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 12)
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
                                             .stroke(selected ? ParkTheme.tint : Palette.hairlineStrong, lineWidth: selected ? 2 : 0.8)
                                     )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+
+                    // Font Size
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("正文字号")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(Palette.textPrimary)
+                            Spacer()
+                            Text(String(format: "%.1f pt", parkStore.novelFontSize))
+                                .font(RelayFont.mono(12.5, weight: .semibold))
+                                .foregroundStyle(ParkTheme.tint)
+                        }
+                        HStack(spacing: 12) {
+                            Button {
+                                parkStore.novelFontSize = max(14, parkStore.novelFontSize - 0.5)
+                            } label: {
+                                Text("A-")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .frame(width: 36, height: 32)
+                                    .background(Palette.fieldFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+
+                            Slider(value: $bindablePark.novelFontSize, in: 14...28, step: 0.5)
+                                .tint(ParkTheme.tint)
+
+                            Button {
+                                parkStore.novelFontSize = min(28, parkStore.novelFontSize + 0.5)
+                            } label: {
+                                Text("A+")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .frame(width: 36, height: 32)
+                                    .background(Palette.fieldFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             }
                             .buttonStyle(.plain)
                         }
                     }
+
+                    // Line Spacing
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("段落行距")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(Palette.textPrimary)
+                            Spacer()
+                            Text(String(format: "%.1f pt", parkStore.novelLineSpacing))
+                                .font(RelayFont.mono(12.5, weight: .semibold))
+                                .foregroundStyle(ParkTheme.tint)
+                        }
+                        Slider(value: $bindablePark.novelLineSpacing, in: 4...16, step: 0.5)
+                            .tint(ParkTheme.tint)
+                    }
+
+                    // Serif / Sans toggle
+                    Toggle("衬线书宋字体排版", isOn: $bindablePark.novelUseSerif)
+                        .font(.system(size: 14.5, weight: .medium))
                 }
-
-                // Font Size
-                HStack(spacing: 12) {
-                    Text("字号 \(Int(parkStore.novelFontSize))")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .frame(width: 62, alignment: .leading)
-                    Slider(value: $bindablePark.novelFontSize, in: 14...28, step: 0.5)
-                        .tint(ParkTheme.tint)
-                }
-
-                // Line Spacing
-                HStack(spacing: 12) {
-                    Text("行距 \(Int(parkStore.novelLineSpacing))")
-                        .font(.system(size: 13.5, weight: .medium))
-                        .frame(width: 62, alignment: .leading)
-                    Slider(value: $bindablePark.novelLineSpacing, in: 4...16, step: 0.5)
-                        .tint(ParkTheme.tint)
-                }
-
-                // Serif / Sans toggle
-                Toggle("衬线书宋字体排版", isOn: $bindablePark.novelUseSerif)
-                    .font(.system(size: 14, weight: .medium))
-
-                Spacer()
+                .padding(20)
             }
-            .padding(20)
             .navigationTitle("阅读排版")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showTypographySheet = false }
+                        .fontWeight(.semibold)
+                }
+            }
         }
     }
 
     private var chapterDrawerSheet: some View {
         NavigationStack {
-            List(allChapters) { ch in
-                Button {
-                    currentChapter = ch
-                    showChapterDrawer = false
-                } label: {
-                    HStack {
-                        Text(ch.title)
-                            .font(.system(size: 14.5, weight: ch.id == currentChapter.id ? .bold : .regular))
-                            .foregroundStyle(ch.id == currentChapter.id ? ParkTheme.tint : Palette.textPrimary)
-                        Spacer()
-                        if ch.id == currentChapter.id {
-                            Image(systemName: "checkmark")
-                                .foregroundStyle(ParkTheme.tint)
+            ScrollViewReader { proxy in
+                List(allChapters) { ch in
+                    Button {
+                        currentChapter = ch
+                        showChapterDrawer = false
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(ch.title)
+                                .font(.system(size: 14.5, weight: ch.id == currentChapter.id ? .bold : .regular))
+                                .foregroundStyle(ch.id == currentChapter.id ? ParkTheme.tint : Palette.textPrimary)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if ch.id == currentChapter.id {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(ParkTheme.tint)
+                                    .fixedSize()
+                            }
                         }
                     }
+                    .id(ch.id)
+                }
+                .onAppear {
+                    proxy.scrollTo(currentChapter.id, anchor: .center)
                 }
             }
             .navigationTitle("章节目录 (\(allChapters.count))")

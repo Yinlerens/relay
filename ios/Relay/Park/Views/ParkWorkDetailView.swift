@@ -23,6 +23,7 @@ struct ParkWorkDetailView: View {
     @State private var loadError: ParkPluginError?
     @State private var unblurCoverOverride = false
     @State private var chaptersReversed = false
+    @State private var expandedTagGroupIds: Set<String> = []
 
     // Media consumer fullScreenCovers / sheets
     @State private var novelLaunch: ParkChapterLaunchContext?
@@ -58,16 +59,18 @@ struct ParkWorkDetailView: View {
                 } else if let err = loadError {
                     errorRecoverySection(error: err)
                 } else if let detail {
-                    primaryActionBar(detail: detail)
+                    primaryActionBar(detail: detail, isFavorite: isFav)
 
                     if !detail.description.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 8) {
                             Text("简介")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 14.5, weight: .bold))
                                 .foregroundStyle(Palette.textPrimary)
                             Text(detail.description)
                                 .font(.system(size: 14))
+                                .lineSpacing(4)
                                 .foregroundStyle(Palette.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .textSelection(.enabled)
                         }
                         .padding(14)
@@ -107,7 +110,7 @@ struct ParkWorkDetailView: View {
                 }
             }
             .padding(16)
-            .padding(.bottom, 32)
+            .padding(.bottom, 56)
         }
         .background(Palette.canvas.ignoresSafeArea())
         .navigationTitle(currentItem.title)
@@ -172,47 +175,38 @@ struct ParkWorkDetailView: View {
     // MARK: - Header Card
 
     private func headerCard(item: ParkWorkItem, isFavorite: Bool) -> some View {
-        HStack(alignment: .top, spacing: 14) {
-            if !item.effectiveCover.isEmpty {
-                let shouldBlur = (parkStore.coverBlurEnabled || item.coverBlurred) && !unblurCoverOverride
-                ParkRemoteImageView(
-                    urlString: item.effectiveCover,
-                    sourceKey: item.sourceKey,
-                    headers: parkStore.imageHeaders(for: item.sourceKey),
-                    decrypt: parkStore.imageDecrypt(for: item.sourceKey),
-                    blurred: shouldBlur
-                )
-                .frame(width: 112, height: 156)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .onTapGesture {
-                    if parkStore.coverBlurEnabled || item.coverBlurred {
-                        Haptics.selection()
-                        unblurCoverOverride.toggle()
-                    }
+        let shouldBlur = (parkStore.coverBlurEnabled || item.coverBlurred) && !unblurCoverOverride
+
+        return HStack(alignment: .top, spacing: 14) {
+            ParkBoundedCoverView(
+                urlString: item.effectiveCover,
+                fallbacks: Array(item.coverImages.dropFirst()),
+                sourceKey: item.sourceKey,
+                headers: parkStore.imageHeaders(for: item.sourceKey),
+                decrypt: parkStore.imageDecrypt(for: item.sourceKey),
+                blurred: shouldBlur,
+                fallbackSymbol: item.mediaKind == "novel" ? "book.closed.fill" : "headphones",
+                fallbackCaption: item.sourceName,
+                cornerRadius: 14
+            )
+            .frame(width: 104, height: 146)
+            .onTapGesture {
+                if parkStore.coverBlurEnabled || item.coverBlurred {
+                    Haptics.selection()
+                    unblurCoverOverride.toggle()
                 }
-            } else {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(ParkTheme.wash)
-                    VStack(spacing: 6) {
-                        Image(systemName: item.mediaKind == "novel" ? "book.closed.fill" : "headphones")
-                            .font(.system(size: 30))
-                            .foregroundStyle(ParkTheme.tint)
-                        Text(item.sourceName)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(ParkTheme.tint)
-                    }
-                }
-                .frame(width: 100, height: 136)
             }
 
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
+                // Source badge & copyable work code flow-wrapped so narrow screens never crush them
+                ParkFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
                     Text(item.sourceName)
                         .font(.system(size: 11, weight: .bold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(.white)
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
+                        .padding(.vertical, 3.5)
                         .background(ParkTheme.color(fromHex: item.sourceColor), in: Capsule())
 
                     if let code = item.workCode, !code.isEmpty {
@@ -221,45 +215,73 @@ struct ParkWorkDetailView: View {
                             Haptics.success()
                             parkStore.onBanner?("已复制编号 \(code)", false)
                         } label: {
-                            HStack(spacing: 3) {
+                            HStack(spacing: 4) {
                                 Text(code)
                                     .font(RelayFont.mono(11.5, weight: .semibold))
+                                    .lineLimit(1)
                                 Image(systemName: "doc.on.doc")
                                     .font(.system(size: 10))
                             }
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(Palette.textPrimary)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2.5)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
                             .background(Palette.fieldFill, in: Capsule())
                         }
+                        .buttonStyle(.plain)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(item.title)
-                    .font(RelayFont.display(18, weight: .bold))
+                    .font(RelayFont.display(17.5, weight: .bold))
                     .foregroundStyle(Palette.textPrimary)
+                    .lineLimit(4)
+                    .fixedSize(horizontal: false, vertical: true)
                     .textSelection(.enabled)
 
                 if !item.authors.isEmpty {
                     Text("作者：" + item.authors.joined(separator: "、"))
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Palette.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
-                HStack(spacing: 10) {
-                    if let pages = item.pages, pages > 0 {
-                        Label("\(pages) 页", systemImage: "doc.richtext")
+                // Meta chips flow-wrapped so pages / duration / size / date never stack vertically
+                let hasMeta = (item.pages ?? 0) > 0
+                    || !(item.duration ?? "").isEmpty
+                    || !(item.uploaded ?? "").isEmpty
+                    || !(detail?.size ?? "").isEmpty
+                if hasMeta {
+                    ParkFlowLayout(horizontalSpacing: 8, verticalSpacing: 5) {
+                        if let pages = item.pages, pages > 0 {
+                            Label("\(pages) 页", systemImage: "doc.richtext")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        if let dur = item.duration, !dur.isEmpty {
+                            Label(dur, systemImage: "clock")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        if let size = detail?.size, !size.isEmpty {
+                            Label(size, systemImage: "internaldrive")
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        if let date = item.uploaded, !date.isEmpty {
+                            Text(date)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
                     }
-                    if let dur = item.duration, !dur.isEmpty {
-                        Label(dur, systemImage: "clock")
-                    }
-                    if let date = item.uploaded, !date.isEmpty {
-                        Text(date)
-                    }
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Palette.textTertiary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .font(.system(size: 12))
-                .foregroundStyle(Palette.textTertiary)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -268,7 +290,7 @@ struct ParkWorkDetailView: View {
 
     // MARK: - Primary Action Bar
 
-    private func primaryActionBar(detail: ParkWorkDetail) -> some View {
+    private func primaryActionBar(detail: ParkWorkDetail, isFavorite: Bool) -> some View {
         let saved = parkStore.savedRecord(for: detail.item)
         let chapters = detail.effectiveChapters
         let resumeChapter: ParkChapter = {
@@ -277,41 +299,107 @@ struct ParkWorkDetailView: View {
             }
             return chapters.first ?? ParkChapter(id: detail.singleChapterId, title: "正篇")
         }()
+        let supportsComments = detail.commentsCount != nil
+            || ParkJSRuntime.shared.cachedManifest(for: detail.item.sourceKey)?.capabilities.comments == true
 
-        return HStack(spacing: 10) {
+        return VStack(spacing: 10) {
             Button {
                 launchPrimaryConsumer(detail: detail, targetChapter: resumeChapter)
             } label: {
                 HStack(spacing: 8) {
                     Image(systemName: primaryButtonIcon(for: detail))
+                        .font(.system(size: 15, weight: .semibold))
+                        .fixedSize()
                     Text(primaryButtonTitle(for: detail, saved: saved))
                         .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 13)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .padding(.horizontal, 16)
                 .background(ParkTheme.tint, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             }
             .buttonStyle(.pressable)
 
-            if let webURL = detail.url, !webURL.isEmpty {
+            HStack(spacing: 10) {
                 Button {
-                    let mf = ParkJSRuntime.shared.cachedManifest(for: detail.item.sourceKey)
-                    webSheetRequest = ParkWebSheetRequest(
-                        title: detail.item.sourceName,
-                        urlString: webURL,
-                        sourceKey: detail.item.sourceKey,
-                        domains: mf?.domains ?? []
-                    )
+                    Haptics.selection()
+                    parkStore.toggleFavorite(detail.item)
                 } label: {
-                    Image(systemName: "globe")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(Palette.textPrimary)
-                        .frame(width: 46, height: 46)
-                        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Palette.hairlineStrong, lineWidth: 0.7))
+                    HStack(spacing: 6) {
+                        Image(systemName: isFavorite ? "bookmark.fill" : "bookmark")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text(isFavorite ? "已收藏" : "加入书架")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .foregroundStyle(isFavorite ? ParkTheme.tint : Palette.textPrimary)
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .padding(.horizontal, 10)
+                    .background(isFavorite ? ParkTheme.wash : Palette.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(isFavorite ? ParkTheme.tint.opacity(0.35) : Palette.hairlineStrong, lineWidth: 0.7)
+                    )
                 }
-                .accessibilityLabel("原站内置网页")
+                .buttonStyle(.pressable)
+
+                if supportsComments {
+                    Button {
+                        showCommentsSheet = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bubble.left.and.bubble.right")
+                                .font(.system(size: 13.5, weight: .semibold))
+                            Text(detail.commentsCount.map { "评论 (\($0))" } ?? "评论")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .foregroundStyle(Palette.textPrimary)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .padding(.horizontal, 10)
+                        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .stroke(Palette.hairlineStrong, lineWidth: 0.7)
+                        )
+                    }
+                    .buttonStyle(.pressable)
+                }
+
+                if let webURL = detail.url, !webURL.isEmpty {
+                    Button {
+                        let mf = ParkJSRuntime.shared.cachedManifest(for: detail.item.sourceKey)
+                        webSheetRequest = ParkWebSheetRequest(
+                            title: detail.item.sourceName,
+                            urlString: webURL,
+                            sourceKey: detail.item.sourceKey,
+                            domains: mf?.domains ?? []
+                        )
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 13.5, weight: .semibold))
+                            Text("原站")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .foregroundStyle(Palette.textPrimary)
+                        .frame(maxWidth: .infinity, minHeight: 42)
+                        .padding(.horizontal, 10)
+                        .background(Palette.surface, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .stroke(Palette.hairlineStrong, lineWidth: 0.7)
+                        )
+                    }
+                    .buttonStyle(.pressable)
+                    .accessibilityLabel("原站内置网页")
+                }
             }
         }
     }
@@ -420,6 +508,8 @@ struct ParkWorkDetailView: View {
                             blurred: parkStore.coverBlurEnabled
                         )
                         .frame(maxWidth: .infinity, minHeight: 180)
+                        .background(Palette.fieldFill)
+                        .clipped()
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
                 case "video":
@@ -431,15 +521,18 @@ struct ParkWorkDetailView: View {
                                 Image(systemName: "play.circle.fill")
                                     .font(.system(size: 32))
                                     .foregroundStyle(ParkTheme.tint)
+                                    .fixedSize()
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text("点击播放内嵌视频")
                                         .font(.system(size: 14.5, weight: .semibold))
                                         .foregroundStyle(Palette.textPrimary)
+                                        .lineLimit(1)
                                     Text("支持全屏横屏与进度条拖动")
                                         .font(.system(size: 12))
                                         .foregroundStyle(Palette.textSecondary)
+                                        .lineLimit(2)
                                 }
-                                Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
                             .padding(14)
                             .cardSurface(radius: 16)
@@ -474,99 +567,159 @@ struct ParkWorkDetailView: View {
 
             ForEach(gameResources) { res in
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack {
+                    VStack(alignment: .leading, spacing: 6) {
                         Text(res.title.isEmpty ? "资源包" : res.title)
                             .font(.system(size: 14.5, weight: .semibold))
-                        if let ver = res.version, !ver.isEmpty {
-                            Text("v\(ver)")
-                                .font(RelayFont.mono(11.5))
-                                .foregroundStyle(ParkTheme.tint)
-                        }
-                        Spacer()
-                        if let size = res.size, !size.isEmpty {
-                            Text(size)
-                                .font(RelayFont.mono(12))
-                                .foregroundStyle(Palette.textSecondary)
+                            .foregroundStyle(Palette.textPrimary)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if !(res.version ?? "").isEmpty || !(res.size ?? "").isEmpty {
+                            ParkFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
+                                if let ver = res.version, !ver.isEmpty {
+                                    Text("v\(ver)")
+                                        .font(RelayFont.mono(11.5, weight: .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .foregroundStyle(ParkTheme.tint)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2.5)
+                                        .background(ParkTheme.wash, in: Capsule())
+                                }
+                                if let size = res.size, !size.isEmpty {
+                                    Text(size)
+                                        .font(RelayFont.mono(11.5))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .foregroundStyle(Palette.textSecondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2.5)
+                                        .background(Palette.fieldFill, in: Capsule())
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
 
                     ForEach(res.channels) { ch in
                         let mapKey = "\(res.id)::\(ch.id)"
                         VStack(alignment: .leading, spacing: 8) {
-                            HStack {
+                            HStack(spacing: 10) {
                                 Label(ch.label, systemImage: ch.kind == "direct" ? "arrow.down.doc.fill" : "externaldrive.fill.badge.icloud")
                                     .font(.system(size: 13.5, weight: .medium))
                                     .foregroundStyle(Palette.textPrimary)
-                                Spacer()
+                                    .lineLimit(2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
                                 Button {
                                     resolveGameChannel(detail: detail, resource: res, channel: ch)
                                 } label: {
                                     if resolvingChannelId == mapKey {
                                         ProgressView().controlSize(.small)
-                                    } else {
-                                        Text(ch.requiresReply ? "回复并提取" : "获取链接")
-                                            .font(.system(size: 12.5, weight: .semibold))
-                                            .foregroundStyle(.white)
                                             .padding(.horizontal, 12)
                                             .padding(.vertical, 6)
+                                    } else {
+                                        Text(ch.requiresReply ? "回复提取" : "获取链接")
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .foregroundStyle(.white)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 7)
                                             .background(ParkTheme.tint, in: Capsule())
                                     }
                                 }
                                 .buttonStyle(.plain)
+                                .layoutPriority(1)
                             }
 
                             if let resolved = resolvedGameLinks[mapKey] {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    ForEach(Array(resolved.urls.enumerated()), id: \.offset) { idx, linkURL in
-                                        HStack {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    ForEach(Array(resolved.urls.enumerated()), id: \.offset) { _, linkURL in
+                                        HStack(spacing: 8) {
                                             Text(linkURL)
                                                 .font(RelayFont.mono(11.5))
                                                 .foregroundStyle(ParkTheme.tint)
                                                 .lineLimit(1)
-                                            Spacer()
-                                            Button("复制链接") {
+                                                .truncationMode(.middle)
+                                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                            Button {
                                                 UIPasteboard.general.string = linkURL
                                                 Haptics.success()
                                                 parkStore.onBanner?("已复制下载链接", false)
-                                            }
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                            if let openURL = URL(string: linkURL) {
-                                                Link("打开", destination: openURL)
+                                            } label: {
+                                                Text("复制")
                                                     .font(.system(size: 11.5, weight: .semibold))
+                                                    .lineLimit(1)
+                                                    .fixedSize(horizontal: true, vertical: false)
+                                                    .foregroundStyle(ParkTheme.tint)
+                                                    .padding(.horizontal, 9)
+                                                    .padding(.vertical, 4.5)
+                                                    .background(ParkTheme.wash, in: Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .layoutPriority(1)
+
+                                            if let openURL = URL(string: linkURL) {
+                                                Link(destination: openURL) {
+                                                    Text("打开")
+                                                        .font(.system(size: 11.5, weight: .semibold))
+                                                        .lineLimit(1)
+                                                        .fixedSize(horizontal: true, vertical: false)
+                                                        .foregroundStyle(Palette.textPrimary)
+                                                        .padding(.horizontal, 9)
+                                                        .padding(.vertical, 4.5)
+                                                        .background(Palette.surface, in: Capsule())
+                                                }
+                                                .layoutPriority(1)
                                             }
                                         }
                                     }
 
-                                    HStack(spacing: 12) {
-                                        if !resolved.extractionCode.isEmpty {
-                                            Button {
-                                                UIPasteboard.general.string = resolved.extractionCode
-                                                Haptics.success()
-                                                parkStore.onBanner?("已复制提取码: \(resolved.extractionCode)", false)
-                                            } label: {
-                                                Label("提取码: \(resolved.extractionCode)", systemImage: "doc.on.doc")
-                                                    .font(.system(size: 12, weight: .semibold))
-                                                    .foregroundStyle(ParkTheme.accentGold)
+                                    if !resolved.extractionCode.isEmpty || !resolved.archivePassword.isEmpty {
+                                        ParkFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                                            if !resolved.extractionCode.isEmpty {
+                                                Button {
+                                                    UIPasteboard.general.string = resolved.extractionCode
+                                                    Haptics.success()
+                                                    parkStore.onBanner?("已复制提取码: \(resolved.extractionCode)", false)
+                                                } label: {
+                                                    Label("提取码：\(resolved.extractionCode)", systemImage: "doc.on.doc")
+                                                        .font(.system(size: 12, weight: .semibold))
+                                                        .lineLimit(1)
+                                                        .foregroundStyle(ParkTheme.accentGold)
+                                                        .padding(.horizontal, 10)
+                                                        .padding(.vertical, 5.5)
+                                                        .background(ParkTheme.accentGold.opacity(0.12), in: Capsule())
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                            if !resolved.archivePassword.isEmpty {
+                                                Button {
+                                                    UIPasteboard.general.string = resolved.archivePassword
+                                                    Haptics.success()
+                                                    parkStore.onBanner?("已复制解压密码: \(resolved.archivePassword)", false)
+                                                } label: {
+                                                    Label("解压密码：\(resolved.archivePassword)", systemImage: "key.fill")
+                                                        .font(.system(size: 12, weight: .semibold))
+                                                        .lineLimit(1)
+                                                        .foregroundStyle(Palette.success)
+                                                        .padding(.horizontal, 10)
+                                                        .padding(.vertical, 5.5)
+                                                        .background(Palette.success.opacity(0.12), in: Capsule())
+                                                }
+                                                .buttonStyle(.plain)
                                             }
                                         }
-                                        if !resolved.archivePassword.isEmpty {
-                                            Button {
-                                                UIPasteboard.general.string = resolved.archivePassword
-                                                Haptics.success()
-                                                parkStore.onBanner?("已复制解压密码: \(resolved.archivePassword)", false)
-                                            } label: {
-                                                Label("解压密码: \(resolved.archivePassword)", systemImage: "key.fill")
-                                                    .font(.system(size: 12, weight: .semibold))
-                                                    .foregroundStyle(Palette.success)
-                                            }
-                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                 }
                                 .padding(10)
                                 .background(Palette.fieldFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             }
                         }
-                        .padding(10)
+                        .padding(11)
                         .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
                 }
@@ -576,52 +729,84 @@ struct ParkWorkDetailView: View {
         }
     }
 
-    // MARK: - Translated Tag Groups
+    // MARK: - Translated Tag Groups (Adaptive Wrapping Flow Layout)
 
     private func tagGroupsSection(detail: ParkWorkDetail) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 14) {
             ForEach(detail.tagGroups) { group in
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(group.label)
-                        .font(.system(size: 12.5, weight: .bold))
-                        .foregroundStyle(Palette.textSecondary)
+                let isExpanded = expandedTagGroupIds.contains(group.id)
+                let collapseLimit = 20
+                let visibleTags = isExpanded ? group.tags : Array(group.tags.prefix(collapseLimit))
 
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 7) {
-                            ForEach(group.tags) { tag in
-                                Button {
-                                    Haptics.selection()
-                                    parkStore.selectedSourceKey = detail.item.sourceKey
-                                    parkStore.searchScope = .currentSite
-                                    parkStore.executeSearch(
-                                        keywordOverride: tag.keyword,
-                                        filtersOverride: tag.filters,
-                                        forceSiteKey: detail.item.sourceKey
-                                    )
-                                    dismiss()
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Text(tag.displayName)
-                                            .font(.system(size: 12.5, weight: .medium))
-                                        if let cnt = tag.count, cnt > 0 {
-                                            Text("\(cnt)")
-                                                .font(.system(size: 10.5))
-                                                .foregroundStyle(Palette.textTertiary)
-                                        }
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text(group.label)
+                            .font(.system(size: 12.5, weight: .bold))
+                            .foregroundStyle(Palette.textSecondary)
+                        Spacer()
+                        if group.tags.count > collapseLimit {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    if isExpanded {
+                                        expandedTagGroupIds.remove(group.id)
+                                    } else {
+                                        expandedTagGroupIds.insert(group.id)
                                     }
-                                    .foregroundStyle(Palette.textPrimary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5.5)
-                                    .background(Palette.surface, in: Capsule())
-                                    .overlay(Capsule().stroke(Palette.hairlineStrong, lineWidth: 0.6))
                                 }
-                                .buttonStyle(.plain)
+                            } label: {
+                                Text(isExpanded ? "收起" : "展开全部 (\(group.tags.count))")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(ParkTheme.tint)
                             }
+                            .buttonStyle(.plain)
                         }
                     }
+
+                    ParkFlowLayout(horizontalSpacing: 7, verticalSpacing: 8) {
+                        ForEach(visibleTags) { tag in
+                            Button {
+                                Haptics.selection()
+                                parkStore.selectedSourceKey = detail.item.sourceKey
+                                parkStore.searchScope = .currentSite
+                                parkStore.executeSearch(
+                                    keywordOverride: tag.keyword,
+                                    filtersOverride: tag.filters,
+                                    forceSiteKey: detail.item.sourceKey
+                                )
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(tag.displayName)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    if let cnt = tag.count, cnt > 0 {
+                                        Text("\(cnt)")
+                                            .font(.system(size: 10.5))
+                                            .monospacedDigit()
+                                            .foregroundStyle(Palette.textTertiary)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                }
+                                .foregroundStyle(Palette.textPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Palette.canvas, in: Capsule())
+                                .overlay(Capsule().stroke(Palette.hairlineStrong, lineWidth: 0.6))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
         }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .cardSurface(radius: 16)
     }
 
     // MARK: - Chapters / Episodes Section
@@ -632,48 +817,61 @@ struct ParkWorkDetailView: View {
         let savedChapterId = parkStore.savedRecord(for: detail.item)?.lastChapterId
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 10) {
                 Text(detail.item.mediaKind == "video" ? "选集 (\(all.count))" : "章节目录 (\(all.count))")
-                    .font(.system(size: 15, weight: .bold))
+                    .font(.system(size: 15.5, weight: .bold))
+                    .foregroundStyle(Palette.textPrimary)
                 Spacer()
                 if all.count > 1 {
                     Button {
                         chaptersReversed.toggle()
                     } label: {
                         Label(chaptersReversed ? "倒序" : "正序", systemImage: "arrow.up.arrow.down")
-                            .font(.system(size: 12.5, weight: .medium))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(ParkTheme.tint)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(ParkTheme.wash, in: Capsule())
                     }
+                    .buttonStyle(.plain)
                 }
             }
 
-            LazyVStack(spacing: 8) {
+            LazyVStack(spacing: 9) {
                 ForEach(displayed) { ch in
                     let isLastRead = (savedChapterId == ch.id)
                     Button {
                         launchPrimaryConsumer(detail: detail, targetChapter: ch)
                     } label: {
-                        HStack {
+                        HStack(spacing: 10) {
                             Text(ch.title)
                                 .font(.system(size: 14, weight: isLastRead ? .semibold : .regular))
                                 .foregroundStyle(isLastRead ? ParkTheme.tint : Palette.textPrimary)
-                                .lineLimit(1)
-                            Spacer()
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
                             if isLastRead {
                                 Text("上次读到")
                                     .font(.system(size: 11, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(ParkTheme.tint)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 2)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
                                     .background(ParkTheme.wash, in: Capsule())
+                                    .layoutPriority(1)
                             }
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 11))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(Palette.textTertiary)
+                                .fixedSize()
                         }
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 12)
-                        .cardSurface(radius: 13)
+                        .padding(.vertical, 12.5)
+                        .cardSurface(radius: 14)
                     }
                     .buttonStyle(.plain)
                 }
@@ -686,30 +884,33 @@ struct ParkWorkDetailView: View {
     private func relatedWorksSection(items: [ParkWorkItem], title: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(.system(size: 15, weight: .bold))
+                .font(.system(size: 15.5, weight: .bold))
+                .foregroundStyle(Palette.textPrimary)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 12) {
+                HStack(alignment: .top, spacing: 12) {
                     ForEach(items.prefix(16)) { rel in
                         NavigationLink {
                             ParkWorkDetailView(initialItem: rel)
                         } label: {
-                            VStack(alignment: .leading, spacing: 6) {
-                                ParkRemoteImageView(
+                            VStack(alignment: .leading, spacing: 7) {
+                                ParkBoundedCoverView(
                                     urlString: rel.effectiveCover,
+                                    fallbacks: Array(rel.coverImages.dropFirst()),
                                     sourceKey: rel.sourceKey,
                                     headers: parkStore.imageHeaders(for: rel.sourceKey),
                                     decrypt: parkStore.imageDecrypt(for: rel.sourceKey),
-                                    blurred: parkStore.coverBlurEnabled || rel.coverBlurred
+                                    blurred: parkStore.coverBlurEnabled || rel.coverBlurred,
+                                    cornerRadius: 12
                                 )
-                                .frame(width: 116, height: 156)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .frame(width: 118, height: 158)
 
                                 Text(rel.title)
                                     .font(.system(size: 12.5, weight: .medium))
                                     .foregroundStyle(Palette.textPrimary)
                                     .lineLimit(2)
-                                    .frame(width: 116, alignment: .leading)
+                                    .multilineTextAlignment(.leading)
+                                    .frame(width: 118, minHeight: 34, alignment: .topLeading)
                             }
                         }
                         .buttonStyle(.plain)
@@ -723,36 +924,51 @@ struct ParkWorkDetailView: View {
         let mf = ParkJSRuntime.shared.cachedManifest(for: initialItem.sourceKey)
         let url = error.url ?? mf?.account?.loginUrl ?? mf?.homepage ?? ""
 
-        return VStack(alignment: .leading, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 14) {
             Text(error.message)
                 .font(.system(size: 14))
                 .foregroundStyle(Palette.textSecondary)
-            HStack(spacing: 10) {
+                .fixedSize(horizontal: false, vertical: true)
+
+            ParkFlowLayout(horizontalSpacing: 10, verticalSpacing: 8) {
                 if !url.isEmpty {
-                    Button("打开内置网页验证/登录") {
+                    Button {
                         webSheetRequest = ParkWebSheetRequest(
                             title: initialItem.sourceName,
                             urlString: url,
                             sourceKey: initialItem.sourceKey,
                             domains: mf?.domains ?? []
                         )
+                    } label: {
+                        Text("打开内置网页验证/登录")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 9)
+                            .background(ParkTheme.tint, in: Capsule())
                     }
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(ParkTheme.tint, in: Capsule())
+                    .buttonStyle(.pressable)
                 }
-                Button("重试") {
+                Button {
                     Task { await fetchDetail() }
+                } label: {
+                    Text("重试")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(Palette.textPrimary)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(Palette.fieldFill, in: Capsule())
                 }
-                .font(.system(size: 13.5, weight: .medium))
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Palette.fieldFill, in: Capsule())
+                .buttonStyle(.plain)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .cardSurface(radius: 16)
     }
 
@@ -859,40 +1075,52 @@ struct ParkCommentsSheet: View {
                 } else {
                     List {
                         ForEach(comments) { c in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
                                     Text(c.authorName)
                                         .font(.system(size: 13, weight: .semibold))
                                         .foregroundStyle(Palette.textPrimary)
-                                    Spacer()
+                                        .lineLimit(1)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
                                     if c.likes > 0 {
                                         Label("\(c.likes)", systemImage: "hand.thumbsup")
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(Palette.textTertiary)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
                                     }
-                                    Text(c.date)
-                                        .font(.system(size: 11.5))
-                                        .foregroundStyle(Palette.textTertiary)
+                                    if !c.date.isEmpty {
+                                        Text(c.date)
+                                            .font(.system(size: 11.5))
+                                            .foregroundStyle(Palette.textTertiary)
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
                                 }
                                 Text(c.text)
                                     .font(.system(size: 14))
+                                    .lineSpacing(3)
                                     .foregroundStyle(Palette.textPrimary)
+                                    .fixedSize(horizontal: false, vertical: true)
                                     .textSelection(.enabled)
 
                                 if !c.replies.isEmpty {
-                                    VStack(alignment: .leading, spacing: 5) {
+                                    VStack(alignment: .leading, spacing: 6) {
                                         ForEach(c.replies) { r in
                                             Text("\(r.authorName)：\(r.text)")
                                                 .font(.system(size: 12.5))
+                                                .lineSpacing(2.5)
                                                 .foregroundStyle(Palette.textSecondary)
+                                                .fixedSize(horizontal: false, vertical: true)
                                         }
                                     }
-                                    .padding(8)
+                                    .padding(10)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .background(Palette.fieldFill, in: RoundedRectangle(cornerRadius: 8))
+                                    .background(Palette.fieldFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                                 }
                             }
-                            .padding(.vertical, 4)
+                            .padding(.vertical, 6)
                         }
 
                         if hasNext {

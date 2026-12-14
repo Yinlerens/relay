@@ -27,12 +27,33 @@ struct ParkSiteWebSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                if isLoading {
-                    ProgressView()
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 4)
-                        .background(Palette.surface)
+                HStack(spacing: 8) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(ParkTheme.tint)
+                        .fixedSize()
+                    Text(displayHost)
+                        .font(RelayFont.mono(11.5))
+                        .foregroundStyle(Palette.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Text("独立沙箱")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(Palette.textTertiary)
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(Palette.surface)
+
+                Divider().overlay(Palette.hairline)
 
                 ParkInteractiveWebViewRepresentable(
                     initialURLString: request.urlString,
@@ -70,12 +91,19 @@ struct ParkSiteWebSheet: View {
                         } else {
                             Text("完成同步")
                                 .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .foregroundStyle(ParkTheme.tint)
                         }
                     }
                 }
             }
         }
+    }
+
+    private var displayHost: String {
+        let raw = currentURLString.isEmpty ? request.urlString : currentURLString
+        return URL(string: raw)?.host ?? raw
     }
 
     private func syncCookiesAndClose() {
@@ -231,22 +259,32 @@ struct ParkSiteManagerSheet: View {
                 }
 
                 Section {
-                    HStack {
-                        Label(
-                            ParkJSRuntime.shared.isHotUpdateActive ? "已启用手动热更新源" : "已锁定内置安全源（默认）",
-                            systemImage: ParkJSRuntime.shared.isHotUpdateActive ? "exclamationmark.shield" : "checkmark.shield.fill"
-                        )
-                        .font(.system(size: 13.5, weight: .medium))
-                        .foregroundStyle(ParkJSRuntime.shared.isHotUpdateActive ? ParkTheme.accentGold : Palette.success)
-                        Spacer()
+                    HStack(alignment: .center, spacing: 10) {
+                        Image(systemName: ParkJSRuntime.shared.isHotUpdateActive ? "exclamationmark.shield" : "checkmark.shield.fill")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(ParkJSRuntime.shared.isHotUpdateActive ? ParkTheme.accentGold : Palette.success)
+                            .fixedSize()
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(ParkJSRuntime.shared.isHotUpdateActive ? "已启用手动热更新源" : "已锁定内置安全源（默认）")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(ParkJSRuntime.shared.isHotUpdateActive ? ParkTheme.accentGold : Palette.success)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text("各站点 Cookie 与鉴权状态独立沙箱存储")
+                                .font(.system(size: 12))
+                                .foregroundStyle(Palette.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .padding(.vertical, 2)
 
                     Button {
                         showHotUpdateConfirmAlert = true
                     } label: {
-                        HStack {
+                        HStack(spacing: 10) {
                             Label("手动从官方仓库热更新插件…", systemImage: "arrow.triangle.2.circlepath.icloud")
-                            Spacer()
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 8)
                             if parkStore.isUpdatingPlugins {
                                 ProgressView().controlSize(.small)
                             }
@@ -277,58 +315,112 @@ struct ParkSiteManagerSheet: View {
                 }
 
                 Section("站点开关、网页登录与 Cookie 导入") {
-                    TextField("筛选站点名称或标识…", text: $filterText)
+                    HStack(spacing: 8) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 13.5))
+                            .foregroundStyle(Palette.textTertiary)
+                        TextField("筛选站点名称或标识…", text: $filterText)
+                            .textInputAutocapitalization(.never)
+                            .disableAutocorrection(true)
+                        if !filterText.isEmpty {
+                            Button {
+                                filterText = ""
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(Palette.textTertiary)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
 
                     ForEach(filteredSources) { site in
                         let isEnabled = !parkStore.disabledSourceKeys.contains(site.key)
-                        HStack(spacing: 12) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 6) {
-                                    Text(site.name)
-                                        .font(.system(size: 15, weight: .medium))
-                                    Text("v\(site.version)")
-                                        .font(RelayFont.mono(11))
-                                        .foregroundStyle(Palette.textTertiary)
+                        VStack(alignment: .leading, spacing: 9) {
+                            HStack(alignment: .top, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(site.name)
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(isEnabled ? Palette.textPrimary : Palette.textSecondary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+
+                                        Text(siteCategoryBadge(for: site))
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .foregroundStyle(ParkTheme.tint)
+                                            .padding(.horizontal, 6.5)
+                                            .padding(.vertical, 2)
+                                            .background(ParkTheme.wash, in: Capsule())
+                                            .layoutPriority(1)
+
+                                        Text("v\(site.version)")
+                                            .font(RelayFont.mono(10.5))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .foregroundStyle(Palette.textTertiary)
+                                            .layoutPriority(1)
+                                    }
+
+                                    if let desc = site.description, !desc.isEmpty {
+                                        Text(desc)
+                                            .font(.system(size: 12))
+                                            .foregroundStyle(Palette.textSecondary)
+                                            .lineLimit(2)
+                                    } else {
+                                        Text(site.key)
+                                            .font(RelayFont.mono(11.5))
+                                            .foregroundStyle(Palette.textTertiary)
+                                            .lineLimit(1)
+                                    }
                                 }
-                                if let desc = site.description, !desc.isEmpty {
-                                    Text(desc)
-                                        .font(.system(size: 12))
-                                        .foregroundStyle(Palette.textSecondary)
-                                        .lineLimit(1)
-                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Toggle("", isOn: Binding(
+                                    get: { isEnabled },
+                                    set: { newVal in
+                                        if newVal { parkStore.disabledSourceKeys.remove(site.key) }
+                                        else { parkStore.disabledSourceKeys.insert(site.key) }
+                                    }
+                                ))
+                                .labelsHidden()
+                                .fixedSize()
                             }
 
-                            Spacer()
-
-                            Menu {
+                            ParkFlowLayout(horizontalSpacing: 8, verticalSpacing: 6) {
                                 Button {
                                     openWebLogin(for: site)
                                 } label: {
-                                    Label("内置网页登录 / 过盾", systemImage: "safari")
+                                    Label("登录 / 过盾", systemImage: "safari")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .foregroundStyle(ParkTheme.tint)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5.5)
+                                        .background(ParkTheme.wash, in: Capsule())
                                 }
+                                .buttonStyle(.borderless)
 
                                 Button {
                                     rawCookieInput = ""
                                     cookieImportEntry = site
                                 } label: {
-                                    Label("手动粘贴导入 Cookie", systemImage: "key.fill")
+                                    Label("导入 Cookie", systemImage: "key.fill")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .foregroundStyle(Palette.textSecondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5.5)
+                                        .background(Palette.fieldFill, in: Capsule())
                                 }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                                    .font(.system(size: 18))
-                                    .foregroundStyle(ParkTheme.tint)
+                                .buttonStyle(.borderless)
                             }
-                            .buttonStyle(.plain)
-
-                            Toggle("", isOn: Binding(
-                                get: { isEnabled },
-                                set: { newVal in
-                                    if newVal { parkStore.disabledSourceKeys.remove(site.key) }
-                                    else { parkStore.disabledSourceKeys.insert(site.key) }
-                                }
-                            ))
-                            .labelsHidden()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
+                        .padding(.vertical, 4)
                     }
                 }
             }
@@ -385,6 +477,17 @@ struct ParkSiteManagerSheet: View {
                 || $0.key.lowercased().contains(q)
                 || ($0.description?.lowercased().contains(q) ?? false)
         }
+    }
+
+    private func siteCategoryBadge(for site: ParkIndexEntry) -> String {
+        if site.isReverseSearchOnly { return "识图" }
+        if site.metadataOnly == true { return "资料" }
+        if site.type == "novel" || site.category == "novel" { return "小说" }
+        if site.type == "voice" || site.category == "asmr" { return "音声" }
+        if site.type == "game" || ["game", "onlineGame"].contains(site.category) { return "游戏" }
+        if ["doujin", "gallery", "illustration"].contains(site.category) { return "漫画" }
+        if ["anime", "jav", "adult", "aiDrama", "shortvideo", "recording", "live", "feed"].contains(site.category) { return "视频" }
+        return "社区"
     }
 
     private func openWebLogin(for site: ParkIndexEntry) {
