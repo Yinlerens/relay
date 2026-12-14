@@ -17,9 +17,11 @@
   - 主服务端与局域网电脑节点凭证均采用 `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` 存储在系统 Keychain 中；
   - `relay://connect` 与 `relay://local` 深度链接均强制弹出原生确认对话框（对非私有局域网地址的电脑节点链接额外给出风险提示），绝不静默写入 Keychain；
   - 局域网电脑节点与主服务端采用独立命名空间路由与独立磁盘缓存目录，且局域网 WebSocket 严格屏蔽 `swarm_*`、`tavern_*`、`tg_*` 等主服专属全局事件；WebSocket 遇到 401/403 鉴权失败自动停止重连并提示更新令牌。
-- **沙箱化 `WKWebView` 组件**：
-  - 本客户端并非全无 WebView：在 **Mermaid 离线架构图渲染（`MermaidDiagramView`）** 与 **SillyTavern 富交互卡片（`TavernHTMLCardView`）** 两处使用了受控的 `WKWebView`；
-  - 上述 WebView 均启用 `WKWebsiteDataStore.nonPersistent()` 隔离站点存储、注入严格 CSP（仅允许内联脚本/样式与同源自定义 Scheme，禁止任意外链出网与表单/Frame 导航）、启用导航白名单（外部链接仅在显式点击时交由系统打开），且酒馆卡片的 `relaySlash` / `relaySend` Bridge 必须通过真实用户交互门控与原生确认弹窗后才可执行。
+- **沙箱化与隔离 `WKWebView` 组件**：
+  - 本客户端全仓共在 **7 处**使用受控隔离的 `WKWebView`（全仓 0 处使用共享的 `WKWebsiteDataStore.default()`）：
+    - **Mermaid 离线架构图渲染（`MermaidDiagramView`）** 与 **SillyTavern 富交互卡片（`TavernHTMLCardView`）**：均启用 `WKWebsiteDataStore.nonPersistent()`、严格 CSP（仅允许内联脚本/样式与同源自定义 Scheme，禁止任意外链出网与表单/Frame 导航）与导航白名单（外部链接仅在显式点击时交由系统打开），且酒馆卡片的 `relaySlash` / `relaySend` Bridge 必须通过真实用户交互门控与原生确认弹窗后才可执行；
+    - **Park 插件运行时与站点浏览器（`ParkJSRuntime`、`ParkNetwork`、`ParkSiteSheets` 共 3 处）**：JS 运行时沙箱采用 `WKWebsiteDataStore.nonPersistent()` 离线隔离；站点网络桥接与交互登录/浏览页按站点 UUID 分配独立 `WKWebsiteDataStore(forIdentifier:)`，并施加 SSRF 与域名白名单拦截，Cookie 按站迁移至系统 Keychain 加密保存；
+    - **游戏账号安全验证与登录（`WuwaAuthSheets`、`ZzzAuthSheets` 共 2 处）**：鸣潮 Geetest 安全验证与绝区零米游社网页登录均使用 `WKWebsiteDataStore.nonPersistent()` 临时会话，完成后即释放，不落盘共享 Cookie。
 - **网络安全（ATS）**：
   - `Info.plist` 仅启用 `NSAllowsLocalNetworking: true`（允许访问自托管局域网节点），公网访问遵循系统默认 HTTPS ATS 策略。
 

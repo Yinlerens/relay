@@ -23,9 +23,12 @@ enum RelayAPIError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Short-lived media ticket returned by the server for streaming/download URLs without embedding long-lived tokens.
+/// Short-lived scoped HMAC media ticket returned by `POST /api/tg/media-ticket`
+/// for streaming/download URLs without embedding long-lived tokens.
 struct MediaTicketResponse: Decodable, Sendable, Equatable {
-    var ticket: String
+    var ok: Bool?
+    var sig: String
+    var scope: String?
     var expiresAt: Double?
 }
 
@@ -357,24 +360,39 @@ struct RelayAPI: Sendable {
         )
     }
 
-    // MARK: Short-lived media ticket support (extension point for TG / streaming modules)
+    // MARK: Short-lived media ticket support (aligned with POST /api/tg/media-ticket)
 
-    /// Requests a short-lived signed media ticket so AVPlayer / download streams avoid embedding long-lived Bearer tokens in URLs.
-    func requestMediaTicket(
-        forPath path: String,
+    /// Builds a `POST /api/tg/media-ticket` request for a specific `(chatId, msgId)` media resource.
+    func mediaTicketRequest(
+        chatId: String,
+        msgId: Int,
         endpoint: String = "/api/tg/media-ticket"
-    ) async throws -> MediaTicketResponse {
+    ) throws -> URLRequest {
         var request = authorizedRequest(endpoint, method: "POST")
         request.timeoutInterval = 15
-        request.httpBody = try JSONSerialization.data(withJSONObject: ["path": path])
+        let body: [String: Any] = [
+            "chatId": chatId,
+            "msgId": msgId,
+        ]
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        return request
+    }
+
+    /// Requests a short-lived signed media ticket (`?sig=`) so AVPlayer / download streams avoid embedding long-lived Bearer tokens in URLs.
+    func requestMediaTicket(
+        chatId: String,
+        msgId: Int,
+        endpoint: String = "/api/tg/media-ticket"
+    ) async throws -> MediaTicketResponse {
+        let request = try mediaTicketRequest(chatId: chatId, msgId: msgId, endpoint: endpoint)
         return try await send(request, as: MediaTicketResponse.self)
     }
 
-    /// Builds a media URL authenticated with a short-lived `ticket` query parameter.
-    func buildMediaTicketURL(relativePath: String, ticket: String) -> URL? {
-        guard !relativePath.isEmpty, !ticket.isEmpty else { return nil }
-        return url(relativePath, queryItems: [URLQueryItem(name: "ticket", value: ticket)])
+    /// Builds a media URL authenticated with a short-lived `sig` query parameter.
+    func buildMediaTicketURL(relativePath: String, sig: String) -> URL? {
+        guard !relativePath.isEmpty, !sig.isEmpty else { return nil }
+        return url(relativePath, queryItems: [URLQueryItem(name: "sig", value: sig)])
     }
 
     // MARK: Swarm endpoints

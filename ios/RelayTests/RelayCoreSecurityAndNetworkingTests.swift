@@ -37,8 +37,30 @@ final class RelayCoreSecurityAndNetworkingTests: XCTestCase {
         )
         XCTAssertEqual(RelayAPI.sanitizeMultipartMimeType("image/webp"), "image/webp")
 
-        let ticketURL = api.buildMediaTicketURL(relativePath: "/api/tg/stream/123/456", ticket: "tk_abc")
-        XCTAssertEqual(ticketURL?.absoluteString, "https://relay.example.com/sub/api/tg/stream/123/456?ticket=tk_abc")
+        let ticketURL = api.buildMediaTicketURL(relativePath: "/api/tg/stream/123/456", sig: "sig_abc")
+        XCTAssertEqual(ticketURL?.absoluteString, "https://relay.example.com/sub/api/tg/stream/123/456?sig=sig_abc")
+        XCTAssertNil(api.buildMediaTicketURL(relativePath: "/api/tg/stream/123/456", sig: ""))
+
+        struct TicketBody: Decodable {
+            let chatId: String
+            let msgId: Int
+        }
+        let ticketReq = try api.mediaTicketRequest(chatId: "-100123456", msgId: 456)
+        XCTAssertEqual(ticketReq.httpMethod, "POST")
+        XCTAssertEqual(ticketReq.url?.absoluteString, "https://relay.example.com/sub/api/tg/media-ticket")
+        XCTAssertEqual(ticketReq.value(forHTTPHeaderField: "Authorization"), "Bearer tok")
+        XCTAssertEqual(ticketReq.value(forHTTPHeaderField: "Content-Type"), "application/json")
+        let bodyData = try XCTUnwrap(ticketReq.httpBody)
+        let decodedBody = try JSONDecoder().decode(TicketBody.self, from: bodyData)
+        XCTAssertEqual(decodedBody.chatId, "-100123456")
+        XCTAssertEqual(decodedBody.msgId, 456)
+
+        let respJSON = Data(#"{"ok":true,"sig":"v1.exp.hmac","scope":"tg:media:-100123456:456","expiresAt":1730000000000}"#.utf8)
+        let decodedResp = try JSONDecoder().decode(MediaTicketResponse.self, from: respJSON)
+        XCTAssertEqual(decodedResp.ok, true)
+        XCTAssertEqual(decodedResp.sig, "v1.exp.hmac")
+        XCTAssertEqual(decodedResp.scope, "tg:media:-100123456:456")
+        XCTAssertEqual(decodedResp.expiresAt, 1730000000000)
     }
 
     // MARK: - RelaySocket auth failure & backoff (P1-5)

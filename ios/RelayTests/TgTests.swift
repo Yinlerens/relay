@@ -732,10 +732,11 @@ final class TgTests: XCTestCase {
         let session = TgMockURLProtocol.makeSession()
         var req = URLRequest(url: try XCTUnwrap(URL(string: "https://relay.example.com/api/tg/stream/-1001/88")))
         req.setValue("Bearer dl-secret", forHTTPHeaderField: "Authorization")
+        let downloadRequest = req
 
         let dlTask = Task<URL, Error> {
             try await fileCache.downloadTemporaryMedia(
-                request: req,
+                request: downloadRequest,
                 session: session,
                 expectedBytes: Double(payload.count),
                 fileExtension: "mp4"

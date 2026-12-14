@@ -218,7 +218,7 @@ struct ParkWorkDetailView: View {
                     if let code = item.workCode, !code.isEmpty {
                         Button {
                             UIPasteboard.general.string = code
-                            Haptics.notify(.success)
+                            Haptics.success()
                             parkStore.onBanner?("已复制编号 \(code)", false)
                         } label: {
                             HStack(spacing: 3) {
@@ -526,7 +526,7 @@ struct ParkWorkDetailView: View {
                                             Spacer()
                                             Button("复制链接") {
                                                 UIPasteboard.general.string = linkURL
-                                                Haptics.notify(.success)
+                                                Haptics.success()
                                                 parkStore.onBanner?("已复制下载链接", false)
                                             }
                                             .font(.system(size: 11.5, weight: .semibold))
@@ -541,7 +541,7 @@ struct ParkWorkDetailView: View {
                                         if !resolved.extractionCode.isEmpty {
                                             Button {
                                                 UIPasteboard.general.string = resolved.extractionCode
-                                                Haptics.notify(.success)
+                                                Haptics.success()
                                                 parkStore.onBanner?("已复制提取码: \(resolved.extractionCode)", false)
                                             } label: {
                                                 Label("提取码: \(resolved.extractionCode)", systemImage: "doc.on.doc")
@@ -552,7 +552,7 @@ struct ParkWorkDetailView: View {
                                         if !resolved.archivePassword.isEmpty {
                                             Button {
                                                 UIPasteboard.general.string = resolved.archivePassword
-                                                Haptics.notify(.success)
+                                                Haptics.success()
                                                 parkStore.onBanner?("已复制解压密码: \(resolved.archivePassword)", false)
                                             } label: {
                                                 Label("解压密码: \(resolved.archivePassword)", systemImage: "key.fill")

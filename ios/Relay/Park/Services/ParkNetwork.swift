@@ -11,7 +11,7 @@ private final class ParkNoRedirectSessionDelegate: NSObject, URLSessionTaskDeleg
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
         // Return nil so ParkNetwork enforces per-hop SSRF/domain checks, cookies, and `followRedirects: false`.
         completionHandler(nil)
@@ -1368,7 +1368,8 @@ actor ParkNetwork {
         guard !toSync.isEmpty else { return }
         saveJar(jar, for: sourceKey)
         let targetSource = sourceKey
-        Task { await Self.pushCookiesToWebKit(toSync, for: targetSource) }
+        let cookiesToSync = toSync
+        Task { await Self.pushCookiesToWebKit(cookiesToSync, for: targetSource) }
     }
 
     @MainActor

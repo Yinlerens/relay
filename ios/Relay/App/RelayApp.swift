@@ -75,16 +75,8 @@ struct RelayApp: App {
             usageBytes: { await SharedCacheCoordinator.cachesSubdirectoryBytes(named: "ZzzArtCache") },
             clear: { await ZzzImageCache.shared.clear() }
         )
-        SharedCacheCoordinator.shared.register(
-            id: "tg.images",
-            usageBytes: { await SharedCacheCoordinator.cachesSubdirectoryBytes(named: "TgMediaThumbs") },
-            clear: { await TgImageCache.shared.clear() }
-        )
-        SharedCacheCoordinator.shared.register(
-            id: "park.images",
-            usageBytes: { await SharedCacheCoordinator.cachesSubdirectoryBytes(named: "RelayParkImages") },
-            clear: { await ParkImageLoader.shared.clearCache() }
-        )
+        TgImageCache.registerWithSharedCoordinator()
+        ParkImageLoader.registerWithCacheCoordinator()
 
         _store = State(initialValue: appStore)
         _wuwaStore = State(initialValue: wuwa)

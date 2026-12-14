@@ -471,7 +471,7 @@ private struct ParkComicSinglePageCell: View {
     private func savePageToPhotoLibrary(_ image: UIImage) async {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
-            Haptics.notify(.error)
+            Haptics.error()
             parkStore.onBanner?("未获得相册写入权限，请在系统设置中允许 Relay 添加照片", true)
             return
         }
@@ -479,10 +479,10 @@ private struct ParkComicSinglePageCell: View {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.creationRequestForAsset(from: image)
             }
-            Haptics.notify(.success)
+            Haptics.success()
             parkStore.onBanner?("已保存第 \(page.index + 1) 页到系统相册", false)
         } catch {
-            Haptics.notify(.error)
+            Haptics.error()
             parkStore.onBanner?("保存第 \(page.index + 1) 页失败：\(error.localizedDescription)", true)
         }
     }

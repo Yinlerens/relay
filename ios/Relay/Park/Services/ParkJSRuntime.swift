@@ -36,7 +36,7 @@ private final class ParkHotUpdateRedirectDelegate: NSObject, URLSessionTaskDeleg
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
         guard let url = request.url,
               url.scheme?.lowercased() == "https",

@@ -11,7 +11,7 @@ private final class ParkImageRedirectGuardDelegate: NSObject, URLSessionTaskDele
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
         newRequest request: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
         guard let nextURL = request.url,
               (try? ParkNetworkSecurity.validatePublicURL(nextURL)) != nil else {

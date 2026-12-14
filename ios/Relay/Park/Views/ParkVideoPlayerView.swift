@@ -133,7 +133,7 @@ private final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControl
 
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
-        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping @Sendable (Bool) -> Void
     ) {
         completionHandler(true)
     }
@@ -224,7 +224,7 @@ struct ParkVideoPlayerView: View {
                     if pressing {
                         isHolding2x = true
                         coordinator.player.rate = 2.0
-                        Haptics.impact(.light)
+                        Haptics.tap(.light)
                     } else if isHolding2x {
                         isHolding2x = false
                         if isPlaying { coordinator.player.rate = playbackRate }

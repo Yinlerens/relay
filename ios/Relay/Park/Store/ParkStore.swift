@@ -188,11 +188,11 @@ final class ParkStore {
         do {
             let ok = try await context.evaluatePolicy(policy, localizedReason: "验证身份以解锁 Relay 搜索与隐私书架")
             if ok {
-                Haptics.notify(.success)
+                Haptics.success()
                 isUnlocked = true
             }
         } catch {
-            Haptics.notify(.error)
+            Haptics.error()
         }
     }
 

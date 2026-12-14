@@ -446,7 +446,7 @@ struct ParkRankingsAndReverseView: View {
                                         Spacer()
                                         Button {
                                             UIPasteboard.general.string = mag.url
-                                            Haptics.notify(.success)
+                                            Haptics.success()
                                             parkStore.onBanner?("已复制磁力链接", false)
                                         } label: {
                                             Text("复制")

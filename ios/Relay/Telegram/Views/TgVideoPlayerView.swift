@@ -161,7 +161,7 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
 
     nonisolated func pictureInPictureController(
         _ pictureInPictureController: AVPictureInPictureController,
-        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping @Sendable (Bool) -> Void
     ) {
         MainActor.assumeIsolated {
             self.onRestoreFromPiP?()

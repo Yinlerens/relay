@@ -228,7 +228,7 @@ struct WuwaLoginSheet: View {
 }
 
 @MainActor
-private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
+private final class WuwaWeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     weak var delegate: WKScriptMessageHandler?
 
     init(_ delegate: WKScriptMessageHandler) {
@@ -272,7 +272,7 @@ private struct GeetestWebView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> WKWebView {
         let controller = WKUserContentController()
-        let weakHandler = WeakScriptMessageHandler(context.coordinator)
+        let weakHandler = WuwaWeakScriptMessageHandler(context.coordinator)
         controller.add(weakHandler, name: "geetest")
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
