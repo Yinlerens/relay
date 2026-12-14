@@ -70,7 +70,7 @@ final class ParkTests: XCTestCase {
                 )
             }
         }
-        XCTAssertEqual(status, kCCSuccess)
+        XCTAssertEqual(status, CCCryptorStatus(kCCSuccess))
         let b64 = Data(encrypted.prefix(moved)).base64EncodedString()
         let decrypted = try ParkCrypto.aesEcbDecrypt(base64: b64, key: ecbKey)
         XCTAssertEqual(decrypted, plainText)
