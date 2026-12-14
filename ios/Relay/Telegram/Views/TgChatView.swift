@@ -1,3 +1,4 @@
+import CoreTransferable
 import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -195,7 +196,16 @@ struct TgChatView: View {
                 .accessibilityLabel("共享媒体与搜索")
             }
         }
+        .onAppear {
+            tg.setActiveThread(chatId: chatId, topicId: topicId)
+        }
+        .onDisappear {
+            if tg.activeChatId == chatId && tg.activeTopicId == topicId {
+                tg.setActiveThread(chatId: nil, topicId: nil)
+            }
+        }
         .task(id: threadKey) {
+            tg.setActiveThread(chatId: chatId, topicId: topicId)
             composerText = tg.draftsByThread[threadKey] ?? ""
             await tg.loadMessages(chatId: chatId, topicId: topicId)
         }
@@ -523,14 +533,18 @@ struct TgChatView: View {
         isSending = true
         defer { isSending = false }
         do {
-            guard let data = try await item.loadTransferable(type: Data.self) else { return }
-            let isMovie = item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) })
-            let ext = isMovie ? "mp4" : "jpg"
-            let mime = isMovie ? "video/mp4" : "image/jpeg"
+            guard let picked = try await item.loadTransferable(type: TgPickedMediaFile.self) else { return }
+            defer { try? FileManager.default.removeItem(at: picked.url) }
+
+            let isMovie = picked.contentType.conforms(to: .movie)
+                || item.supportedContentTypes.contains(where: { $0.conforms(to: .movie) })
+            let ext = picked.url.pathExtension.isEmpty ? (isMovie ? "mp4" : "jpg") : picked.url.pathExtension
+            let utType = UTType(filenameExtension: ext) ?? picked.contentType
+            let mime = utType.preferredMIMEType ?? (isMovie ? "video/mp4" : "image/jpeg")
             let caption = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
-            _ = try await tg.uploadMedia(
+            _ = try await tg.uploadMediaFile(
                 chatId: chatId,
-                fileData: data,
+                fileURL: picked.url,
                 fileName: "upload_\(Int(Date().timeIntervalSince1970)).\(ext)",
                 mimeType: mime,
                 caption: caption,
@@ -551,13 +565,12 @@ struct TgChatView: View {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {
-            let data = try Data(contentsOf: url)
             let caption = composerText.trimmingCharacters(in: .whitespacesAndNewlines)
             let utType = UTType(filenameExtension: url.pathExtension)
             let mime = utType?.preferredMIMEType ?? "application/octet-stream"
-            _ = try await tg.uploadMedia(
+            _ = try await tg.uploadMediaFile(
                 chatId: chatId,
-                fileData: data,
+                fileURL: url,
                 fileName: url.lastPathComponent,
                 mimeType: mime,
                 caption: caption,
@@ -571,6 +584,36 @@ struct TgChatView: View {
         } catch {
             tg.onBanner("发送文件失败：\(error.localizedDescription)", true)
         }
+    }
+}
+
+/// File-backed `Transferable` staging wrapper so large picked videos stream directly from disk without OOM.
+private struct TgPickedMediaFile: Transferable, Sendable {
+    let url: URL
+    let contentType: UTType
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            try Self.stageFile(received.file, defaultExt: "mp4", contentType: .movie)
+        }
+        FileRepresentation(importedContentType: .image) { received in
+            try Self.stageFile(received.file, defaultExt: "jpg", contentType: .image)
+        }
+        FileRepresentation(importedContentType: .data) { received in
+            try Self.stageFile(received.file, defaultExt: "bin", contentType: .data)
+        }
+    }
+
+    private static func stageFile(_ source: URL, defaultExt: String, contentType: UTType) throws -> TgPickedMediaFile {
+        let ext = source.pathExtension.isEmpty ? defaultExt : source.pathExtension
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("relay_tg_pick_\(UUID().uuidString).\(ext)")
+        let fm = FileManager.default
+        if fm.fileExists(atPath: dest.path) {
+            try? fm.removeItem(at: dest)
+        }
+        try fm.copyItem(at: source, to: dest)
+        return TgPickedMediaFile(url: dest, contentType: contentType)
     }
 }
 
