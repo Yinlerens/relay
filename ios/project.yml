@@ -25,6 +25,12 @@ targets:
           - "**/.DS_Store"
           - "Resources/**"
       - path: Relay/Resources
+        excludes:
+          - "**/.DS_Store"
+          - "Park/**"
+        buildPhase: resources
+      - path: Relay/Resources/Park
+        type: folder
         buildPhase: resources
     info:
       path: Relay/Info.plist
@@ -40,8 +46,9 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSRequiresIPhoneOS: true
         ITSAppUsesNonExemptEncryption: false
-        NSPhotoLibraryUsageDescription: Relay 需要访问你的照片，以便把图片作为附件发送给 Agent。
-        NSPhotoLibraryAddUsageDescription: Relay 需要将图片保存到你的相册。
+        NSPhotoLibraryUsageDescription: Relay 需要访问你的照片，以便把图片作为附件发送给 Agent 或用于以图反搜。
+        NSPhotoLibraryAddUsageDescription: Relay 需要将图片与视频保存到你的相册。
+        NSFaceIDUsageDescription: Relay 使用面容 ID 保护你的隐私搜索与收藏内容。
         NSLocalNetworkUsageDescription: Relay 需要访问本地网络，以连接你自托管的 Relay 服务端。
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

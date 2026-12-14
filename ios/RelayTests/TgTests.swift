@@ -2,10 +2,11 @@ import XCTest
 @testable import Relay
 
 final class TgTests: XCTestCase {
-    func testHomeSectionHasFourTabsIncludingTgAndMergedGames() {
-        XCTAssertEqual(HomeSection.allCases, [.agent, .tavern, .tg, .games])
+    func testHomeSectionHasFiveTabsIncludingTgMergedGamesAndSearch() {
+        XCTAssertEqual(HomeSection.allCases, [.agent, .tavern, .tg, .games, .search])
         XCTAssertEqual(HomeSection.tg.title, "TG")
         XCTAssertEqual(HomeSection.games.title, "游戏")
+        XCTAssertEqual(HomeSection.search.title, "搜索")
         XCTAssertEqual(GameModule.allCases, [.wuwa, .zzz])
     }
 

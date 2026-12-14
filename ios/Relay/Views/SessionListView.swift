@@ -18,6 +18,7 @@ struct SessionListView: View {
     @Environment(WuwaStore.self) private var wuwaStore
     @Environment(ZzzStore.self) private var zzzStore
     @Environment(TgStore.self) private var tgStore
+    @Environment(ParkStore.self) private var parkStore
     @AppStorage(SettingsKey.selectedGame) private var selectedGame: GameModule = .wuwa
     @State private var agentPath = NavigationPath()
     @State private var tavernPath = NavigationPath()
@@ -92,6 +93,7 @@ struct SessionListView: View {
         case .tavern: return TavernTheme.tint
         case .tg: return TgTheme.tint
         case .games: return selectedGame == .zzz ? ZzzStyle.accent : nil
+        case .search: return ParkTheme.tint
         case .agent: return nil
         }
     }
@@ -115,6 +117,10 @@ struct SessionListView: View {
             Tab("游戏", systemImage: "gamecontroller.fill", value: HomeSection.games) {
                 GamesRootView(showSettings: $showSettings)
             }
+
+            Tab("搜索", systemImage: "magnifyingglass", value: HomeSection.search, role: .search) {
+                ParkRootView(showSettings: $showSettings)
+            }
         }
         .tabBarMinimizeBehavior(.onScrollDown)
         .tint(tabTintColor)
@@ -132,6 +138,8 @@ struct SessionListView: View {
                         await zzzStore.bootstrapIfNeeded()
                     }
                 }
+            } else if newSection == .search {
+                Task { await parkStore.bootstrapIfNeeded() }
             }
         }
         .sheet(isPresented: $showSettings) {

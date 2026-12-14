@@ -44,10 +44,12 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Relay 使用面容 ID 保护你的隐私搜索与收藏内容。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Relay 需要访问本地网络，以连接你自托管的 Relay 服务端。</string>
 	<key>NSPhotoLibraryUsageDescription</key>
-	<string>Relay 需要访问你的照片，以便把图片作为附件发送给 Agent。</string>
+	<string>Relay 需要访问你的照片，以便把图片作为附件发送给 Agent 或用于以图反搜。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

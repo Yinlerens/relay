@@ -20,6 +20,7 @@ struct RelayApp: App {
     @State private var wuwaStore = WuwaStore()
     @State private var zzzStore = ZzzStore()
     @State private var tgStore = TgStore()
+    @State private var parkStore = ParkStore()
     @AppStorage(SettingsKey.appearance) private var appearance: AppearanceMode = .system
 
     init() {
@@ -41,6 +42,7 @@ struct RelayApp: App {
                 .environment(wuwaStore)
                 .environment(zzzStore)
                 .environment(tgStore)
+                .environment(parkStore)
                 .onAppear {
                     appearance.applyToWindows()
                     NotificationManager.shared.configure()
@@ -55,6 +57,9 @@ struct RelayApp: App {
                     }
                     tgStore.relayAPIProvider = { [weak store] in store?.api }
                     tgStore.onBanner = { [weak store] message, isError in
+                        store?.showBanner(message, isError: isError)
+                    }
+                    parkStore.onBanner = { [weak store] message, isError in
                         store?.showBanner(message, isError: isError)
                     }
                 }
@@ -72,6 +77,7 @@ struct RootView: View {
     @Environment(AppStore.self) private var store
     @Environment(WuwaStore.self) private var wuwaStore
     @Environment(ZzzStore.self) private var zzzStore
+    @Environment(ParkStore.self) private var parkStore
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -114,6 +120,25 @@ struct RootView: View {
         }
         .onChange(of: scenePhase) { _, phase in
             store.scenePhaseChanged(phase)
+            parkStore.handleScenePhase(phase)
+        }
+        .overlay {
+            if parkStore.shouldShowBackgroundShield(scenePhase: scenePhase, activeHomeSection: store.homeSection) {
+                ZStack {
+                    Rectangle()
+                        .fill(.ultraThinMaterial)
+                        .ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 36, weight: .semibold))
+                            .foregroundStyle(ParkTheme.tint)
+                        Text("Relay 隐私防窥保护中")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(Palette.textSecondary)
+                    }
+                }
+                .transition(.opacity)
+            }
         }
         .alert(
             "连接到新的 Relay 服务端？",

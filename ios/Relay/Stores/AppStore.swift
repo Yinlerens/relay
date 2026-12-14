@@ -21,6 +21,7 @@ enum HomeSection: String, CaseIterable, Identifiable, Sendable {
     case tavern
     case tg
     case games
+    case search
     var id: String { rawValue }
 
     var title: String {
@@ -29,6 +30,7 @@ enum HomeSection: String, CaseIterable, Identifiable, Sendable {
         case .tavern: return "酒馆"
         case .tg: return "TG"
         case .games: return "游戏"
+        case .search: return "搜索"
         }
     }
 }
