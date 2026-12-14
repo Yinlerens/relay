@@ -271,23 +271,30 @@ struct ParkVoicePlayerView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
                             ForEach(Array(folderStack.enumerated()), id: \.offset) { idx, crumb in
+                                let isCurrent = idx == folderStack.count - 1
+                                if idx > 0 {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(Palette.textTertiary)
+                                        .fixedSize()
+                                }
                                 Button {
                                     navigateToCrumb(index: idx)
                                 } label: {
-                                    HStack(spacing: 4) {
-                                        if idx > 0 {
-                                            Image(systemName: "chevron.right")
-                                                .font(.system(size: 10))
-                                        }
-                                        Text(crumb.name)
-                                            .font(.system(size: 12.5, weight: idx == folderStack.count - 1 ? .bold : .regular))
-                                    }
-                                    .foregroundStyle(idx == folderStack.count - 1 ? ParkTheme.tint : Palette.textSecondary)
+                                    Text(crumb.name)
+                                        .font(.system(size: 12.5, weight: isCurrent ? .semibold : .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .foregroundStyle(isCurrent ? ParkTheme.tint : Palette.textSecondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(isCurrent ? ParkTheme.wash : Palette.fieldFill, in: Capsule())
                                 }
+                                .buttonStyle(.plain)
                             }
                         }
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                        .padding(.vertical, 9)
                     }
                     Divider().overlay(Palette.hairline)
                 }
@@ -299,16 +306,28 @@ struct ParkVoicePlayerView: View {
                     Spacer()
                 } else if let folderError {
                     Spacer()
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
                         Text(folderError)
                             .font(.system(size: 13.5))
                             .foregroundStyle(Palette.textSecondary)
-                        Button("重试") {
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 24)
+                        Button {
                             if let cur = folderStack.last {
                                 Task { await loadFolder(id: cur.id) }
                             }
+                        } label: {
+                            Text("重试")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(ParkTheme.tint)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(ParkTheme.wash, in: Capsule())
                         }
-                        .foregroundStyle(ParkTheme.tint)
+                        .buttonStyle(.plain)
                     }
                     Spacer()
                 } else {
@@ -324,9 +343,18 @@ struct ParkVoicePlayerView: View {
                                                     engine.seek(to: cue.startTime)
                                                 } label: {
                                                     Text(cue.text)
-                                                        .font(.system(size: active ? 15.5 : 13.5, weight: active ? .bold : .regular))
+                                                        .font(.system(size: active ? 15 : 13.5, weight: active ? .bold : .regular))
+                                                        .lineSpacing(2.5)
                                                         .foregroundStyle(active ? ParkTheme.tint : Palette.textSecondary)
+                                                        .multilineTextAlignment(.leading)
+                                                        .fixedSize(horizontal: false, vertical: true)
                                                         .frame(maxWidth: .infinity, alignment: .leading)
+                                                        .padding(.horizontal, 10)
+                                                        .padding(.vertical, 6)
+                                                        .background(
+                                                            active ? ParkTheme.wash : Color.clear,
+                                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                        )
                                                 }
                                                 .buttonStyle(.plain)
                                                 .id(cue.id)
@@ -334,7 +362,7 @@ struct ParkVoicePlayerView: View {
                                         }
                                         .padding(.vertical, 6)
                                     }
-                                    .frame(height: 170)
+                                    .frame(height: 180)
                                     .onChange(of: engine.activeCueId) { _, newId in
                                         if let newId {
                                             withAnimation(.easeOut(duration: 0.25)) {
@@ -357,25 +385,44 @@ struct ParkVoicePlayerView: View {
                                             .font(.system(size: 17, weight: .medium))
                                             .foregroundStyle(isCurrent ? ParkTheme.tint : nodeTint(for: node))
                                             .frame(width: 24)
+                                            .fixedSize()
 
-                                        VStack(alignment: .leading, spacing: 3) {
+                                        VStack(alignment: .leading, spacing: 4) {
                                             Text(node.name)
                                                 .font(.system(size: 14, weight: isCurrent ? .bold : .regular))
                                                 .foregroundStyle(isCurrent ? ParkTheme.tint : Palette.textPrimary)
                                                 .lineLimit(2)
-                                            if let dur = node.duration {
-                                                Text(dur)
-                                                    .font(RelayFont.mono(11.5))
-                                                    .foregroundStyle(Palette.textTertiary)
+                                                .multilineTextAlignment(.leading)
+
+                                            if !(node.duration ?? "").isEmpty || !(node.size ?? "").isEmpty {
+                                                HStack(spacing: 8) {
+                                                    if let dur = node.duration, !dur.isEmpty {
+                                                        Text(dur)
+                                                            .font(RelayFont.mono(11.5))
+                                                            .foregroundStyle(Palette.textTertiary)
+                                                            .lineLimit(1)
+                                                            .fixedSize(horizontal: true, vertical: false)
+                                                    }
+                                                    if let sz = node.size, !sz.isEmpty {
+                                                        Text(sz)
+                                                            .font(RelayFont.mono(11.5))
+                                                            .foregroundStyle(Palette.textTertiary)
+                                                            .lineLimit(1)
+                                                            .fixedSize(horizontal: true, vertical: false)
+                                                    }
+                                                }
                                             }
                                         }
-                                        Spacer()
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
                                         if node.isDirectory {
                                             Image(systemName: "chevron.right")
-                                                .font(.system(size: 12))
+                                                .font(.system(size: 12, weight: .semibold))
                                                 .foregroundStyle(Palette.textTertiary)
+                                                .fixedSize()
                                         }
                                     }
+                                    .padding(.vertical, 2)
                                 }
                             }
                         }
@@ -435,77 +482,135 @@ struct ParkVoicePlayerView: View {
     }
 
     private var activePlayerHeader: some View {
-        VStack(spacing: 10) {
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
+        let displaySeconds = isScrubbing ? scrubSeconds : engine.currentSeconds
+
+        return VStack(spacing: 12) {
+            // Track artwork + title + status
+            HStack(spacing: 12) {
+                ParkBoundedCoverView(
+                    urlString: workDetail.item.effectiveCover,
+                    sourceKey: workDetail.item.sourceKey,
+                    headers: parkStore.imageHeaders(for: workDetail.item.sourceKey),
+                    decrypt: parkStore.imageDecrypt(for: workDetail.item.sourceKey),
+                    blurred: parkStore.coverBlurEnabled || workDetail.item.coverBlurred,
+                    fallbackSymbol: "headphones",
+                    cornerRadius: 10
+                )
+                .frame(width: 48, height: 48)
+
+                VStack(alignment: .leading, spacing: 3) {
                     Text(engine.currentTrack?.name ?? "")
                         .font(.system(size: 14, weight: .bold))
                         .foregroundStyle(Palette.textPrimary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                    Text(engine.isBuffering ? "正在缓冲音轨…" : "支持后台锁屏与灵动岛播控")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Palette.textSecondary)
                         .lineLimit(1)
-                    Text("支持后台锁屏与灵动岛播控")
-                        .font(.system(size: 11))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if engine.isBuffering {
+                    ProgressView()
+                        .controlSize(.small)
+                        .fixedSize()
+                }
+            }
+
+            // Progress bar + separated time labels (never squeezed against transport controls)
+            VStack(spacing: 4) {
+                if engine.durationSeconds > 0 {
+                    Slider(
+                        value: Binding(
+                            get: { displaySeconds },
+                            set: { newValue in
+                                isScrubbing = true
+                                scrubSeconds = newValue
+                            }
+                        ),
+                        in: 0...max(1, engine.durationSeconds),
+                        onEditingChanged: { editing in
+                            if !editing {
+                                engine.seek(to: scrubSeconds)
+                                isScrubbing = false
+                            }
+                        }
+                    )
+                    .tint(ParkTheme.tint)
+                }
+
+                HStack {
+                    Text(ParkWorkItem.formatDuration(Int(displaySeconds)))
+                        .font(RelayFont.mono(11.5))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .foregroundStyle(Palette.textSecondary)
+                    Spacer()
+                    Text(ParkWorkItem.formatDuration(Int(engine.durationSeconds)))
+                        .font(RelayFont.mono(11.5))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(Palette.textSecondary)
                 }
-                Spacer()
-                if engine.isBuffering {
-                    ProgressView().controlSize(.small)
-                }
             }
 
-            if engine.durationSeconds > 0 {
-                let displaySeconds = isScrubbing ? scrubSeconds : engine.currentSeconds
-                Slider(
-                    value: Binding(
-                        get: { displaySeconds },
-                        set: { newValue in
-                            isScrubbing = true
-                            scrubSeconds = newValue
-                        }
-                    ),
-                    in: 0...max(1, engine.durationSeconds),
-                    onEditingChanged: { editing in
-                        if !editing {
-                            engine.seek(to: scrubSeconds)
-                            isScrubbing = false
-                        }
-                    }
-                )
-                .tint(ParkTheme.tint)
-            }
-
-            HStack(spacing: 28) {
-                Text(ParkWorkItem.formatDuration(Int(isScrubbing ? scrubSeconds : engine.currentSeconds)))
-                    .font(RelayFont.mono(11.5))
-                    .foregroundStyle(Palette.textSecondary)
-
-                Spacer()
-
+            // Dedicated centered transport controls with generous touch targets
+            HStack(spacing: 22) {
                 Button { engine.skipTrack(delta: -1) } label: {
-                    Image(systemName: "backward.fill")
+                    Image(systemName: "backward.end.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .frame(width: 40, height: 40)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("上一轨")
+
+                Button { engine.seek(to: max(0, engine.currentSeconds - 15)) } label: {
+                    Image(systemName: "gobackward.15")
+                        .font(.system(size: 19, weight: .medium))
+                        .frame(width: 40, height: 40)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("后退 15 秒")
 
                 Button {
                     if engine.isPlaying { engine.pause() } else { engine.resume() }
                 } label: {
                     Image(systemName: engine.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 36))
+                        .font(.system(size: 42))
                         .foregroundStyle(ParkTheme.tint)
+                        .frame(width: 48, height: 48)
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel(engine.isPlaying ? "暂停" : "播放")
+
+                Button {
+                    let target = engine.durationSeconds > 0
+                        ? min(engine.durationSeconds, engine.currentSeconds + 15)
+                        : engine.currentSeconds + 15
+                    engine.seek(to: target)
+                } label: {
+                    Image(systemName: "goforward.15")
+                        .font(.system(size: 19, weight: .medium))
+                        .frame(width: 40, height: 40)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("前进 15 秒")
 
                 Button { engine.skipTrack(delta: 1) } label: {
-                    Image(systemName: "forward.fill")
+                    Image(systemName: "forward.end.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .frame(width: 40, height: 40)
                 }
-
-                Spacer()
-
-                Text(ParkWorkItem.formatDuration(Int(engine.durationSeconds)))
-                    .font(RelayFont.mono(11.5))
-                    .foregroundStyle(Palette.textSecondary)
+                .buttonStyle(.plain)
+                .accessibilityLabel("下一轨")
             }
-            .font(.system(size: 18, weight: .semibold))
             .foregroundStyle(Palette.textPrimary)
         }
-        .padding(16)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
         .background(Palette.surface)
     }
 

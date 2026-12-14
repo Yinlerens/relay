@@ -10,8 +10,8 @@ struct ParkRootView: View {
     @State private var librarySegment: Int = 0 // 0 = 书架收藏, 1 = 阅读播放历史
 
     private let gridColumns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12),
+        GridItem(.flexible(), spacing: 12, alignment: .top),
+        GridItem(.flexible(), spacing: 12, alignment: .top),
     ]
 
     var body: some View {
@@ -154,7 +154,9 @@ struct ParkRootView: View {
                     Image(systemName: "lock.open.fill")
                     Text("面容 ID / 密码解锁")
                         .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .foregroundStyle(.white)
                 .padding(.horizontal, 26)
                 .padding(.vertical, 13)
@@ -175,8 +177,8 @@ struct ParkRootView: View {
     private var mainUnlockedContent: some View {
         VStack(spacing: 0) {
             categoryRibbon
-                .padding(.top, 6)
-                .padding(.bottom, 8)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
 
             Divider().overlay(Palette.hairline)
 
@@ -214,10 +216,12 @@ struct ParkRootView: View {
                                 .font(.system(size: 12.5, weight: .semibold))
                             Text(category.title)
                                 .font(.system(size: 13.5, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(isSelected ? .white : Palette.textPrimary)
                         .padding(.horizontal, 13)
-                        .padding(.vertical, 7.5)
+                        .padding(.vertical, 8)
                         .background {
                             if isSelected {
                                 Capsule().fill(ParkTheme.tint)
@@ -236,47 +240,65 @@ struct ParkRootView: View {
     // MARK: - Search Results View
 
     private var aggregateSearchResultsBody: some View {
-        @Bindable var bindablePark = parkStore
-
-        return ScrollView {
+        ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                // Scope & Status Bar
-                HStack(spacing: 8) {
-                    ForEach(ParkSearchScopeMode.allCases) { mode in
-                        let active = parkStore.searchScope == mode
-                        Button {
-                            parkStore.searchScope = mode
-                            parkStore.executeSearch()
-                        } label: {
-                            Text(mode.rawValue)
-                                .font(.system(size: 12.5, weight: active ? .semibold : .medium))
-                                .foregroundStyle(active ? ParkTheme.tint : Palette.textSecondary)
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(active ? ParkTheme.wash : Palette.fieldFill, in: Capsule())
+                // Scope & Status Bar (horizontally scrollable scopes + fixed exit button so CJK labels never wrap vertically)
+                HStack(spacing: 10) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(ParkSearchScopeMode.allCases) { mode in
+                                let active = parkStore.searchScope == mode
+                                Button {
+                                    parkStore.searchScope = mode
+                                    parkStore.executeSearch()
+                                } label: {
+                                    Text(mode.rawValue)
+                                        .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .foregroundStyle(active ? ParkTheme.tint : Palette.textSecondary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 7)
+                                        .background(active ? ParkTheme.wash : Palette.fieldFill, in: Capsule())
+                                        .overlay(
+                                            Capsule().stroke(active ? ParkTheme.tint.opacity(0.35) : Color.clear, lineWidth: 0.7)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        .buttonStyle(.plain)
+                        .padding(.leading, 16)
+                        .padding(.trailing, 4)
                     }
 
-                    Spacer()
-
-                    Button("退出搜索") {
+                    Button {
                         parkStore.searchText = ""
                         parkStore.clearSearch()
+                    } label: {
+                        Text("退出搜索")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(ParkTheme.tint)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 7)
+                            .background(ParkTheme.wash, in: Capsule())
                     }
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(ParkTheme.tint)
+                    .buttonStyle(.plain)
+                    .layoutPriority(1)
+                    .padding(.trailing, 16)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
+                .padding(.top, 12)
 
-                HStack(spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     if parkStore.isSearching {
                         ProgressView().controlSize(.small)
                     }
                     Text(parkStore.searchProgressText)
-                        .font(.system(size: 12))
+                        .font(.system(size: 12.5))
                         .foregroundStyle(Palette.textSecondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(.horizontal, 16)
 
@@ -298,7 +320,7 @@ struct ParkRootView: View {
                 } else {
                     let allNovels = !parkStore.searchResults.isEmpty && parkStore.searchResults.allSatisfy { $0.mediaKind == "novel" }
                     if allNovels {
-                        LazyVStack(spacing: 10) {
+                        LazyVStack(spacing: 12) {
                             ForEach(parkStore.searchResults) { item in
                                 ParkNovelRowCard(item: item) {
                                     selectedWork = item
@@ -318,7 +340,7 @@ struct ParkRootView: View {
                     }
                 }
             }
-            .padding(.bottom, 32)
+            .padding(.bottom, 100)
         }
     }
 
@@ -326,27 +348,29 @@ struct ParkRootView: View {
 
     private var browsableCategoryBody: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                // Subfilters for Video & Comic
-                if parkStore.selectedCategory == .video {
-                    videoSubfilterBar
-                } else if parkStore.selectedCategory == .comic {
-                    comicSubfilterBar
-                }
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 10) {
+                    // Subfilters for Video & Comic
+                    if parkStore.selectedCategory == .video {
+                        videoSubfilterBar
+                    } else if parkStore.selectedCategory == .comic {
+                        comicSubfilterBar
+                    }
 
-                // Site Selector Pills
-                siteSelectorBar
+                    // Site Selector Pills
+                    siteSelectorBar
 
-                // Active Site Feed Tabs & Dynamic Filter Pickers
-                if let manifest = parkStore.activeManifest {
-                    siteFeedsAndOptionsBar(manifest: manifest)
+                    // Active Site Feed Tabs & Dynamic Filter Pickers
+                    if let manifest = parkStore.activeManifest {
+                        siteFeedsAndOptionsBar(manifest: manifest)
+                    }
                 }
 
                 // Error or Items
                 if let err = parkStore.feedError {
                     pluginChallengeCard(error: err)
                         .padding(.horizontal, 16)
-                        .padding(.top, 12)
+                        .padding(.top, 8)
                 } else if parkStore.isLoadingFeed && parkStore.feedItems.isEmpty {
                     VStack(spacing: 14) {
                         ProgressView()
@@ -365,17 +389,26 @@ struct ParkRootView: View {
                             .font(.system(size: 13.5))
                             .foregroundStyle(Palette.textSecondary)
                             .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                         if let hp = parkStore.activeManifest?.homepage, let entry = parkStore.entry(for: parkStore.selectedSourceKey) {
-                            Button("打开原站内置网页浏览") {
+                            Button {
                                 webVerificationRequest = ParkWebSheetRequest(
                                     title: entry.name,
                                     urlString: hp,
                                     sourceKey: entry.key,
                                     domains: parkStore.activeManifest?.domains ?? []
                                 )
+                            } label: {
+                                Text("打开原站内置网页浏览")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(ParkTheme.tint)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(ParkTheme.wash, in: Capsule())
                             }
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(ParkTheme.tint)
+                            .buttonStyle(.plain)
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -387,7 +420,7 @@ struct ParkRootView: View {
                         || parkStore.activeManifest?.browseLayout == "list"
 
                     if useNovelList {
-                        LazyVStack(spacing: 10) {
+                        LazyVStack(spacing: 12) {
                             ForEach(parkStore.feedItems) { item in
                                 ParkNovelRowCard(item: item) {
                                     selectedWork = item
@@ -421,8 +454,8 @@ struct ParkRootView: View {
                     }
                 }
             }
-            .padding(.top, 10)
-            .padding(.bottom, 36)
+            .padding(.top, 12)
+            .padding(.bottom, 100)
         }
         .refreshable {
             parkStore.reloadCurrentFeed()
@@ -431,7 +464,7 @@ struct ParkRootView: View {
 
     private var videoSubfilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 ForEach(ParkVideoSubfilter.allCases) { sub in
                     let active = parkStore.videoSubfilter == sub
                     Button {
@@ -439,10 +472,12 @@ struct ParkRootView: View {
                         parkStore.selectCategory(.video, forceReload: true)
                     } label: {
                         Text(sub.rawValue)
-                            .font(.system(size: 12, weight: active ? .semibold : .regular))
+                            .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(active ? ParkTheme.tint : Palette.textSecondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
                             .background(active ? ParkTheme.wash : Color.clear, in: Capsule())
                             .overlay(Capsule().stroke(active ? ParkTheme.tint.opacity(0.35) : Palette.hairline, lineWidth: 0.7))
                     }
@@ -455,7 +490,7 @@ struct ParkRootView: View {
 
     private var comicSubfilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 ForEach(ParkComicSubfilter.allCases) { sub in
                     let active = parkStore.comicSubfilter == sub
                     Button {
@@ -463,10 +498,12 @@ struct ParkRootView: View {
                         parkStore.selectCategory(.comic, forceReload: true)
                     } label: {
                         Text(sub.rawValue)
-                            .font(.system(size: 12, weight: active ? .semibold : .regular))
+                            .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(active ? ParkTheme.tint : Palette.textSecondary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
                             .background(active ? ParkTheme.wash : Color.clear, in: Capsule())
                             .overlay(Capsule().stroke(active ? ParkTheme.tint.opacity(0.35) : Palette.hairline, lineWidth: 0.7))
                     }
@@ -486,16 +523,18 @@ struct ParkRootView: View {
                         Haptics.selection()
                         parkStore.selectSource(site.key)
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 6) {
                             Circle()
                                 .fill(selected ? Color.white : ParkTheme.tint.opacity(0.75))
                                 .frame(width: 6, height: 6)
                             Text(site.name)
                                 .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                                .lineLimit(1)
                         }
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(selected ? .white : Palette.textPrimary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 7.5)
                         .background {
                             if selected {
                                 Capsule().fill(ParkTheme.color(fromHex: parkStore.activeManifest?.color))
@@ -515,7 +554,7 @@ struct ParkRootView: View {
     }
 
     private func siteFeedsAndOptionsBar(manifest: ParkSourceManifest) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -526,16 +565,19 @@ struct ParkRootView: View {
                                 parkStore.selectFeed(feed.key)
                             } label: {
                                 Text(feed.label)
-                                    .font(.system(size: 12.5, weight: isCurrent ? .semibold : .regular))
+                                    .font(.system(size: 12.5, weight: isCurrent ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(isCurrent ? ParkTheme.tint : Palette.textSecondary)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 5.5)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6.5)
                                     .background(isCurrent ? ParkTheme.wash : Palette.fieldFill, in: Capsule())
                             }
                             .buttonStyle(.plain)
                         }
                     }
                     .padding(.leading, 16)
+                    .padding(.trailing, 4)
                 }
 
                 if let hp = manifest.homepage ?? manifest.account?.loginUrl {
@@ -548,11 +590,13 @@ struct ParkRootView: View {
                         )
                     } label: {
                         Image(systemName: "safari")
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 15, weight: .medium))
                             .foregroundStyle(Palette.textSecondary)
-                            .padding(7)
+                            .frame(width: 34, height: 34)
                             .background(Palette.fieldFill, in: Circle())
                     }
+                    .buttonStyle(.plain)
+                    .fixedSize()
                     .padding(.trailing, 16)
                     .accessibilityLabel("内置网页打开该站点")
                 }
@@ -581,17 +625,21 @@ struct ParkRootView: View {
                                 } label: {
                                     let currentVal = parkStore.feedOptions[opt.key] ?? opt.defaultString
                                     let currentLabel = choices.first(where: { $0.value == currentVal })?.label ?? opt.label
-                                    HStack(spacing: 4) {
-                                        Text("\(opt.label): \(currentLabel)")
+                                    HStack(spacing: 5) {
+                                        Text("\(opt.label)：\(currentLabel)")
                                             .font(.system(size: 12, weight: .medium))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
                                         Image(systemName: "chevron.down")
                                             .font(.system(size: 10, weight: .semibold))
+                                            .fixedSize()
                                     }
                                     .foregroundStyle(Palette.textPrimary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 5.5)
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6.5)
                                     .background(Palette.surface, in: Capsule())
                                     .overlay(Capsule().stroke(Palette.hairlineStrong, lineWidth: 0.6))
+                                    .frame(maxWidth: 210, alignment: .leading)
                                 }
                             }
                         }
@@ -610,22 +658,25 @@ struct ParkRootView: View {
         let mf = ParkJSRuntime.shared.cachedManifest(for: srcKey)
         let targetURL = error.url ?? mf?.account?.loginUrl ?? mf?.homepage ?? ""
 
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 10) {
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top, spacing: 10) {
                 Image(systemName: error.needsWebVerification ? "shield.lefthalf.filled.badge.checkmark" : "exclamationmark.triangle.fill")
                     .font(.system(size: 20))
                     .foregroundStyle(ParkTheme.tint)
-                VStack(alignment: .leading, spacing: 3) {
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 4) {
                     Text(entry?.name ?? "站点提示")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(Palette.textPrimary)
                     Text(error.message)
                         .font(.system(size: 13))
                         .foregroundStyle(Palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            HStack(spacing: 10) {
+            ParkFlowLayout(horizontalSpacing: 10, verticalSpacing: 8) {
                 if !targetURL.isEmpty {
                     Button {
                         webVerificationRequest = ParkWebSheetRequest(
@@ -637,9 +688,11 @@ struct ParkRootView: View {
                     } label: {
                         Label(error.needsLogin ? "去内置网页登录" : "打开内置网页过盾", systemImage: "globe.badge.chevron.backward")
                             .font(.system(size: 13, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 9)
                             .background(ParkTheme.tint, in: Capsule())
                     }
                     .buttonStyle(.pressable)
@@ -650,13 +703,16 @@ struct ParkRootView: View {
                 } label: {
                     Text("重试")
                         .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(Palette.textPrimary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
                         .background(Palette.fieldFill, in: Capsule())
                 }
                 .buttonStyle(.plain)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -684,10 +740,11 @@ struct ParkRootView: View {
                     systemImage: librarySegment == 0 ? "bookmark" : "clock",
                     description: Text(librarySegment == 0 ? "在小说、漫画、视频或音声详情页点击收藏即可加入书架" : "阅读章节或播放进度会自动保存在本机")
                 )
+                .padding(.bottom, 60)
                 Spacer()
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 10) {
+                    LazyVStack(spacing: 12) {
                         if librarySegment == 1 {
                             HStack {
                                 Spacer()
@@ -696,6 +753,8 @@ struct ParkRootView: View {
                                 } label: {
                                     Label("清空历史记录", systemImage: "trash")
                                         .font(.system(size: 12.5, weight: .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                             }
                             .padding(.horizontal, 16)
@@ -706,39 +765,32 @@ struct ParkRootView: View {
                                 selectedWork = rec.item
                             } label: {
                                 HStack(spacing: 12) {
-                                    if !rec.item.effectiveCover.isEmpty {
-                                        ParkRemoteImageView(
-                                            urlString: rec.item.effectiveCover,
-                                            sourceKey: rec.item.sourceKey,
-                                            headers: parkStore.imageHeaders(for: rec.item.sourceKey),
-                                            decrypt: parkStore.imageDecrypt(for: rec.item.sourceKey),
-                                            blurred: parkStore.coverBlurEnabled || rec.item.coverBlurred
-                                        )
-                                        .frame(width: 56, height: 74)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    } else {
-                                        ZStack {
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .fill(ParkTheme.wash)
-                                            Image(systemName: rec.item.mediaKind == "novel" ? "book.closed.fill" : "headphones")
-                                                .font(.system(size: 20))
-                                                .foregroundStyle(ParkTheme.tint)
-                                        }
-                                        .frame(width: 56, height: 74)
-                                    }
+                                    ParkBoundedCoverView(
+                                        urlString: rec.item.effectiveCover,
+                                        sourceKey: rec.item.sourceKey,
+                                        headers: parkStore.imageHeaders(for: rec.item.sourceKey),
+                                        decrypt: parkStore.imageDecrypt(for: rec.item.sourceKey),
+                                        blurred: parkStore.coverBlurEnabled || rec.item.coverBlurred,
+                                        fallbackSymbol: rec.item.mediaKind == "novel" ? "book.closed.fill" : "headphones",
+                                        cornerRadius: 10
+                                    )
+                                    .frame(width: 60, height: 80)
 
-                                    VStack(alignment: .leading, spacing: 5) {
+                                    VStack(alignment: .leading, spacing: 6) {
                                         HStack(spacing: 6) {
                                             Text(rec.item.sourceName)
                                                 .font(.system(size: 10.5, weight: .semibold))
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
                                                 .foregroundStyle(ParkTheme.tint)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2.5)
                                                 .background(ParkTheme.wash, in: Capsule())
                                             if let code = rec.item.workCode, !code.isEmpty {
                                                 Text(code)
                                                     .font(RelayFont.mono(11))
                                                     .foregroundStyle(Palette.textSecondary)
+                                                    .lineLimit(1)
                                             }
                                         }
                                         Text(rec.item.title)
@@ -753,10 +805,12 @@ struct ParkRootView: View {
                                                 .lineLimit(1)
                                         }
                                     }
-                                    Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
                                     Image(systemName: "chevron.right")
                                         .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(Palette.textTertiary)
+                                        .fixedSize()
                                 }
                                 .padding(12)
                                 .cardSurface(radius: 16)
@@ -765,7 +819,7 @@ struct ParkRootView: View {
                             .padding(.horizontal, 16)
                         }
                     }
-                    .padding(.bottom, 28)
+                    .padding(.bottom, 100)
                 }
             }
         }
@@ -783,67 +837,93 @@ struct ParkNovelRowCard: View {
         let saved = parkStore.savedRecord(for: item)
 
         Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 9) {
+                // Row 1: Source badge + category + date (never wraps vertically)
                 HStack(spacing: 6) {
                     Text(item.sourceName)
                         .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(ParkTheme.color(fromHex: item.sourceColor))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
                         .background(ParkTheme.color(fromHex: item.sourceColor).opacity(0.12), in: Capsule())
 
                     if let cat = item.category, !cat.isEmpty {
                         Text(cat)
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(Palette.textSecondary)
-                    }
-
-                    if !item.authors.isEmpty {
-                        Text("· " + item.authors.joined(separator: " / "))
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Palette.textSecondary)
                             .lineLimit(1)
                     }
 
-                    Spacer()
+                    Spacer(minLength: 8)
 
                     if let date = item.uploaded, !date.isEmpty {
                         Text(date)
                             .font(.system(size: 11))
                             .foregroundStyle(Palette.textTertiary)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                 }
 
+                // Row 2: Title
                 Text(item.title)
                     .font(RelayFont.display(17, weight: .semibold))
                     .foregroundStyle(Palette.textPrimary)
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
+                // Row 3: Authors on their own clean line so they never crush the top badges
+                if !item.authors.isEmpty {
+                    HStack(spacing: 5) {
+                        Image(systemName: "person")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(Palette.textTertiary)
+                        Text(item.authors.joined(separator: " / "))
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(Palette.textSecondary)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                // Row 4: Subtitle / excerpt
                 if !item.subtitle.isEmpty {
                     Text(item.subtitle)
                         .font(.system(size: 13.5))
+                        .lineSpacing(2.5)
                         .foregroundStyle(Palette.textSecondary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
-                if !item.tags.isEmpty || saved?.progressLabel != nil {
-                    HStack(spacing: 6) {
-                        if let prog = saved?.progressLabel {
-                            Label(prog, systemImage: "bookmark.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(ParkTheme.accentGold)
-                        }
-                        ForEach(item.tags.prefix(4), id: \.self) { tag in
+                // Row 5: Saved progress banner (kept distinct from tag flow)
+                if let prog = saved?.progressLabel, !prog.isEmpty {
+                    Label(prog, systemImage: "bookmark.fill")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(ParkTheme.accentGold)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                // Row 6: Flow-wrapped tags (never squeezed into vertical columns)
+                if !item.tags.isEmpty {
+                    ParkFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
+                        ForEach(Array(item.tags.prefix(6).enumerated()), id: \.offset) { _, tag in
                             Text(parkStore.tagTranslator.translate(tag: tag, namespace: nil, sourceKey: item.sourceKey))
-                                .font(.system(size: 11))
+                                .font(.system(size: 11, weight: .medium))
+                                .lineLimit(1)
                                 .foregroundStyle(Palette.textSecondary)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
                                 .background(Palette.fieldFill, in: Capsule())
                         }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(14)
@@ -861,84 +941,86 @@ struct ParkMediaGridCard: View {
     let onTap: () -> Void
     @Environment(ParkStore.self) private var parkStore
 
-    private var coverHeight: CGFloat {
-        if item.mediaKind == "video" { return 112 }
-        return 210
+    private var coverAspectRatio: CGFloat {
+        switch item.mediaKind {
+        case "video": return 16.0 / 10.0
+        case "voice": return 1.0
+        default: return 3.0 / 4.0
+        }
     }
 
     var body: some View {
         Button(action: onTap) {
             VStack(alignment: .leading, spacing: 8) {
-                ZStack(alignment: .bottomTrailing) {
-                    if !item.effectiveCover.isEmpty {
-                        ParkRemoteImageView(
-                            urlString: item.effectiveCover,
-                            fallbacks: Array(item.coverImages.dropFirst()),
-                            sourceKey: item.sourceKey,
-                            headers: parkStore.imageHeaders(for: item.sourceKey),
-                            decrypt: parkStore.imageDecrypt(for: item.sourceKey),
-                            blurred: parkStore.coverBlurEnabled || item.coverBlurred
-                        )
-                        .frame(maxWidth: .infinity)
-                        .frame(height: coverHeight)
-                        .clipped()
-                    } else {
-                        ZStack {
-                            Palette.fieldFill
-                            Image(systemName: fallbackIcon)
-                                .font(.system(size: 28, weight: .medium))
-                                .foregroundStyle(ParkTheme.tint.opacity(0.8))
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: coverHeight)
-                    }
-
-                    // Bottom-right duration / page count badge
-                    if let badgeText = overlayMetricBadge {
-                        Text(badgeText)
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6.5)
-                            .padding(.vertical, 3)
-                            .background(.black.opacity(0.68), in: Capsule())
-                            .padding(7)
-                    }
-                }
+                ParkBoundedCoverView(
+                    urlString: item.effectiveCover,
+                    fallbacks: Array(item.coverImages.dropFirst()),
+                    sourceKey: item.sourceKey,
+                    headers: parkStore.imageHeaders(for: item.sourceKey),
+                    decrypt: parkStore.imageDecrypt(for: item.sourceKey),
+                    blurred: parkStore.coverBlurEnabled || item.coverBlurred,
+                    fallbackSymbol: fallbackIcon,
+                    cornerRadius: 13
+                )
+                .aspectRatio(coverAspectRatio, contentMode: .fit)
                 .overlay(alignment: .topLeading) {
                     Text(item.sourceName)
                         .font(.system(size: 10, weight: .bold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                         .foregroundStyle(.white)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(ParkTheme.color(fromHex: item.sourceColor).opacity(0.88), in: Capsule())
+                        .background(ParkTheme.color(fromHex: item.sourceColor).opacity(0.9), in: Capsule())
+                        .frame(maxWidth: 118, alignment: .leading)
                         .padding(7)
                 }
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(alignment: .bottomTrailing) {
+                    if let badgeText = overlayMetricBadge {
+                        Text(badgeText)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(Color.black.opacity(0.72), in: Capsule())
+                            .padding(7)
+                    }
+                }
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text(item.title)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(Palette.textPrimary)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, minHeight: 34, alignment: .topLeading)
 
                     HStack(spacing: 6) {
-                        if !item.editions.isEmpty {
-                            Text(item.editions.first ?? "")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(ParkTheme.tint)
-                        } else if !item.authors.isEmpty {
-                            Text(item.authors.first ?? "")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(Palette.textSecondary)
-                                .lineLimit(1)
-                        } else if !item.subtitle.isEmpty {
-                            Text(item.subtitle)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(Palette.textSecondary)
-                                .lineLimit(1)
+                        Group {
+                            if let edition = item.editions.first, !edition.isEmpty {
+                                Text(edition)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundStyle(ParkTheme.tint)
+                                    .lineLimit(1)
+                            } else if let author = item.authors.first, !author.isEmpty {
+                                Text(author)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Palette.textSecondary)
+                                    .lineLimit(1)
+                            } else if !item.subtitle.isEmpty {
+                                Text(item.subtitle)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Palette.textSecondary)
+                                    .lineLimit(1)
+                            } else {
+                                Text(" ")
+                                    .font(.system(size: 11.5))
+                            }
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
                         if let rating = item.rating, rating > 0 {
                             HStack(spacing: 2) {
                                 Image(systemName: "star.fill")
@@ -946,8 +1028,12 @@ struct ParkMediaGridCard: View {
                                     .foregroundStyle(ParkTheme.accentGold)
                                 Text(String(format: "%.1f", rating))
                                     .font(.system(size: 11, weight: .medium))
+                                    .monospacedDigit()
                                     .foregroundStyle(Palette.textSecondary)
                             }
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                         }
                     }
                 }
@@ -955,6 +1041,7 @@ struct ParkMediaGridCard: View {
                 .padding(.bottom, 6)
             }
             .padding(6)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .cardSurface(radius: 18)
         }
         .buttonStyle(.pressable)
@@ -976,5 +1063,136 @@ struct ParkMediaGridCard: View {
         case "article": return "newspaper.fill"
         default: return "photo.on.rectangle"
         }
+    }
+}
+
+// MARK: - Shared Park Layout Primitives (Flow Layout & Strict-Bounds Cover)
+
+/// Adaptive wrapping flow layout so chips, tags, and multi-action controls never squeeze CJK text vertically.
+struct ParkFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 8
+    var verticalSpacing: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let effectiveMaxWidth = (maxWidth.isFinite && maxWidth > 0) ? maxWidth : .infinity
+        let childProposal = effectiveMaxWidth.isFinite
+            ? ProposedViewSize(width: effectiveMaxWidth, height: nil)
+            : .unspecified
+
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(childProposal)
+            let clampedWidth = effectiveMaxWidth.isFinite ? min(size.width, effectiveMaxWidth) : size.width
+
+            if currentX > 0 && currentX + horizontalSpacing + clampedWidth > effectiveMaxWidth + 0.5 {
+                currentY += rowHeight + verticalSpacing
+                currentX = 0
+                rowHeight = 0
+            }
+
+            if currentX > 0 {
+                currentX += horizontalSpacing
+            }
+            currentX += clampedWidth
+            rowHeight = max(rowHeight, size.height)
+            usedWidth = max(usedWidth, currentX)
+        }
+
+        let finalWidth = effectiveMaxWidth.isFinite ? min(usedWidth, effectiveMaxWidth) : usedWidth
+        return CGSize(width: finalWidth, height: currentY + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let maxWidth = bounds.width > 0 ? bounds.width : .infinity
+        let childProposal = maxWidth.isFinite
+            ? ProposedViewSize(width: maxWidth, height: nil)
+            : .unspecified
+
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(childProposal)
+            let clampedWidth = maxWidth.isFinite ? min(size.width, maxWidth) : size.width
+
+            if currentX > bounds.minX && currentX + horizontalSpacing + clampedWidth > bounds.maxX + 0.5 {
+                currentY += rowHeight + verticalSpacing
+                currentX = bounds.minX
+                rowHeight = 0
+            }
+
+            if currentX > bounds.minX {
+                currentX += horizontalSpacing
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: clampedWidth, height: size.height)
+            )
+            currentX += clampedWidth
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+/// Strictly bounded remote cover container so `.aspectRatio(contentMode: .fill)` images never overflow
+/// grid columns, card bounds, or adjacent hit-test regions.
+struct ParkBoundedCoverView: View {
+    var urlString: String
+    var fallbacks: [String] = []
+    var sourceKey: String
+    var headers: [String: String] = [:]
+    var decrypt: ParkImageDecryptSpec? = nil
+    var contentMode: ContentMode = .fill
+    var blurred: Bool = false
+    var fallbackSymbol: String = "photo.on.rectangle"
+    var fallbackCaption: String? = nil
+    var cornerRadius: CGFloat = 12
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        ZStack {
+            Palette.fieldFill
+
+            if !urlString.isEmpty {
+                Color.clear
+                    .overlay {
+                        ParkRemoteImageView(
+                            urlString: urlString,
+                            fallbacks: fallbacks,
+                            sourceKey: sourceKey,
+                            headers: headers,
+                            decrypt: decrypt,
+                            contentMode: contentMode,
+                            blurred: blurred
+                        )
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+                    }
+                    .clipped()
+            } else {
+                VStack(spacing: 6) {
+                    Image(systemName: fallbackSymbol)
+                        .font(.system(size: 24, weight: .medium))
+                        .foregroundStyle(ParkTheme.tint.opacity(0.82))
+                    if let fallbackCaption, !fallbackCaption.isEmpty {
+                        Text(fallbackCaption)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(ParkTheme.tint)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                    }
+                }
+                .padding(8)
+            }
+        }
+        .clipped()
+        .clipShape(shape)
+        .contentShape(shape)
     }
 }

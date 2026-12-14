@@ -24,6 +24,7 @@ struct ParkComicReaderView: View {
     @State private var isLoading = true
     @State private var errorText: String?
     @State private var showHUD = true
+    @State private var showChapterDrawer = false
 
     init(workItem: ParkWorkItem, initialChapter: ParkChapter, allChapters: [ParkChapter]) {
         self.workItem = workItem
@@ -64,14 +65,19 @@ struct ParkComicReaderView: View {
                         .foregroundStyle(.white.opacity(0.85))
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 28)
-                    Button("重试") {
+                    Button {
                         Task { await loadPages() }
+                    } label: {
+                        Text("重试")
+                            .font(.system(size: 14, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 10)
+                            .background(ParkTheme.tint, in: Capsule())
                     }
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 9)
-                    .background(ParkTheme.tint, in: Capsule())
+                    .buttonStyle(.pressable)
                 }
             } else if !pages.isEmpty {
                 switch readingMode {
@@ -92,6 +98,9 @@ struct ParkComicReaderView: View {
             }
         }
         .statusBarHidden(!showHUD)
+        .sheet(isPresented: $showChapterDrawer) {
+            comicChapterDrawerSheet
+        }
         .task(id: currentChapter.id) {
             await loadPages()
         }
@@ -128,12 +137,18 @@ struct ParkComicReaderView: View {
                         } label: {
                             Text("继续下一话：\(next.title)")
                                 .font(.system(size: 14.5, weight: .semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                                 .foregroundStyle(.white)
-                                .padding(.horizontal, 24)
+                                .padding(.horizontal, 20)
                                 .padding(.vertical, 13)
                                 .background(ParkTheme.tint, in: Capsule())
                         }
-                        .padding(.vertical, 36)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 28)
+                        .padding(.bottom, 96)
+                    } else {
+                        Color.clear.frame(height: 84)
                     }
                 }
             }
@@ -174,7 +189,7 @@ struct ParkComicReaderView: View {
     // MARK: - HUD Bars
 
     private var topBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             Button {
                 dismiss()
             } label: {
@@ -184,30 +199,47 @@ struct ParkComicReaderView: View {
                     .frame(width: 36, height: 36)
                     .background(.white.opacity(0.16), in: Circle())
             }
+            .buttonStyle(.plain)
+            .fixedSize()
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(workItem.title)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 Text("\(currentChapter.title) · \(min(currentPageIndex + 1, max(pages.count, 1)))/\(pages.count)")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.white.opacity(0.72))
+                    .foregroundStyle(.white.opacity(0.75))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer()
-
-            Picker("模式", selection: $readingMode) {
-                ForEach(ParkComicReadingMode.allCases) { m in
-                    Text(m.rawValue).tag(m)
+            Button {
+                Haptics.selection()
+                readingMode = (readingMode == .webtoon) ? .paged : .webtoon
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: readingMode == .webtoon ? "rectangle.split.1x2" : "book.pages")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(readingMode == .webtoon ? "条漫" : "翻页")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .lineLimit(1)
                 }
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 7.5)
+                .background(.white.opacity(0.18), in: Capsule())
             }
-            .pickerStyle(.segmented)
-            .frame(width: 148)
+            .buttonStyle(.plain)
+            .layoutPriority(1)
+            .accessibilityLabel("切换阅读模式")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.black.opacity(0.78))
+        .background(Color.black.opacity(0.84), ignoresSafeAreaEdges: .top)
     }
 
     private var bottomBar: some View {
@@ -224,37 +256,106 @@ struct ParkComicReaderView: View {
                 .tint(ParkTheme.tint)
             }
 
-            HStack {
+            HStack(spacing: 12) {
                 Button {
                     if let prev = prevChapter { currentChapter = prev }
                 } label: {
                     Label("上一话", systemImage: "chevron.backward.2")
                         .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(.white.opacity(0.12), in: Capsule())
                 }
+                .buttonStyle(.plain)
                 .disabled(prevChapter == nil)
                 .opacity(prevChapter == nil ? 0.35 : 1)
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                Text("\(min(currentPageIndex + 1, max(pages.count, 1))) / \(pages.count) 页")
-                    .font(RelayFont.mono(12.5, weight: .semibold))
+                Button {
+                    if allChapters.count > 1 {
+                        showChapterDrawer = true
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        if allChapters.count > 1 {
+                            Image(systemName: "list.bullet")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        Text("\(min(currentPageIndex + 1, max(pages.count, 1))) / \(pages.count) 页")
+                            .font(RelayFont.mono(12.5, weight: .semibold))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .background(.white.opacity(allChapters.count > 1 ? 0.14 : 0.0), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(allChapters.count <= 1)
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Button {
                     if let next = nextChapter { currentChapter = next }
                 } label: {
                     Label("下一话", systemImage: "chevron.forward.2")
                         .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(.white.opacity(0.12), in: Capsule())
                 }
+                .buttonStyle(.plain)
                 .disabled(nextChapter == nil)
                 .opacity(nextChapter == nil ? 0.35 : 1)
             }
             .foregroundStyle(.white)
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .background(.black.opacity(0.82))
+        .background(Color.black.opacity(0.86), ignoresSafeAreaEdges: .bottom)
+    }
+
+    private var comicChapterDrawerSheet: some View {
+        NavigationStack {
+            ScrollViewReader { proxy in
+                List(allChapters) { ch in
+                    Button {
+                        currentChapter = ch
+                        showChapterDrawer = false
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(ch.title)
+                                .font(.system(size: 14.5, weight: ch.id == currentChapter.id ? .bold : .regular))
+                                .foregroundStyle(ch.id == currentChapter.id ? ParkTheme.tint : Palette.textPrimary)
+                                .lineLimit(2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            if ch.id == currentChapter.id {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(ParkTheme.tint)
+                                    .fixedSize()
+                            }
+                        }
+                    }
+                    .id(ch.id)
+                }
+                .onAppear {
+                    proxy.scrollTo(currentChapter.id, anchor: .center)
+                }
+            }
+            .navigationTitle("章节目录 (\(allChapters.count))")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("关闭") { showChapterDrawer = false }
+                }
+            }
+        }
     }
 
     private func loadPages() async {
@@ -323,8 +424,10 @@ private struct ParkComicSinglePageCell: View {
             if let uiImage {
                 Image(uiImage: uiImage)
                     .resizable()
-                    .aspectRatio(contentMode: fitScreen ? .fit : .fill)
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity, maxHeight: fitScreen ? .infinity : nil)
                     .scaleEffect(zoomScale)
+                    .clipped()
                     .gesture(
                         MagnifyGesture()
                             .onChanged { val in
@@ -349,14 +452,19 @@ private struct ParkComicSinglePageCell: View {
                     Text("第 \(page.index + 1) 页加载失败")
                         .font(.system(size: 13))
                         .foregroundStyle(.white.opacity(0.7))
-                    Button("换线路重试") {
+                    Button {
                         retryCount += 1
+                    } label: {
+                        Text("换线路重试")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(ParkTheme.tint, in: Capsule())
                     }
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 7)
-                    .background(ParkTheme.tint, in: Capsule())
+                    .buttonStyle(.plain)
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 320)

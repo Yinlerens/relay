@@ -80,9 +80,11 @@ struct ParkRankingsAndReverseView: View {
                             } label: {
                                 Text(site.name)
                                     .font(.system(size: 13, weight: active ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(active ? .white : Palette.textPrimary)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 7)
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 7.5)
                                     .background(active ? ParkTheme.tint : Palette.surface, in: Capsule())
                                     .overlay(Capsule().stroke(active ? Color.clear : Palette.hairline, lineWidth: 0.7))
                             }
@@ -102,10 +104,12 @@ struct ParkRankingsAndReverseView: View {
                                     Task { await loadCurrentBoard() }
                                 } label: {
                                     Text(board.label)
-                                        .font(.system(size: 12.5, weight: active ? .semibold : .regular))
+                                        .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(active ? ParkTheme.tint : Palette.textSecondary)
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 5.5)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6.5)
                                         .background(active ? ParkTheme.wash : Palette.fieldFill, in: Capsule())
                                 }
                                 .buttonStyle(.plain)
@@ -118,22 +122,40 @@ struct ParkRankingsAndReverseView: View {
                 if isLoadingRanking {
                     ProgressView("正在拉取榜单…")
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 48)
+                        .padding(.vertical, 52)
                 } else if let rankingError {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
                         Text(rankingError)
                             .font(.system(size: 13.5))
                             .foregroundStyle(Palette.textSecondary)
-                        Button("重试") {
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, 24)
+                        Button {
                             Task { await loadCurrentBoard() }
+                        } label: {
+                            Text("重试")
+                                .font(.system(size: 13, weight: .semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .foregroundStyle(ParkTheme.tint)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 8)
+                                .background(ParkTheme.wash, in: Capsule())
                         }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(ParkTheme.tint)
+                        .buttonStyle(.plain)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 40)
+                } else if rankingItems.isEmpty {
+                    ContentUnavailableView(
+                        "暂无榜单数据",
+                        systemImage: "trophy",
+                        description: Text("请切换其他站点或子榜单，或稍后重试")
+                    )
+                    .padding(.top, 36)
                 } else {
-                    LazyVStack(spacing: 10) {
+                    LazyVStack(spacing: 12) {
                         ForEach(rankingItems) { rItem in
                             Button {
                                 Haptics.selection()
@@ -142,22 +164,31 @@ struct ParkRankingsAndReverseView: View {
                             } label: {
                                 HStack(spacing: 12) {
                                     Text("\(rItem.rank)")
-                                        .font(RelayFont.display(18, weight: .bold))
-                                        .foregroundStyle(rItem.rank <= 3 ? ParkTheme.tint : Palette.textSecondary)
-                                        .frame(width: 28)
+                                        .font(RelayFont.rounded(15, weight: .bold))
+                                        .monospacedDigit()
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .foregroundStyle(rItem.rank <= 3 ? .white : Palette.textSecondary)
+                                        .frame(minWidth: 30, minHeight: 28)
+                                        .padding(.horizontal, 4)
+                                        .background(
+                                            rItem.rank <= 3 ? ParkTheme.tint : Palette.fieldFill,
+                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        )
+                                        .layoutPriority(1)
 
                                     if !rItem.cover.isEmpty {
-                                        ParkRemoteImageView(
+                                        ParkBoundedCoverView(
                                             urlString: rItem.cover,
                                             sourceKey: selectedRankingSiteKey,
                                             headers: parkStore.imageHeaders(for: selectedRankingSiteKey),
-                                            blurred: parkStore.coverBlurEnabled
+                                            blurred: parkStore.coverBlurEnabled,
+                                            cornerRadius: 10
                                         )
-                                        .frame(width: 58, height: 76)
-                                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .frame(width: 58, height: 78)
                                     }
 
-                                    VStack(alignment: .leading, spacing: 4) {
+                                    VStack(alignment: .leading, spacing: 5) {
                                         Text(rItem.title)
                                             .font(.system(size: 14.5, weight: .semibold))
                                             .foregroundStyle(Palette.textPrimary)
@@ -169,13 +200,19 @@ struct ParkRankingsAndReverseView: View {
                                                 .foregroundStyle(Palette.textSecondary)
                                                 .lineLimit(1)
                                         }
-                                        Text("点击聚合检索资源 →")
-                                            .font(.system(size: 11, weight: .medium))
+                                        Text("聚合检索资源 →")
+                                            .font(.system(size: 11.5, weight: .medium))
                                             .foregroundStyle(ParkTheme.tint)
+                                            .lineLimit(1)
                                     }
-                                    Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(Palette.textTertiary)
+                                        .fixedSize()
                                 }
-                                .padding(11)
+                                .padding(12)
                                 .cardSurface(radius: 16)
                             }
                             .buttonStyle(.pressable)
@@ -184,7 +221,8 @@ struct ParkRankingsAndReverseView: View {
                     }
                 }
             }
-            .padding(.bottom, 30)
+            .padding(.top, 4)
+            .padding(.bottom, 100)
         }
     }
 
@@ -239,12 +277,12 @@ struct ParkRankingsAndReverseView: View {
     private var metadataMagnetsSection: some View {
         VStack(spacing: 12) {
             HStack(spacing: 10) {
-                TextField("输入番号或作品名（如 JavBus / JavDB 查磁链）", text: $metaQuery)
+                TextField("输入番号或作品名（JavBus / JavDB）", text: $metaQuery)
                     .textInputAutocapitalization(.characters)
                     .disableAutocorrection(true)
                     .font(.system(size: 14.5))
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.vertical, 11)
                     .background(Palette.surface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Palette.hairlineStrong, lineWidth: 0.7))
                     .onSubmit { runMetadataSearch() }
@@ -254,12 +292,15 @@ struct ParkRankingsAndReverseView: View {
                 } label: {
                     Text("查磁链")
                         .font(.system(size: 14, weight: .semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 11)
                         .background(ParkTheme.tint, in: Capsule())
                 }
                 .buttonStyle(.pressable)
+                .layoutPriority(1)
             }
             .padding(.horizontal, 16)
 
@@ -274,49 +315,58 @@ struct ParkRankingsAndReverseView: View {
                     systemImage: "link.icloud",
                     description: Text("输入番号即可检索演员、发行信息与高清磁力链接，并支持一键跳往在线视频源播放")
                 )
+                .padding(.bottom, 60)
                 Spacer()
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 10) {
+                    LazyVStack(spacing: 12) {
                         ForEach(metaCandidates) { cand in
                             Button {
                                 openMetadataCandidate(cand)
                             } label: {
                                 HStack(spacing: 12) {
                                     if !cand.cover.isEmpty {
-                                        ParkRemoteImageView(
+                                        ParkBoundedCoverView(
                                             urlString: cand.cover,
                                             sourceKey: cand.sourceKey,
                                             headers: parkStore.imageHeaders(for: cand.sourceKey),
-                                            blurred: parkStore.coverBlurEnabled
+                                            blurred: parkStore.coverBlurEnabled,
+                                            cornerRadius: 10
                                         )
-                                        .frame(width: 64, height: 84)
-                                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                        .frame(width: 64, height: 86)
                                     }
-                                    VStack(alignment: .leading, spacing: 5) {
-                                        HStack(spacing: 6) {
+                                    VStack(alignment: .leading, spacing: 6) {
+                                        ParkFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
                                             Text(cand.sourceName)
                                                 .font(.system(size: 10.5, weight: .bold))
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
                                                 .foregroundStyle(ParkTheme.tint)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2.5)
                                                 .background(ParkTheme.wash, in: Capsule())
                                             if !cand.code.isEmpty {
                                                 Text(cand.code)
                                                     .font(RelayFont.mono(12, weight: .semibold))
                                                     .foregroundStyle(Palette.textPrimary)
+                                                    .lineLimit(1)
+                                                    .fixedSize(horizontal: true, vertical: false)
                                             }
                                         }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
                                         Text(cand.title)
                                             .font(.system(size: 14, weight: .medium))
                                             .foregroundStyle(Palette.textPrimary)
                                             .lineLimit(2)
                                             .multilineTextAlignment(.leading)
                                     }
-                                    Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+
                                     Image(systemName: "chevron.right")
-                                        .font(.system(size: 12))
+                                        .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(Palette.textTertiary)
+                                        .fixedSize()
                                 }
                                 .padding(12)
                                 .cardSurface(radius: 16)
@@ -325,7 +375,7 @@ struct ParkRankingsAndReverseView: View {
                             .padding(.horizontal, 16)
                         }
                     }
-                    .padding(.bottom, 24)
+                    .padding(.bottom, 100)
                 }
             }
         }
@@ -364,86 +414,116 @@ struct ParkRankingsAndReverseView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 60)
                     } else if let detail = metaDetail {
-                        HStack(alignment: .top, spacing: 14) {
-                            if !detail.cover.isEmpty {
-                                ParkRemoteImageView(
-                                    urlString: detail.cover,
-                                    sourceKey: candidate.sourceKey,
-                                    headers: parkStore.imageHeaders(for: candidate.sourceKey),
-                                    blurred: parkStore.coverBlurEnabled
-                                )
-                                .frame(width: 110, height: 150)
-                                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(alignment: .top, spacing: 14) {
+                                if !detail.cover.isEmpty {
+                                    ParkBoundedCoverView(
+                                        urlString: detail.cover,
+                                        sourceKey: candidate.sourceKey,
+                                        headers: parkStore.imageHeaders(for: candidate.sourceKey),
+                                        blurred: parkStore.coverBlurEnabled,
+                                        cornerRadius: 12
+                                    )
+                                    .frame(width: 106, height: 146)
+                                }
+                                VStack(alignment: .leading, spacing: 7) {
+                                    if !detail.code.isEmpty {
+                                        Text(detail.code)
+                                            .font(RelayFont.mono(15, weight: .bold))
+                                            .foregroundStyle(ParkTheme.tint)
+                                            .lineLimit(1)
+                                    }
+                                    Text(detail.title)
+                                        .font(.system(size: 15.5, weight: .semibold))
+                                        .foregroundStyle(Palette.textPrimary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                    if !detail.releaseDate.isEmpty {
+                                        Text("发行：\(detail.releaseDate)")
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(Palette.textSecondary)
+                                    }
+                                    if !detail.duration.isEmpty {
+                                        Text("时长：\(detail.duration)")
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(Palette.textSecondary)
+                                    }
+                                    if !detail.actors.isEmpty {
+                                        Text("演员：\(detail.actors.joined(separator: "、"))")
+                                            .font(.system(size: 12.5))
+                                            .foregroundStyle(Palette.textSecondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
-                            VStack(alignment: .leading, spacing: 6) {
-                                if !detail.code.isEmpty {
-                                    Text(detail.code)
-                                        .font(RelayFont.mono(15, weight: .bold))
-                                        .foregroundStyle(ParkTheme.tint)
-                                }
-                                Text(detail.title)
-                                    .font(.system(size: 15.5, weight: .semibold))
-                                    .foregroundStyle(Palette.textPrimary)
-                                if !detail.releaseDate.isEmpty {
-                                    Text("发行：\(detail.releaseDate)")
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(Palette.textSecondary)
-                                }
-                                if !detail.actors.isEmpty {
-                                    Text("演员：\(detail.actors.joined(separator: "、"))")
-                                        .font(.system(size: 12.5))
-                                        .foregroundStyle(Palette.textSecondary)
-                                }
 
-                                Button {
-                                    let codeToSearch = detail.code.isEmpty ? candidate.title : detail.code
-                                    selectedMetaCandidate = nil
-                                    parkStore.selectedCategory = .video
-                                    parkStore.videoSubfilter = .jav
-                                    parkStore.searchScope = .category
-                                    parkStore.executeSearch(keywordOverride: codeToSearch)
-                                } label: {
-                                    Label("聚合在线播放此番号", systemImage: "play.fill")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 7)
-                                        .background(ParkTheme.tint, in: Capsule())
-                                }
-                                .padding(.top, 4)
+                            Button {
+                                let codeToSearch = detail.code.isEmpty ? candidate.title : detail.code
+                                selectedMetaCandidate = nil
+                                parkStore.selectedCategory = .video
+                                parkStore.videoSubfilter = .jav
+                                parkStore.searchScope = .category
+                                parkStore.executeSearch(keywordOverride: codeToSearch)
+                            } label: {
+                                Label("聚合在线播放此番号", systemImage: "play.fill")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .lineLimit(1)
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .padding(.horizontal, 14)
+                                    .background(ParkTheme.tint, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                             }
+                            .buttonStyle(.pressable)
                         }
+                        .padding(14)
+                        .cardSurface(radius: 18)
 
                         if !metaMagnets.isEmpty {
                             VStack(alignment: .leading, spacing: 10) {
                                 Text("磁力链接 (\(metaMagnets.count))")
                                     .font(.system(size: 15, weight: .bold))
                                 ForEach(metaMagnets) { mag in
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 4) {
+                                    HStack(alignment: .center, spacing: 12) {
+                                        VStack(alignment: .leading, spacing: 6) {
                                             Text(mag.name)
                                                 .font(.system(size: 13.5, weight: .medium))
                                                 .foregroundStyle(Palette.textPrimary)
                                                 .lineLimit(2)
-                                            HStack(spacing: 8) {
+                                                .multilineTextAlignment(.leading)
+
+                                            ParkFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
                                                 if !mag.size.isEmpty {
                                                     Text(mag.size)
-                                                        .font(RelayFont.mono(11.5))
+                                                        .font(RelayFont.mono(11.5, weight: .medium))
+                                                        .lineLimit(1)
+                                                        .fixedSize(horizontal: true, vertical: false)
                                                         .foregroundStyle(ParkTheme.tint)
+                                                        .padding(.horizontal, 7)
+                                                        .padding(.vertical, 2)
+                                                        .background(ParkTheme.wash, in: Capsule())
                                                 }
                                                 if !mag.date.isEmpty {
                                                     Text(mag.date)
                                                         .font(.system(size: 11.5))
+                                                        .lineLimit(1)
+                                                        .fixedSize(horizontal: true, vertical: false)
                                                         .foregroundStyle(Palette.textTertiary)
                                                 }
-                                                ForEach(mag.tags, id: \.self) { t in
+                                                ForEach(Array(mag.tags.enumerated()), id: \.offset) { _, t in
                                                     Text(t)
                                                         .font(.system(size: 10.5, weight: .semibold))
+                                                        .lineLimit(1)
+                                                        .fixedSize(horizontal: true, vertical: false)
                                                         .foregroundStyle(ParkTheme.accentGold)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(ParkTheme.accentGold.opacity(0.12), in: Capsule())
                                                 }
                                             }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
                                         }
-                                        Spacer()
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+
                                         Button {
                                             UIPasteboard.general.string = mag.url
                                             Haptics.success()
@@ -451,11 +531,15 @@ struct ParkRankingsAndReverseView: View {
                                         } label: {
                                             Text("复制")
                                                 .font(.system(size: 12.5, weight: .semibold))
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
                                                 .foregroundStyle(ParkTheme.tint)
-                                                .padding(.horizontal, 12)
-                                                .padding(.vertical, 6)
+                                                .padding(.horizontal, 13)
+                                                .padding(.vertical, 7)
                                                 .background(ParkTheme.wash, in: Capsule())
                                         }
+                                        .buttonStyle(.plain)
+                                        .layoutPriority(1)
                                     }
                                     .padding(12)
                                     .cardSurface(radius: 14)
@@ -488,16 +572,19 @@ struct ParkRankingsAndReverseView: View {
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 12) {
+                HStack(spacing: 10) {
                     PhotosPicker(selection: $pickerItem, matching: .images) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 7) {
                             Image(systemName: "photo.badge.magnifyingglass")
+                                .font(.system(size: 14, weight: .semibold))
                             Text(hasSelectedImage ? "更换截图" : "从相册选择截图识图")
                                 .font(.system(size: 14, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 11)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .padding(.horizontal, 14)
                         .background(ParkTheme.tint, in: Capsule())
                     }
 
@@ -510,15 +597,19 @@ struct ParkRankingsAndReverseView: View {
                                     ProgressView().controlSize(.small)
                                 } else {
                                     Image(systemName: "sparkle.magnifyingglass")
+                                        .font(.system(size: 14, weight: .semibold))
                                 }
-                                Text("开始反搜")
+                                Text(isRunningReverse ? "识图中…" : "开始反搜")
                                     .font(.system(size: 14, weight: .semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
                             }
                             .foregroundStyle(ParkTheme.tint)
-                            .padding(.horizontal, 15)
-                            .padding(.vertical, 11)
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .padding(.horizontal, 14)
                             .background(ParkTheme.wash, in: Capsule())
                         }
+                        .buttonStyle(.pressable)
                         .disabled(isRunningReverse || selectedReverseKeys.isEmpty)
                     }
                 }
@@ -538,7 +629,8 @@ struct ParkRankingsAndReverseView: View {
                     Image(uiImage: selectedImage)
                         .resizable()
                         .scaledToFit()
-                        .frame(maxHeight: 180)
+                        .frame(maxWidth: .infinity, maxHeight: 190)
+                        .background(Palette.fieldFill)
                         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .padding(.horizontal, 16)
                 }
@@ -548,6 +640,7 @@ struct ParkRankingsAndReverseView: View {
                     Text("识图引擎（可多选：里番 trace.moe / 本子 IQDB·EH / JAV AVScan）")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(Palette.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, 16)
 
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -563,11 +656,16 @@ struct ParkRankingsAndReverseView: View {
                                             .font(.system(size: 12))
                                         Text(svc.name)
                                             .font(.system(size: 12.5, weight: .medium))
+                                            .lineLimit(1)
                                     }
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(checked ? ParkTheme.tint : Palette.textSecondary)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 6)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
                                     .background(checked ? ParkTheme.wash : Palette.fieldFill, in: Capsule())
+                                    .overlay(
+                                        Capsule().stroke(checked ? ParkTheme.tint.opacity(0.35) : Color.clear, lineWidth: 0.7)
+                                    )
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -576,42 +674,66 @@ struct ParkRankingsAndReverseView: View {
                     }
                 }
 
+                if !reverseErrors.isEmpty && reverseMatches.isEmpty && !isRunningReverse {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("部分识图引擎返回异常", systemImage: "exclamationmark.triangle.fill")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(ParkTheme.accentGold)
+                        Text(reverseErrors.map(\.message).joined(separator: "；"))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(Palette.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .cardSurface(radius: 16)
+                    .padding(.horizontal, 16)
+                }
+
                 ForEach(reverseMatches) { match in
-                    HStack(spacing: 12) {
+                    HStack(alignment: .top, spacing: 12) {
                         if let imgURL = match.imageURL, !imgURL.isEmpty {
-                            ParkRemoteImageView(
+                            ParkBoundedCoverView(
                                 urlString: imgURL,
                                 sourceKey: match.sourceKey,
-                                blurred: parkStore.coverBlurEnabled
+                                blurred: parkStore.coverBlurEnabled,
+                                cornerRadius: 10
                             )
-                            .frame(width: 68, height: 68)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .frame(width: 72, height: 72)
                         }
 
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 6) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ParkFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
                                 Text(match.sourceName)
                                     .font(.system(size: 10.5, weight: .bold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
                                     .foregroundStyle(ParkTheme.tint)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2.5)
                                     .background(ParkTheme.wash, in: Capsule())
                                 if let sim = match.similarity {
                                     Text(String(format: "%.1f%%", sim))
                                         .font(RelayFont.mono(11.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(sim >= 85 ? Palette.success : Palette.textSecondary)
                                 }
-                                if let ep = match.episode {
+                                if let ep = match.episode, !ep.isEmpty {
                                     Text("EP \(ep)")
-                                        .font(.system(size: 11))
+                                        .font(.system(size: 11, weight: .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                         .foregroundStyle(Palette.textSecondary)
                                 }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                             Text(match.title)
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundStyle(Palette.textPrimary)
                                 .lineLimit(2)
+                                .multilineTextAlignment(.leading)
 
                             if !match.description.isEmpty {
                                 Text(match.description)
@@ -620,37 +742,55 @@ struct ParkRankingsAndReverseView: View {
                                     .lineLimit(2)
                             }
 
-                            HStack(spacing: 12) {
+                            ParkFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                                 if let kw = match.keyword, !kw.isEmpty {
-                                    Button("聚合搜此作品") {
+                                    Button {
                                         parkStore.searchScope = .global
                                         parkStore.executeSearch(keywordOverride: kw)
+                                    } label: {
+                                        Text("聚合搜此作品")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .foregroundStyle(ParkTheme.tint)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(ParkTheme.wash, in: Capsule())
                                     }
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundStyle(ParkTheme.tint)
+                                    .buttonStyle(.plain)
                                 }
                                 if let u = match.url, !u.isEmpty {
-                                    Button("查看出处网页") {
+                                    Button {
                                         webSheetReq = ParkWebSheetRequest(
                                             title: match.sourceName,
                                             urlString: u,
                                             sourceKey: match.sourceKey,
                                             domains: []
                                         )
+                                    } label: {
+                                        Text("查看出处网页")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                            .foregroundStyle(Palette.textSecondary)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(Palette.fieldFill, in: Capsule())
                                     }
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(Palette.textSecondary)
+                                    .buttonStyle(.plain)
                                 }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .padding(12)
                     .cardSurface(radius: 16)
                     .padding(.horizontal, 16)
                 }
             }
-            .padding(.bottom, 28)
+            .padding(.top, 4)
+            .padding(.bottom, 100)
         }
     }
 
