@@ -62,10 +62,10 @@ struct RelayAPI: Sendable {
         return url
     }
 
-    /// Percent-encodes a single URL path segment so `/`, `?`, `#`, `%` and spaces cannot break routing.
+    /// Percent-encodes a single URL path segment using the RFC 3986 unreserved character set
+    /// (`A-Za-z0-9-._~`) so `/`, `?`, `#`, `=`, `&`, `%`, and spaces cannot break routing.
     static func encodePathSegment(_ raw: String) -> String {
-        var allowed = CharacterSet.urlPathAllowed
-        allowed.remove(charactersIn: "/?#%\\")
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
         return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
     }
 
