@@ -7,13 +7,24 @@ import XCTest
 // MARK: - Swift 6 Sendable URLProtocol Test Double
 
 private final class TgMockURLProtocol: URLProtocol {
+    struct ChunkedResponse: Sendable {
+        let response: HTTPURLResponse
+        let chunks: [(data: Data, delaySeconds: TimeInterval)]
+    }
+
     typealias Handler = @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
+    typealias ChunkedHandler = @Sendable (URLRequest) throws -> ChunkedResponse
 
     private static let handlerLock = OSAllocatedUnfairLock<Handler?>(initialState: nil)
+    private static let chunkedHandlerLock = OSAllocatedUnfairLock<ChunkedHandler?>(initialState: nil)
     private let stoppedLock = OSAllocatedUnfairLock(initialState: false)
 
     static func setHandler(_ handler: Handler?) {
         handlerLock.withLock { $0 = handler }
+    }
+
+    static func setChunkedHandler(_ handler: ChunkedHandler?) {
+        chunkedHandlerLock.withLock { $0 = handler }
     }
 
     static func waitForGate(_ semaphore: DispatchSemaphore, timeout: Double) {
@@ -47,6 +58,27 @@ private final class TgMockURLProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        if let chunkedHandler = Self.chunkedHandlerLock.withLock({ $0 }) {
+            do {
+                let result = try chunkedHandler(request)
+                guard !stoppedLock.withLock({ $0 }) else { return }
+                client?.urlProtocol(self, didReceive: result.response, cacheStoragePolicy: .notAllowed)
+                for chunk in result.chunks {
+                    if chunk.delaySeconds > 0 {
+                        Thread.sleep(forTimeInterval: chunk.delaySeconds)
+                    }
+                    guard !stoppedLock.withLock({ $0 }) else { return }
+                    client?.urlProtocol(self, didLoad: chunk.data)
+                }
+                guard !stoppedLock.withLock({ $0 }) else { return }
+                client?.urlProtocolDidFinishLoading(self)
+            } catch {
+                guard !stoppedLock.withLock({ $0 }) else { return }
+                client?.urlProtocol(self, didFailWithError: error)
+            }
+            return
+        }
+
         guard let handler = Self.handlerLock.withLock({ $0 }) else {
             client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
             return
@@ -105,6 +137,7 @@ private final class TgAsyncSignal: Sendable {
 final class TgTests: XCTestCase {
     override func tearDown() {
         TgMockURLProtocol.setHandler(nil)
+        TgMockURLProtocol.setChunkedHandler(nil)
         super.tearDown()
     }
 
@@ -794,5 +827,209 @@ final class TgTests: XCTestCase {
         let suffixText = String(decoding: data.suffix(64), as: UTF8.self)
         XCTAssertTrue(suffixText.hasSuffix("\r\n--\(boundary)--\r\n"))
         XCTAssertTrue(data.range(of: payload) != nil)
+    }
+
+    // MARK: - Video Player Speed Formatter, Throughput EMA & Gesture State Machine
+
+    func testRelayNetworkSpeedFormatterFormatsBytesKilobytesMegabytesAndInvalidInputs() {
+        XCTAssertEqual(RelayNetworkSpeedFormatter.format(bytesPerSecond: 0), "0 B/s")
+        XCTAssertEqual(RelayNetworkSpeedFormatter.format(bytesPerSecond: -512), "0 B/s")
+        XCTAssertEqual(RelayNetworkSpeedFormatter.format(bytesPerSecond: .nan), "0 B/s")
+        XCTAssertEqual(RelayNetworkSpeedFormatter.format(bytesPerSecond: .infinity), "0 B/s")
+        XCTAssertNil(RelayNetworkSpeedFormatter.formatOptional(bytesPerSecond: nil))
+        XCTAssertNil(RelayNetworkSpeedFormatter.formatOptional(bytesPerSecond: 0.4))
+
+        XCTAssertEqual(RelayNetworkSpeedFormatter.format(bytesPerSecond: 512), "512 B/s")
+        XCTAssertEqual(RelayNetworkSpeedFormatter.format(bytesPerSecond: 1023.8), "1.0 KB/s")
+        XCTAssertEqual(RelayNetworkSpeedFormatter.format(bytesPerSecond: 5.5 * 1024), "5.5 KB/s")
+        XCTAssertEqual(RelayNetworkSpeedFormatter.format(bytesPerSecond: 420 * 1024), "420 KB/s")
+        XCTAssertEqual(RelayNetworkSpeedFormatter.format(bytesPerSecond: 1023.8 * 1024), "1.0 MB/s")
+        XCTAssertEqual(RelayNetworkSpeedFormatter.format(bytesPerSecond: 3.6 * 1024 * 1024), "3.6 MB/s")
+        XCTAssertEqual(RelayNetworkSpeedFormatter.format(bytesPerSecond: 1.25 * 1024 * 1024 * 1024), "1.25 GB/s")
+        XCTAssertEqual(RelayNetworkSpeedFormatter.formatOptional(bytesPerSecond: 680 * 1024), "680 KB/s")
+    }
+
+    func testRelayAccessLogSnapshotAggregatesMultipleEventsAndIgnoresNegativeValues() {
+        let snapshot = RelayAccessLogSnapshot.aggregate(events: [
+            (bytesTransferred: -1, observedBitrate: -1),
+            (bytesTransferred: 250_000, observedBitrate: 4_000_000),
+            (bytesTransferred: 750_000, observedBitrate: .nan),
+            (bytesTransferred: 500_000, observedBitrate: 12_000_000),
+        ])
+        XCTAssertEqual(snapshot.totalBytesTransferred, 1_500_000)
+        XCTAssertEqual(snapshot.latestObservedBitrate, 12_000_000)
+
+        let empty = RelayAccessLogSnapshot.aggregate(events: [])
+        XCTAssertEqual(empty.totalBytesTransferred, 0)
+        XCTAssertNil(empty.latestObservedBitrate)
+    }
+
+    func testRelayThroughputEstimatorComputesSmoothedDeltaSpeedFallbackAndStallZeroing() {
+        var estimator = RelayThroughputEstimator(
+            smoothingAlpha: 0.4,
+            minSampleInterval: 0.2,
+            stallTimeout: 2.0
+        )
+
+        // 1. First sample without transfer falls back gently to observedBitrate / 8 (8 Mbps -> 1 MB/s)
+        let s0 = estimator.record(totalBytes: 0, at: 10.0, observedBitrateFallback: 8_000_000)
+        XCTAssertEqual(s0, 1_000_000, accuracy: 0.5)
+
+        // 2. Sub-threshold dt (< 0.2s) ignores noisy spike and holds previous value
+        let tooSoon = estimator.record(totalBytes: 100_000, at: 10.05)
+        XCTAssertEqual(tooSoon, 1_000_000, accuracy: 0.5)
+
+        // 3. First real transfer delta (500 KB over 0.5s -> 1,000,000 B/s)
+        let s1 = estimator.record(totalBytes: 500_000, at: 10.5)
+        XCTAssertEqual(s1, 1_000_000, accuracy: 0.5)
+
+        // 4. Next delta (+1,000,000 B over 0.5s -> instant 2,000,000 B/s; EMA = 0.4 * 2M + 0.6 * 1M = 1.4M)
+        let s2 = estimator.record(totalBytes: 1_500_000, at: 11.0)
+        XCTAssertEqual(s2, 1_400_000, accuracy: 1.0)
+
+        // 5. Short gap with 0 delta decays gently instead of freezing stale speed
+        let decayed = estimator.record(totalBytes: 1_500_000, at: 11.5, observedBitrateFallback: 16_000_000)
+        XCTAssertEqual(decayed, 1_400_000 * 0.55, accuracy: 1.0)
+
+        // 6. Stall exceeding stallTimeout (2.0s since last transfer at t=11.0) zeros cleanly
+        let stalled = estimator.record(totalBytes: 1_500_000, at: 13.1, observedBitrateFallback: 16_000_000)
+        XCTAssertEqual(stalled, 0, accuracy: 0.01)
+
+        // 7. Stream switch / counter drop resets baseline cleanly without negative underflow
+        let afterSwitch = estimator.record(totalBytes: 20_000, at: 13.6)
+        XCTAssertEqual(afterSwitch, 0, accuracy: 0.01)
+        let afterSwitchDelta = estimator.record(totalBytes: 220_000, at: 14.1)
+        XCTAssertEqual(afterSwitchDelta, 400_000, accuracy: 1.0)
+    }
+
+    func testRelayVideoGestureStateMachineSeparatesShortTapFromTrueLongPressAndRestoresRate() {
+        var machine = RelayVideoGestureStateMachine(isControlsVisible: true)
+        let origin = CGPoint(x: 180, y: 240)
+
+        // 1. Touch down at 0ms MUST NOT trigger 2x speed
+        let down = machine.beginPress(at: origin, timestamp: 1.00)
+        XCTAssertEqual(down, .none)
+        XCTAssertFalse(machine.isLongPressSpeeding)
+
+        // 2. Short tap (< 0.35s) toggles HUD controls and NEVER enters 2x
+        let mid = machine.updatePress(at: CGPoint(x: 183, y: 242), timestamp: 1.18, isPlaying: true, selectedRate: 1.0)
+        XCTAssertEqual(mid, .none)
+        XCTAssertFalse(machine.isLongPressSpeeding)
+
+        let upShort = machine.endPress(at: CGPoint(x: 183, y: 242), timestamp: 1.22)
+        XCTAssertEqual(upShort, .toggleControls(visible: false))
+        XCTAssertFalse(machine.isLongPressSpeeding)
+        XCTAssertFalse(machine.isControlsVisible)
+
+        // Second short tap wakes HUD back up
+        machine.beginPress(at: origin, timestamp: 2.00)
+        let upWake = machine.endPress(at: origin, timestamp: 2.12)
+        XCTAssertEqual(upWake, .toggleControls(visible: true))
+        XCTAssertTrue(machine.isControlsVisible)
+
+        // 3. True long press (>= 0.35s, movement < 14pt) enters 2.0x and restores custom selectedRate on release
+        machine.beginPress(at: origin, timestamp: 3.00)
+        XCTAssertEqual(
+            machine.updatePress(at: CGPoint(x: 186, y: 244), timestamp: 3.30, isPlaying: true, selectedRate: 1.25),
+            .none
+        )
+        let boosted = machine.updatePress(at: CGPoint(x: 186, y: 244), timestamp: 3.35, isPlaying: true, selectedRate: 1.25)
+        XCTAssertEqual(boosted, .startLongPressBoost(rate: 2.0))
+        XCTAssertTrue(machine.isLongPressSpeeding)
+        XCTAssertEqual(machine.activeBoostRate, 2.0)
+
+        let released = machine.endPress(at: CGPoint(x: 186, y: 244), timestamp: 4.10)
+        XCTAssertEqual(released, .endLongPressBoost(restoreRate: 1.25, shouldResumePlaying: true))
+        XCTAssertFalse(machine.isLongPressSpeeding)
+        XCTAssertTrue(machine.isControlsVisible, "Releasing long press must not toggle HUD visibility")
+
+        // 4. Base rate >= 2.0x escalates to 3.0x on long press and restores 2.0x on cancel/release
+        machine.beginPress(at: origin, timestamp: 5.00)
+        let boosted3x = machine.updatePress(at: origin, timestamp: 5.40, isPlaying: true, selectedRate: 2.0)
+        XCTAssertEqual(boosted3x, .startLongPressBoost(rate: 3.0))
+        let cancelled = machine.cancelPress()
+        XCTAssertEqual(cancelled, .endLongPressBoost(restoreRate: 2.0, shouldResumePlaying: true))
+        XCTAssertFalse(machine.isLongPressSpeeding)
+
+        // 5. Finger drag >= 14pt disqualifies long press even after 0.35s
+        machine.beginPress(at: origin, timestamp: 6.00)
+        XCTAssertEqual(
+            machine.updatePress(at: CGPoint(x: 200, y: 240), timestamp: 6.15, isPlaying: true, selectedRate: 1.0),
+            .none
+        )
+        XCTAssertEqual(
+            machine.updatePress(at: CGPoint(x: 202, y: 240), timestamp: 6.60, isPlaying: true, selectedRate: 1.0),
+            .none
+        )
+        XCTAssertFalse(machine.isLongPressSpeeding)
+        XCTAssertEqual(machine.endPress(at: CGPoint(x: 202, y: 240), timestamp: 6.70), .none)
+
+        // 6. Paused video must NOT accidentally start playing on long press
+        machine.beginPress(at: origin, timestamp: 7.00)
+        let pausedHold = machine.updatePress(at: origin, timestamp: 7.50, isPlaying: false, selectedRate: 1.0)
+        XCTAssertEqual(pausedHold, .none)
+        XCTAssertFalse(machine.isLongPressSpeeding)
+        XCTAssertEqual(machine.endPress(at: origin, timestamp: 7.60), .none)
+    }
+
+    func testTgMediaFileCacheDownloadTemporaryMediaReportsProgressAndRealtimeSpeed() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TgMediaDownloadSpeedTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fileCache = TgMediaFileCache(customDirectory: tmpDir, diskByteLimit: 4 * 1024 * 1024)
+        let chunkA = Data(repeating: 0x11, count: 64 * 1024)
+        let chunkB = Data(repeating: 0x22, count: 64 * 1024)
+        let totalLength = chunkA.count + chunkB.count
+
+        TgMockURLProtocol.setChunkedHandler { req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: [
+                    "Content-Type": "video/mp4",
+                    "Content-Length": "\(totalLength)",
+                ]
+            )!
+            return TgMockURLProtocol.ChunkedResponse(
+                response: resp,
+                chunks: [
+                    (data: chunkA, delaySeconds: 0.16),
+                    (data: chunkB, delaySeconds: 0.16),
+                ]
+            )
+        }
+
+        let session = TgMockURLProtocol.makeSession()
+        let request = URLRequest(url: try XCTUnwrap(URL(string: "https://relay.example.com/api/tg/stream/-1001/99")))
+        let legacyFractions = OSAllocatedUnfairLock<[Double]>(initialState: [])
+        let progressSnapshots = OSAllocatedUnfairLock<[TgMediaDownloadProgress]>(initialState: [])
+
+        let localURL = try await fileCache.downloadTemporaryMedia(
+            request: request,
+            session: session,
+            expectedBytes: Double(totalLength),
+            fileExtension: "mp4",
+            onProgress: { fraction in
+                legacyFractions.withLock { $0.append(fraction) }
+            },
+            onProgressUpdate: { update in
+                progressSnapshots.withLock { $0.append(update) }
+            }
+        )
+        defer { try? FileManager.default.removeItem(at: localURL) }
+
+        let savedData = try Data(contentsOf: localURL)
+        XCTAssertEqual(savedData.count, totalLength)
+
+        let fractions = legacyFractions.withLock { $0 }
+        let snapshots = progressSnapshots.withLock { $0 }
+        XCTAssertFalse(fractions.isEmpty, "Legacy onProgress callback should remain supported")
+        XCTAssertFalse(snapshots.isEmpty, "Structured onProgressUpdate callback should emit progress updates")
+        XCTAssertTrue(
+            snapshots.contains(where: { $0.bytesPerSecond > 0 && $0.bytesWritten > 0 }),
+            "Expected at least one progress update with positive real-time download speed: \(snapshots)"
+        )
     }
 }

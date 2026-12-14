@@ -3,20 +3,49 @@ import os
 import SwiftUI
 import UIKit
 
+/// Real-time progress snapshot emitted during background Telegram media downloads.
+struct TgMediaDownloadProgress: Equatable, Sendable {
+    let fraction: Double
+    let bytesWritten: Int64
+    let totalBytes: Int64
+    let bytesPerSecond: Double
+}
+
 /// Managed disk cache & background downloader for Telegram videos/documents.
 /// Enforces a bounded LRU disk quota and cancels all active downloads on `clear()` / logout.
 actor TgMediaFileCache {
     static let shared = TgMediaFileCache()
 
-    /// Thread-safe `URLSessionTaskDelegate` forwarding download progress off the MainActor.
+    /// Thread-safe `URLSessionTaskDelegate` forwarding download progress & real-time speed off the MainActor.
     private final class DownloadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private struct ProgressState: Sendable {
+            var onProgress: (@Sendable (Double) -> Void)?
+            var onProgressUpdate: (@Sendable (TgMediaDownloadProgress) -> Void)?
+            var estimator = RelayThroughputEstimator(
+                smoothingAlpha: 0.35,
+                minSampleInterval: 0.10,
+                stallTimeout: 2.0
+            )
+            var lastEmitTimestamp: TimeInterval = 0
+            var lastEmittedFraction: Double = -1
+        }
+
         private let expectedBytesHint: Double
-        private let onProgressLock: OSAllocatedUnfairLock<(@Sendable (Double) -> Void)?>
+        private let stateLock: OSAllocatedUnfairLock<ProgressState>
         private let observationLock = OSAllocatedUnfairLock<NSKeyValueObservation?>(initialState: nil)
 
-        init(expectedBytesHint: Double, onProgress: (@Sendable (Double) -> Void)?) {
-            self.expectedBytesHint = max(0, expectedBytesHint)
-            self.onProgressLock = OSAllocatedUnfairLock(initialState: onProgress)
+        init(
+            expectedBytesHint: Double,
+            onProgress: (@Sendable (Double) -> Void)?,
+            onProgressUpdate: (@Sendable (TgMediaDownloadProgress) -> Void)?
+        ) {
+            self.expectedBytesHint = expectedBytesHint.isFinite ? max(0, expectedBytesHint) : 0
+            self.stateLock = OSAllocatedUnfairLock(
+                initialState: ProgressState(
+                    onProgress: onProgress,
+                    onProgressUpdate: onProgressUpdate
+                )
+            )
             super.init()
         }
 
@@ -25,7 +54,11 @@ actor TgMediaFileCache {
         }
 
         func invalidate() {
-            onProgressLock.withLock { $0 = nil }
+            stateLock.withLock { st in
+                st.onProgress = nil
+                st.onProgressUpdate = nil
+                st.estimator.reset()
+            }
             observationLock.withLockUnchecked { obs in
                 obs?.invalidate()
                 obs = nil
@@ -34,17 +67,58 @@ actor TgMediaFileCache {
 
         func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
             let hint = expectedBytesHint
-            let handlerLock = onProgressLock
+            let stateLock = self.stateLock
+            let startNow = ProcessInfo.processInfo.systemUptime
+            stateLock.withLock { st in
+                st.estimator.reset()
+                st.estimator.record(totalBytes: 0, at: startNow)
+                st.lastEmitTimestamp = 0
+                st.lastEmittedFraction = -1
+            }
+
             let obs = task.progress.observe(\.completedUnitCount, options: [.new]) { progress, _ in
-                let completed = Double(progress.completedUnitCount)
-                let total = Double(progress.totalUnitCount)
-                let handler = handlerLock.withLock { $0 }
-                guard let handler else { return }
-                let denominator = total > 0 ? total : hint
-                if denominator > 0 {
-                    let fraction = min(0.99, max(0.01, completed / denominator))
-                    handler(fraction)
+                let completedInt = max(Int64(0), progress.completedUnitCount)
+                let reportedTotal = progress.totalUnitCount
+                let totalInt = reportedTotal > 0 ? reportedTotal : Int64(hint.rounded())
+                let denominator = reportedTotal > 0 ? Double(reportedTotal) : hint
+                let hasKnownTotal = denominator > 0
+                let fraction = hasKnownTotal
+                    ? min(0.99, max(0.01, Double(completedInt) / denominator))
+                    : 0.01
+                let now = ProcessInfo.processInfo.systemUptime
+
+                let dispatch: (
+                    onProgress: (@Sendable (Double) -> Void)?,
+                    onProgressUpdate: (@Sendable (TgMediaDownloadProgress) -> Void)?,
+                    snapshot: TgMediaDownloadProgress
+                )? = stateLock.withLock { st in
+                    guard st.onProgress != nil || st.onProgressUpdate != nil else {
+                        return nil
+                    }
+                    let bps = st.estimator.record(totalBytes: completedInt, at: now)
+                    let elapsedSinceEmit = now - st.lastEmitTimestamp
+                    let fractionDelta = abs(fraction - st.lastEmittedFraction)
+                    guard st.lastEmitTimestamp == 0 || elapsedSinceEmit >= 0.12 || fractionDelta >= 0.01 else {
+                        return nil
+                    }
+                    st.lastEmitTimestamp = now
+                    st.lastEmittedFraction = fraction
+                    let snapshot = TgMediaDownloadProgress(
+                        fraction: fraction,
+                        bytesWritten: completedInt,
+                        totalBytes: max(0, totalInt),
+                        bytesPerSecond: bps
+                    )
+                    return (
+                        hasKnownTotal ? st.onProgress : nil,
+                        st.onProgressUpdate,
+                        snapshot
+                    )
                 }
+
+                guard let dispatch else { return }
+                dispatch.onProgress?(dispatch.snapshot.fraction)
+                dispatch.onProgressUpdate?(dispatch.snapshot)
             }
             observationLock.withLockUnchecked { current in
                 current?.invalidate()
@@ -89,7 +163,8 @@ actor TgMediaFileCache {
         session: URLSession = .shared,
         expectedBytes: Double = 0,
         fileExtension: String = "mp4",
-        onProgress: (@Sendable (Double) -> Void)? = nil
+        onProgress: (@Sendable (Double) -> Void)? = nil,
+        onProgressUpdate: (@Sendable (TgMediaDownloadProgress) -> Void)? = nil
     ) async throws -> URL {
         let capturedGen = generation
         let downloadId = UUID()
@@ -100,7 +175,8 @@ actor TgMediaFileCache {
             try Task.checkCancellation()
             let delegate = DownloadProgressDelegate(
                 expectedBytesHint: expectedBytes,
-                onProgress: onProgress
+                onProgress: onProgress,
+                onProgressUpdate: onProgressUpdate
             )
             defer { delegate.invalidate() }
 

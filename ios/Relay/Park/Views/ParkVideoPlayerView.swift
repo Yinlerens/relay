@@ -9,9 +9,13 @@ private final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControl
     var pipController: AVPictureInPictureController?
     var isPiPActive = false
     var preferredRate: Float = 1.0
+    var shouldPlayWhenReady = true
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
+    private var bufferEmptyObservation: NSKeyValueObservation?
+    private var likelyToKeepUpObservation: NSKeyValueObservation?
+    private var lastReportedBuffering: Bool?
 
     var onTimeUpdate: ((Double, Double) -> Void)?
     var onBufferingChanged: ((Bool) -> Void)?
@@ -35,6 +39,7 @@ private final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControl
     }
 
     func loadStream(url: URL, headers: [String: String], resumeSeconds: Double) {
+        shouldPlayWhenReady = true
         cleanupObservers()
 
         let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
@@ -52,24 +57,46 @@ private final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControl
                 case .readyToPlay:
                     if resumeSeconds > 3 {
                         let target = CMTime(seconds: resumeSeconds, preferredTimescale: 600)
-                        self.player.seek(to: target)
-                    }
-                    self.player.play()
-                    if self.preferredRate != 1.0 {
-                        self.player.rate = self.preferredRate
+                        self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                            Task { @MainActor in
+                                guard let self else { return }
+                                if self.shouldPlayWhenReady {
+                                    self.player.playImmediately(atRate: self.preferredRate)
+                                }
+                                self.refreshBufferingState(force: true)
+                            }
+                        }
+                    } else {
+                        if self.shouldPlayWhenReady {
+                            self.player.playImmediately(atRate: self.preferredRate)
+                        }
+                        self.refreshBufferingState(force: true)
                     }
                 case .failed:
+                    self.lastReportedBuffering = false
+                    self.onBufferingChanged?(false)
                     self.onStreamFailed?(errDesc ?? "视频流加载失败")
                 default:
-                    break
+                    self.refreshBufferingState()
                 }
             }
         }
 
-        timeControlObservation = player.observe(\.timeControlStatus, options: [.new, .initial]) { [weak self] p, _ in
-            let waiting = (p.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.new, .initial]) { [weak self] _, _ in
             Task { @MainActor in
-                self?.onBufferingChanged?(waiting)
+                self?.refreshBufferingState()
+            }
+        }
+
+        bufferEmptyObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in
+                self?.refreshBufferingState()
+            }
+        }
+
+        likelyToKeepUpObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor in
+                self?.refreshBufferingState()
             }
         }
 
@@ -85,9 +112,44 @@ private final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControl
         }
     }
 
-    func seek(to seconds: Double) {
+    func seek(to seconds: Double, resumeRate: Float? = nil, shouldResume: Bool) {
         let target = CMTime(seconds: max(0, seconds), preferredTimescale: 600)
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+        let targetRate = resumeRate ?? preferredRate
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if shouldResume && self.shouldPlayWhenReady {
+                    self.player.rate = targetRate
+                }
+                self.refreshBufferingState(force: true)
+            }
+        }
+    }
+
+    func refreshBufferingState(force: Bool = false) {
+        let buffering = computeIsBuffering()
+        if force || lastReportedBuffering != buffering {
+            lastReportedBuffering = buffering
+            onBufferingChanged?(buffering)
+        }
+    }
+
+    private func computeIsBuffering() -> Bool {
+        guard let item = player.currentItem else { return false }
+        if item.status == .failed { return false }
+        if item.status == .unknown {
+            return shouldPlayWhenReady
+        }
+        switch player.timeControlStatus {
+        case .paused:
+            return false
+        case .waitingToPlayAtSpecifiedRate:
+            return true
+        case .playing:
+            return item.isPlaybackBufferEmpty && !item.isPlaybackLikelyToKeepUp
+        @unknown default:
+            return false
+        }
     }
 
     func togglePiP() {
@@ -101,6 +163,7 @@ private final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControl
             pip.stopPictureInPicture()
         }
         isPiPActive = false
+        shouldPlayWhenReady = false
         player.pause()
         cleanupObservers()
         player.replaceCurrentItem(with: nil)
@@ -111,6 +174,11 @@ private final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControl
         statusObservation = nil
         timeControlObservation?.invalidate()
         timeControlObservation = nil
+        bufferEmptyObservation?.invalidate()
+        bufferEmptyObservation = nil
+        likelyToKeepUpObservation?.invalidate()
+        likelyToKeepUpObservation = nil
+        lastReportedBuffering = nil
         if let obs = timeObserver {
             player.removeTimeObserver(obs)
             timeObserver = nil
@@ -148,6 +216,8 @@ struct ParkVideoPlayerView: View {
     @Environment(ParkStore.self) private var parkStore
 
     @State private var coordinator = ParkAVPlayerCoordinator()
+    @State private var speedTracker = RelayAVPlayerSpeedTracker()
+    @State private var gestureState = RelayVideoGestureStateMachine(isControlsVisible: true)
     @State private var streams: [ParkVideoStream] = []
     @State private var activeStreamIndex: Int = 0
     @State private var webVideoFallback: ParkWebVideoTarget?
@@ -160,11 +230,25 @@ struct ParkVideoPlayerView: View {
     @State private var durationSeconds: Double = 0
     @State private var isScrubbing = false
     @State private var scrubPreviewSeconds: Double = 0
+    @State private var gestureSeekPreview: Double?
+    @State private var panSeekOriginSeconds: Double?
     @State private var playbackRate: Float = 1.0
-    @State private var isHolding2x = false
     @State private var showControls = true
+    @State private var controlsHideTask: Task<Void, Never>?
     @State private var streamSwitchTask: Task<Void, Never>?
     @State private var isDismissed = false
+
+    private var bufferingStatusText: String {
+        if isResolving {
+            return "正在解析高清片源…"
+        }
+        if let speedText = speedTracker.formattedSpeed {
+            return currentSeconds <= 0.1
+                ? "正在加载 · \(speedText)"
+                : "缓冲中 · \(speedText)"
+        }
+        return currentSeconds <= 0.1 ? "正在连接…" : "缓冲中…"
+    }
 
     var body: some View {
         ZStack {
@@ -188,12 +272,20 @@ struct ParkVideoPlayerView: View {
         .onAppear {
             isDismissed = false
             RelayOrientationLock.unlockForPlayer()
+            gestureState.setControlsVisible(showControls)
+            speedTracker.attach(player: coordinator.player)
             wireCoordinatorCallbacks()
+            syncSpeedTrackerState()
+            scheduleAutoHideControls()
         }
         .onDisappear {
             isDismissed = true
+            controlsHideTask?.cancel()
+            controlsHideTask = nil
             streamSwitchTask?.cancel()
             streamSwitchTask = nil
+            cancelLongPressBoostIfNeeded()
+            speedTracker.stop()
             savePlaybackProgress()
             parkStore.flushPendingLibrarySaves()
             coordinator.stop()
@@ -214,65 +306,41 @@ struct ParkVideoPlayerView: View {
                 }
             )
             .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showControls.toggle()
-                    }
-                }
-                .onLongPressGesture(minimumDuration: 0.35, pressing: { pressing in
-                    if pressing {
-                        isHolding2x = true
-                        coordinator.player.rate = 2.0
-                        Haptics.tap(.light)
-                    } else if isHolding2x {
-                        isHolding2x = false
-                        if isPlaying { coordinator.player.rate = playbackRate }
-                    }
-                }, perform: {})
-                .gesture(
-                    DragGesture(minimumDistance: 24)
-                        .onChanged { value in
-                            guard abs(value.translation.width) > abs(value.translation.height), durationSeconds > 0 else { return }
-                            if !isScrubbing {
-                                isScrubbing = true
-                                scrubPreviewSeconds = currentSeconds
-                            }
-                            let delta = Double(value.translation.width / 3.0)
-                            scrubPreviewSeconds = min(max(0, currentSeconds + delta), durationSeconds)
-                        }
-                        .onEnded { _ in
-                            if isScrubbing {
-                                coordinator.seek(to: scrubPreviewSeconds)
-                                currentSeconds = scrubPreviewSeconds
-                                isScrubbing = false
-                            }
-                        }
-                )
+            .allowsHitTesting(false)
 
-            if isHolding2x {
-                VStack {
-                    Text("2.0x 倍速播放中")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(.black.opacity(0.68), in: Capsule())
-                        .padding(.top, 54)
-                    Spacer()
+            RelayVideoGestureOverlay(
+                onSingleTap: {
+                    handleSingleTap()
+                },
+                onDoubleTap: {
+                    handleDoubleTap()
+                },
+                onLongPressChanged: { active in
+                    handleLongPressChanged(active)
+                },
+                onHorizontalPanChanged: { translationX in
+                    handleHorizontalPanChanged(translationX)
+                },
+                onHorizontalPanEnded: { translationX, committed in
+                    handleHorizontalPanEnded(translationX, committed: committed)
+                },
+                onVerticalDismissEnded: {
+                    dismissPlayer()
                 }
-            }
+            )
+            .ignoresSafeArea()
 
-            if isResolving || isBuffering {
-                VStack(spacing: 10) {
-                    ProgressView().tint(.white).scaleEffect(1.2)
-                    Text(isResolving ? "正在解析高清片源…" : "正在缓冲…")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.8))
-                }
-            }
+            topStatusOverlay
 
-            if let errorMessage {
+            if let preview = gestureSeekPreview, durationSeconds > 0 {
+                Text("\(ParkWorkItem.formatDuration(Int(preview))) / \(ParkWorkItem.formatDuration(Int(durationSeconds)))")
+                    .font(RelayFont.mono(20, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.72)))
+                    .allowsHitTesting(false)
+            } else if let errorMessage {
                 VStack(spacing: 14) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 30))
@@ -295,6 +363,9 @@ struct ParkVideoPlayerView: View {
 
                         if let hp = ParkJSRuntime.shared.cachedManifest(for: workItem.sourceKey)?.homepage {
                             Button("改用内置网页播放") {
+                                controlsHideTask?.cancel()
+                                cancelLongPressBoostIfNeeded()
+                                speedTracker.stop()
                                 webVideoFallback = ParkWebVideoTarget(dict: ["url": hp])
                             }
                             .font(.system(size: 13.5, weight: .medium))
@@ -305,6 +376,20 @@ struct ParkVideoPlayerView: View {
                         }
                     }
                 }
+            } else if isResolving || isBuffering {
+                VStack(spacing: 8) {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(1.2)
+                    Text(bufferingStatusText)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white.opacity(0.92))
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 14)
+                .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.62)))
+                .allowsHitTesting(false)
             }
 
             if showControls {
@@ -318,10 +403,32 @@ struct ParkVideoPlayerView: View {
         }
     }
 
+    @ViewBuilder
+    private var topStatusOverlay: some View {
+        VStack {
+            if gestureState.isLongPressSpeeding {
+                RelayLongPressSpeedBadge(
+                    rate: gestureState.activeBoostRate ?? RelayVideoGestureStateMachine.boostRate(for: playbackRate)
+                )
+                .padding(.top, showControls ? 64 : 18)
+                .transition(.opacity)
+            } else if isBuffering,
+                      !isResolving,
+                      errorMessage == nil,
+                      let speedText = speedTracker.formattedSpeed {
+                RelayBufferingSpeedPill(speedText: speedText)
+                    .padding(.top, showControls ? 64 : 18)
+                    .transition(.opacity)
+            }
+            Spacer()
+        }
+        .allowsHitTesting(false)
+    }
+
     private var topControls: some View {
         HStack(spacing: 12) {
             Button {
-                dismiss()
+                dismissPlayer()
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 15, weight: .bold))
@@ -375,7 +482,11 @@ struct ParkVideoPlayerView: View {
                     Button {
                         playbackRate = rate
                         coordinator.preferredRate = rate
-                        if isPlaying { coordinator.player.rate = rate }
+                        gestureState.updateSelectedRate(rate)
+                        if isPlaying && !gestureState.isLongPressSpeeding {
+                            coordinator.player.rate = rate
+                        }
+                        scheduleAutoHideControls()
                     } label: {
                         HStack {
                             Text(String(format: "%.2gx", rate))
@@ -417,13 +528,17 @@ struct ParkVideoPlayerView: View {
     }
 
     private var bottomControls: some View {
-        let displayTime = isScrubbing ? scrubPreviewSeconds : currentSeconds
+        let displayTime: Double = {
+            if isScrubbing { return scrubPreviewSeconds }
+            if let preview = gestureSeekPreview { return preview }
+            return currentSeconds
+        }()
 
         return VStack(spacing: 8) {
             if durationSeconds > 0 {
                 Slider(
                     value: Binding(
-                        get: { displayTime },
+                        get: { min(displayTime, max(1, durationSeconds)) },
                         set: { newVal in
                             isScrubbing = true
                             scrubPreviewSeconds = newVal
@@ -431,10 +546,14 @@ struct ParkVideoPlayerView: View {
                     ),
                     in: 0...max(1, durationSeconds),
                     onEditingChanged: { editing in
-                        if !editing {
-                            coordinator.seek(to: scrubPreviewSeconds)
-                            currentSeconds = scrubPreviewSeconds
+                        if editing {
+                            scrubPreviewSeconds = currentSeconds
+                            isScrubbing = true
+                            controlsHideTask?.cancel()
+                        } else if isScrubbing {
+                            let dest = scrubPreviewSeconds
                             isScrubbing = false
+                            performSeek(to: dest)
                         }
                     }
                 )
@@ -443,28 +562,24 @@ struct ParkVideoPlayerView: View {
 
             HStack(spacing: 18) {
                 Button {
-                    if isPlaying {
-                        coordinator.player.pause()
-                        isPlaying = false
-                    } else {
-                        coordinator.player.play()
-                        coordinator.player.rate = playbackRate
-                        isPlaying = true
-                    }
+                    togglePlayPause()
                 } label: {
                     Image(systemName: isPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 20, weight: .bold))
                 }
 
                 Button {
-                    coordinator.seek(to: max(0, currentSeconds - 10))
+                    Haptics.selection()
+                    performSeek(to: max(0, currentSeconds - 10))
                 } label: {
                     Image(systemName: "gobackward.10")
                         .font(.system(size: 17))
                 }
 
                 Button {
-                    coordinator.seek(to: currentSeconds + 15)
+                    Haptics.selection()
+                    let target = durationSeconds > 0 ? min(durationSeconds, currentSeconds + 15) : (currentSeconds + 15)
+                    performSeek(to: target)
                 } label: {
                     Image(systemName: "goforward.15")
                         .font(.system(size: 17))
@@ -488,15 +603,148 @@ struct ParkVideoPlayerView: View {
         )
     }
 
+    // MARK: - Gesture Handlers & Playback Helpers
+
+    private func handleSingleTap() {
+        let action = gestureState.handleSingleTap()
+        if case .toggleControls(let visible) = action {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showControls = visible
+            }
+            if visible {
+                scheduleAutoHideControls()
+            } else {
+                controlsHideTask?.cancel()
+            }
+        }
+    }
+
+    private func handleDoubleTap() {
+        let action = gestureState.handleDoubleTap()
+        if case .togglePlayPause = action {
+            togglePlayPause()
+        }
+    }
+
+    private func handleLongPressChanged(_ active: Bool) {
+        if active {
+            let action = gestureState.activateLongPressBoost(isPlaying: isPlaying, selectedRate: playbackRate)
+            if case .startLongPressBoost(let boostRate) = action {
+                Haptics.tap(.light)
+                coordinator.player.rate = boostRate
+            }
+        } else {
+            cancelLongPressBoostIfNeeded()
+        }
+    }
+
+    private func cancelLongPressBoostIfNeeded() {
+        let action = gestureState.cancelPress()
+        if case .endLongPressBoost(let restoreRate, _) = action {
+            if isPlaying {
+                coordinator.player.rate = restoreRate
+            } else {
+                coordinator.player.pause()
+            }
+        }
+    }
+
+    private func handleHorizontalPanChanged(_ translationX: CGFloat) {
+        guard !gestureState.isLongPressSpeeding, durationSeconds > 0 else { return }
+        if panSeekOriginSeconds == nil {
+            panSeekOriginSeconds = currentSeconds
+            controlsHideTask?.cancel()
+        }
+        let base = panSeekOriginSeconds ?? currentSeconds
+        let delta = Double(translationX / 3.0)
+        gestureSeekPreview = min(max(0, base + delta), durationSeconds)
+    }
+
+    private func handleHorizontalPanEnded(_ translationX: CGFloat, committed: Bool) {
+        let dest = gestureSeekPreview
+        gestureSeekPreview = nil
+        panSeekOriginSeconds = nil
+        if committed, let dest {
+            performSeek(to: dest)
+        } else if showControls {
+            scheduleAutoHideControls()
+        }
+    }
+
+    private func togglePlayPause() {
+        Haptics.tap()
+        if isPlaying {
+            coordinator.shouldPlayWhenReady = false
+            cancelLongPressBoostIfNeeded()
+            coordinator.player.pause()
+            isPlaying = false
+            coordinator.refreshBufferingState(force: true)
+            controlsHideTask?.cancel()
+        } else {
+            coordinator.shouldPlayWhenReady = true
+            coordinator.preferredRate = playbackRate
+            coordinator.player.playImmediately(atRate: playbackRate)
+            isPlaying = true
+            coordinator.refreshBufferingState(force: true)
+            if showControls {
+                scheduleAutoHideControls()
+            }
+        }
+    }
+
+    private func performSeek(to seconds: Double) {
+        let clamped = max(0, seconds)
+        speedTracker.reset()
+        currentSeconds = clamped
+        if isPlaying {
+            isBuffering = true
+            syncSpeedTrackerState()
+        }
+        coordinator.seek(
+            to: clamped,
+            resumeRate: gestureState.activeBoostRate ?? playbackRate,
+            shouldResume: isPlaying
+        )
+        if showControls {
+            scheduleAutoHideControls()
+        }
+    }
+
+    private func scheduleAutoHideControls() {
+        controlsHideTask?.cancel()
+        guard showControls, isPlaying, !isScrubbing else { return }
+        controlsHideTask = Task {
+            try? await Task.sleep(for: .seconds(3.8))
+            guard !Task.isCancelled, isPlaying, !isScrubbing else { return }
+            gestureState.setControlsVisible(false)
+            withAnimation(.easeOut(duration: 0.25)) {
+                showControls = false
+            }
+        }
+    }
+
+    private func dismissPlayer() {
+        Haptics.tap()
+        dismiss()
+    }
+
+    private func syncSpeedTrackerState() {
+        let shouldTrack = isBuffering && !isResolving && errorMessage == nil && webVideoFallback == nil
+        speedTracker.setActive(shouldTrack)
+    }
+
     // MARK: - Stream Resolution & Header Injection
 
     private func wireCoordinatorCallbacks() {
         coordinator.onTimeUpdate = { cur, dur in
-            if !isScrubbing { currentSeconds = cur }
+            if !isScrubbing && gestureSeekPreview == nil {
+                currentSeconds = cur
+            }
             durationSeconds = dur
         }
         coordinator.onBufferingChanged = { waiting in
             isBuffering = waiting
+            syncSpeedTrackerState()
         }
         coordinator.onStreamFailed = { msg in
             // Auto-failover to next mirror/quality stream if available (`SOURCE_API.md` line 481)
@@ -505,6 +753,7 @@ struct ParkVideoPlayerView: View {
             } else {
                 isBuffering = false
                 errorMessage = msg
+                syncSpeedTrackerState()
             }
         }
     }
@@ -512,6 +761,8 @@ struct ParkVideoPlayerView: View {
     private func resolveAndStart() async {
         isResolving = true
         errorMessage = nil
+        speedTracker.reset()
+        syncSpeedTrackerState()
         do {
             let (resolvedStreams, webTarget) = try await parkStore.loadVideoStreams(
                 sourceKey: workItem.sourceKey,
@@ -520,6 +771,9 @@ struct ParkVideoPlayerView: View {
             )
             isResolving = false
             if let webTarget, resolvedStreams.isEmpty {
+                controlsHideTask?.cancel()
+                cancelLongPressBoostIfNeeded()
+                speedTracker.stop()
                 webVideoFallback = webTarget
                 return
             }
@@ -530,6 +784,7 @@ struct ParkVideoPlayerView: View {
             isResolving = false
             isBuffering = false
             errorMessage = error.localizedDescription
+            syncSpeedTrackerState()
         }
     }
 
@@ -542,12 +797,16 @@ struct ParkVideoPlayerView: View {
         } catch {
             isBuffering = false
             errorMessage = error.localizedDescription
+            syncSpeedTrackerState()
             return
         }
 
+        cancelLongPressBoostIfNeeded()
         activeStreamIndex = index
         errorMessage = nil
         isBuffering = true
+        speedTracker.reset()
+        syncSpeedTrackerState()
 
         let savedResume: Double = {
             if keepPosition && currentSeconds > 2 { return currentSeconds }
@@ -566,6 +825,10 @@ struct ParkVideoPlayerView: View {
             coordinator.preferredRate = desiredRate
             coordinator.loadStream(url: streamURL, headers: headers, resumeSeconds: savedResume)
             isPlaying = true
+            syncSpeedTrackerState()
+            if showControls {
+                scheduleAutoHideControls()
+            }
         }
     }
 
