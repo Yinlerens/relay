@@ -16,6 +16,10 @@ private final class TgMockURLProtocol: URLProtocol {
         handlerLock.withLock { $0 = handler }
     }
 
+    static func waitForGate(_ semaphore: DispatchSemaphore, timeout: Double) {
+        _ = semaphore.wait(timeout: .now() + timeout)
+    }
+
     static func makeSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [TgMockURLProtocol.self]
@@ -652,7 +656,7 @@ final class TgTests: XCTestCase {
             capturedHeader.withLock { $0 = req.value(forHTTPHeaderField: "Authorization") }
             capturedURL.withLock { $0 = req.url?.absoluteString }
             started.signal()
-            _ = releaseGate.wait(timeout: .now() + 5)
+            TgMockURLProtocol.waitForGate(releaseGate, timeout: 5)
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/png"])!
             return (resp, pngData)
         }
@@ -724,7 +728,7 @@ final class TgTests: XCTestCase {
 
         TgMockURLProtocol.setHandler { req in
             started.signal()
-            _ = releaseGate.wait(timeout: .now() + 5)
+            TgMockURLProtocol.waitForGate(releaseGate, timeout: 5)
             let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "video/mp4"])!
             return (resp, payload)
         }

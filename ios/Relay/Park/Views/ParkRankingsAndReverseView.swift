@@ -484,6 +484,7 @@ struct ParkRankingsAndReverseView: View {
 
     private var reverseImageSection: some View {
         let reverseSources = parkStore.enabledSources.filter { $0.isReverseSearchOnly }
+        let hasSelectedImage = selectedImage != nil
 
         return ScrollView {
             VStack(alignment: .leading, spacing: 14) {
@@ -491,7 +492,7 @@ struct ParkRankingsAndReverseView: View {
                     PhotosPicker(selection: $pickerItem, matching: .images) {
                         HStack(spacing: 8) {
                             Image(systemName: "photo.badge.magnifyingglass")
-                            Text(selectedImage == nil ? "从相册选择截图识图" : "更换截图")
+                            Text(hasSelectedImage ? "更换截图" : "从相册选择截图识图")
                                 .font(.system(size: 14, weight: .semibold))
                         }
                         .foregroundStyle(.white)

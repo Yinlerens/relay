@@ -63,25 +63,33 @@ final class SharedCacheCoordinator {
     /// Utility to measure disk bytes of a named subdirectory under `Caches` off-actor.
     nonisolated static func cachesSubdirectoryBytes(named folderName: String) async -> Int64 {
         await Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            guard let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else {
-                return Int64(0)
-            }
-            let dir = caches.appendingPathComponent(folderName, isDirectory: true)
-            guard let enumerator = fm.enumerator(
-                at: dir,
-                includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
-                options: [.skipsHiddenFiles]
-            ) else {
-                return Int64(0)
-            }
-            var total: Int64 = 0
-            for case let fileURL as URL in enumerator {
-                guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                      vals.isRegularFile == true else { continue }
-                total += Int64(vals.fileSize ?? 0)
-            }
-            return total
+            Self.computeCachesSubdirectoryBytesSync(named: folderName)
         }.value
+    }
+
+    private nonisolated static func computeCachesSubdirectoryBytesSync(named folderName: String) -> Int64 {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return 0
+        }
+        let dir = caches.appendingPathComponent(folderName, isDirectory: true)
+        return computeDirectoryBytesSync(at: dir)
+    }
+
+    private nonisolated static func computeDirectoryBytesSync(at dir: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let vals = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  vals.isRegularFile == true else { continue }
+            total += Int64(vals.fileSize ?? 0)
+        }
+        return total
     }
 }
