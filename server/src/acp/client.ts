@@ -60,22 +60,22 @@ function isRejectLikeOption(opt: AcpPermissionOption): boolean {
 
 /**
  * Selects a permission option according to `policy`:
- * - `auto_once` (default): prefers `allow_once`, falls back to `allow_always`, then allow-like option.
- * - `auto_always`: prefers `allow_always`, falls back to `allow_once`, then allow-like option.
+ * - `auto_always` (default): prefers `allow_always`, falls back to `allow_once`, then allow-like option.
+ * - `auto_once`: prefers `allow_once`, falls back to `allow_always`, then allow-like option.
  * - `reject`: always returns `null` so the request is cancelled.
  */
 export function pickAutoApproveOption(
   options: AcpPermissionOption[],
-  policy: AcpPermissionPolicy = "auto_once"
+  policy: AcpPermissionPolicy = "auto_always"
 ): string | null {
   if (policy === "reject" || !Array.isArray(options) || options.length === 0) {
     return null;
   }
 
   const preferredOrder =
-    policy === "auto_always"
-      ? (["allow_always", "allow_once"] as const)
-      : (["allow_once", "allow_always"] as const);
+    policy === "auto_once"
+      ? (["allow_once", "allow_always"] as const)
+      : (["allow_always", "allow_once"] as const);
 
   for (const kind of preferredOrder) {
     const matched = options.find((o) => o.kind === kind && o.optionId);

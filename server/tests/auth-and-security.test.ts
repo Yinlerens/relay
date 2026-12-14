@@ -17,6 +17,7 @@ import {
   isLoopbackHost,
   loadAgentProfiles,
   loadConfig,
+  parseAcpPermissionPolicy,
   parsePort,
   type AppConfig,
 } from "../src/config.js";
@@ -144,6 +145,7 @@ describe("Auth, Config, Uploads, Bark SSRF, WS Heartbeat & Graceful Shutdown", (
       delete process.env.RELAY_TOKEN;
       delete process.env.RELAY_ALLOW_UNAUTHENTICATED;
       delete process.env.ST_PUBLIC_URL;
+      delete process.env.RELAY_ACP_PERMISSION_POLICY;
       process.env.HOST = "127.0.0.1";
       process.env.PORT = "18660";
 
@@ -159,8 +161,22 @@ describe("Auth, Config, Uploads, Bark SSRF, WS Heartbeat & Graceful Shutdown", (
       process.env.HOST = "127.0.0.1";
       const cfg = loadConfig();
       assert.equal(cfg.allowUnauthenticated, true);
-      assert.equal(cfg.acpPermissionPolicy, "auto_once");
+      assert.equal(cfg.acpPermissionPolicy, "auto_always");
       assert.equal(cfg.stPublicUrl.includes("makima.sbs"), false);
+
+      // ACP permission policy remains configurable via RELAY_ACP_PERMISSION_POLICY
+      process.env.RELAY_ACP_PERMISSION_POLICY = "auto_once";
+      assert.equal(loadConfig().acpPermissionPolicy, "auto_once");
+      process.env.RELAY_ACP_PERMISSION_POLICY = "reject";
+      assert.equal(loadConfig().acpPermissionPolicy, "reject");
+      process.env.RELAY_ACP_PERMISSION_POLICY = "auto_always";
+      assert.equal(loadConfig().acpPermissionPolicy, "auto_always");
+      delete process.env.RELAY_ACP_PERMISSION_POLICY;
+      assert.equal(parseAcpPermissionPolicy(undefined), "auto_always");
+      assert.equal(parseAcpPermissionPolicy(""), "auto_always");
+      assert.equal(parseAcpPermissionPolicy("unknown"), "auto_always");
+      assert.equal(parseAcpPermissionPolicy("AUTO_ONCE"), "auto_once");
+      assert.equal(parseAcpPermissionPolicy("REJECT"), "reject");
 
       // PORT validation
       assert.equal(parsePort("0"), 0);

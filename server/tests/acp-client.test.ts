@@ -142,13 +142,21 @@ describe("AcpClient", () => {
     }
   });
 
-  it("applies permission policies: auto_once (default), auto_always, and reject", () => {
+  it("applies permission policies: auto_always (default), auto_once, and reject", () => {
     const options = [
       { optionId: "deny", kind: "reject_once" },
       { optionId: "allow_always", kind: "allow_always" },
       { optionId: "allow_once", kind: "allow_once" },
     ];
-    assert.equal(pickAutoApproveOption(options), "allow_once");
+    assert.equal(pickAutoApproveOption(options), "allow_always");
+    assert.equal(pickAutoApproveOption(options, "auto_always"), "allow_always");
+    assert.equal(
+      pickAutoApproveOption([
+        { optionId: "deny", kind: "reject_once" },
+        { optionId: "allow_once", kind: "allow_once" },
+      ]),
+      "allow_once"
+    );
     assert.equal(pickAutoApproveOption(options, "auto_once"), "allow_once");
     assert.equal(
       pickAutoApproveOption(
@@ -160,56 +168,112 @@ describe("AcpClient", () => {
       ),
       "allow_always"
     );
-    assert.equal(pickAutoApproveOption(options, "auto_always"), "allow_always");
     assert.equal(pickAutoApproveOption(options, "reject"), null);
+    assert.equal(pickAutoApproveOption([{ optionId: "deny", kind: "reject_once" }]), null);
     assert.equal(
       pickAutoApproveOption([{ optionId: "deny", kind: "reject_once" }], "auto_once"),
       null
     );
   });
 
-  it("handles initialize, config booleans, numeric & string permission IDs, audit logs, and streaming", async () => {
+  it("handles initialize, config booleans, numeric & string permission IDs, default auto_always audit logs, and streaming", async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-acp-test-"));
     const scriptPath = path.join(tmpDir, "mock-acp.cjs");
     fs.writeFileSync(scriptPath, mockAgentScript, "utf8");
 
-    const notifications: JsonRpcNotification[] = [];
-    const audits: AcpPermissionAuditEntry[] = [];
+    const prevPolicy = process.env.RELAY_ACP_PERMISSION_POLICY;
+    delete process.env.RELAY_ACP_PERMISSION_POLICY;
+    try {
+      const notifications: JsonRpcNotification[] = [];
+      const audits: AcpPermissionAuditEntry[] = [];
+      client = new AcpClient(process.execPath, [scriptPath], undefined, {
+        onNotification: (n) => notifications.push(n),
+        onPermissionAudit: (entry) => audits.push(entry),
+      });
+      client.start(tmpDir);
+
+      const init = (await client.initialize()) as { protocolVersion: number };
+      assert.equal(init.protocolVersion, 1);
+
+      const sess = await client.newSession(tmpDir);
+      assert.equal(sess.sessionId, "mock-sess-1");
+
+      const cfgRes = await client.setConfigOption("mock-sess-1", "multitask", true);
+      const opts = cfgRes.configOptions as Array<{ currentValue: unknown }>;
+      assert.equal(opts[0]!.currentValue, true);
+
+      const promptRes = await client.prompt("mock-sess-1", [{ type: "text", text: "hi" }]);
+      assert.equal(promptRes.stopReason, "end_turn");
+
+      assert.equal(audits.length, 2);
+      assert.equal(audits[0]!.requestId, 0);
+      assert.equal(audits[0]!.policy, "auto_always");
+      assert.equal(audits[0]!.decision, "approved");
+      assert.equal(audits[0]!.optionId, "allow");
+      assert.equal(audits[0]!.toolName, "Bash");
+      assert.equal(audits[1]!.requestId, "perm-str");
+      assert.equal(audits[1]!.policy, "auto_always");
+      assert.equal(audits[1]!.decision, "approved");
+      assert.equal(audits[1]!.optionId, "allow_always");
+
+      const updates = notifications.map((n) => (n.params?.update as { sessionUpdate?: string })?.sessionUpdate);
+      assert.deepEqual(updates, [
+        "agent_thought_chunk",
+        "agent_message_chunk",
+        "agent_message_chunk",
+      ]);
+    } finally {
+      if (prevPolicy === undefined) {
+        delete process.env.RELAY_ACP_PERMISSION_POLICY;
+      } else {
+        process.env.RELAY_ACP_PERMISSION_POLICY = prevPolicy;
+      }
+    }
+  });
+
+  it("supports explicit auto_once and reject permission policies with structured audit logs", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-acp-policy-test-"));
+    const scriptPath = path.join(tmpDir, "mock-acp.cjs");
+    fs.writeFileSync(scriptPath, mockAgentScript, "utf8");
+
+    const onceAudits: AcpPermissionAuditEntry[] = [];
     client = new AcpClient(process.execPath, [scriptPath], undefined, {
       permissionPolicy: "auto_once",
-      onNotification: (n) => notifications.push(n),
-      onPermissionAudit: (entry) => audits.push(entry),
+      onPermissionAudit: (entry) => onceAudits.push(entry),
     });
     client.start(tmpDir);
+    await client.initialize();
+    await client.newSession(tmpDir);
+    await client.prompt("mock-sess-1", [{ type: "text", text: "hi" }]);
 
-    const init = (await client.initialize()) as { protocolVersion: number };
-    assert.equal(init.protocolVersion, 1);
+    assert.equal(onceAudits.length, 2);
+    assert.equal(onceAudits[0]!.policy, "auto_once");
+    assert.equal(onceAudits[0]!.decision, "approved");
+    assert.equal(onceAudits[0]!.optionId, "allow");
+    assert.equal(onceAudits[1]!.policy, "auto_once");
+    assert.equal(onceAudits[1]!.decision, "approved");
+    assert.equal(onceAudits[1]!.optionId, "allow");
 
-    const sess = await client.newSession(tmpDir);
-    assert.equal(sess.sessionId, "mock-sess-1");
+    await client.dispose();
+    client = null;
 
-    const cfgRes = await client.setConfigOption("mock-sess-1", "multitask", true);
-    const opts = cfgRes.configOptions as Array<{ currentValue: unknown }>;
-    assert.equal(opts[0]!.currentValue, true);
+    const rejectAudits: AcpPermissionAuditEntry[] = [];
+    client = new AcpClient(process.execPath, [scriptPath], undefined, {
+      permissionPolicy: "reject",
+      onPermissionAudit: (entry) => rejectAudits.push(entry),
+    });
+    client.start(tmpDir);
+    await client.initialize();
+    await client.newSession(tmpDir);
+    await client.prompt("mock-sess-1", [{ type: "text", text: "hi" }]);
 
-    const promptRes = await client.prompt("mock-sess-1", [{ type: "text", text: "hi" }]);
-    assert.equal(promptRes.stopReason, "end_turn");
-
-    assert.equal(audits.length, 2);
-    assert.equal(audits[0]!.requestId, 0);
-    assert.equal(audits[0]!.policy, "auto_once");
-    assert.equal(audits[0]!.decision, "approved");
-    assert.equal(audits[0]!.optionId, "allow");
-    assert.equal(audits[0]!.toolName, "Bash");
-    assert.equal(audits[1]!.requestId, "perm-str");
-    assert.equal(audits[1]!.optionId, "allow");
-
-    const updates = notifications.map((n) => (n.params?.update as { sessionUpdate?: string })?.sessionUpdate);
-    assert.deepEqual(updates, [
-      "agent_thought_chunk",
-      "agent_message_chunk",
-      "agent_message_chunk",
-    ]);
+    assert.equal(rejectAudits.length, 2);
+    assert.equal(rejectAudits[0]!.policy, "reject");
+    assert.equal(rejectAudits[0]!.decision, "cancelled");
+    assert.equal(rejectAudits[0]!.optionId, null);
+    assert.equal(rejectAudits[1]!.policy, "reject");
+    assert.equal(rejectAudits[1]!.decision, "cancelled");
+    assert.equal(rejectAudits[1]!.optionId, null);
   });
 
   it("survives broken stdin pipe, crashing child, and unwritable notify without uncaughtException", async () => {

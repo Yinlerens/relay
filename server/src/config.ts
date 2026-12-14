@@ -58,9 +58,9 @@ export function isLoopbackHost(host: string | undefined): boolean {
 
 export function parseAcpPermissionPolicy(raw: string | undefined): AcpPermissionPolicy {
   const normalized = (raw || "").trim().toLowerCase();
-  if (normalized === "auto_always") return "auto_always";
+  if (normalized === "auto_once") return "auto_once";
   if (normalized === "reject") return "reject";
-  return "auto_once";
+  return "auto_always";
 }
 
 export function parsePort(raw: string | undefined, fallback = 18660): number {
