@@ -822,7 +822,7 @@ private struct TavernWebViewRepresentable: UIViewRepresentable {
         let lower = cleanedHTML.lowercased()
         if lower.contains("<html") || lower.contains("<!doctype") {
             var doc = cleanedHTML
-            if let headRange = doc.range(of: "<head>", options: .caseInsensitive) {
+            if let headRange = doc.range(of: "<head(?:\\s[^>]*)?>", options: [.regularExpression, .caseInsensitive]) {
                 doc.insert(contentsOf: "\n" + headInjection + "\n", at: headRange.upperBound)
             } else if let htmlRange = doc.range(of: "<html[^>]*>", options: [.regularExpression, .caseInsensitive]) {
                 doc.insert(contentsOf: "\n<head>\(headInjection)</head>\n", at: htmlRange.upperBound)

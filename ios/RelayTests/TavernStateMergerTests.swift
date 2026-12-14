@@ -259,4 +259,35 @@ final class TavernStateMergerTests: XCTestCase {
         store.syncTavernStatus(status, notifyErrors: true)
         XCTAssertEqual(store.notifiedTavernErrorIds.count, countAfterFirst)
     }
+
+    func testTavernEngineDisplayStateDistinguishesStartingFromStartupError() {
+        XCTAssertEqual(
+            TavernEngineDisplayState.classify(TavernStatus(enabled: false, ready: false)),
+            .disabled
+        )
+        XCTAssertEqual(
+            TavernEngineDisplayState.classify(
+                TavernStatus(enabled: true, ready: false, needsLogin: true, lastError: "密码错误")
+            ),
+            .needsLogin
+        )
+        XCTAssertEqual(
+            TavernEngineDisplayState.classify(TavernStatus(enabled: true, ready: true)),
+            .ready
+        )
+        XCTAssertEqual(
+            TavernEngineDisplayState.classify(TavernStatus(enabled: true, ready: false, lastError: nil)),
+            .starting
+        )
+        XCTAssertEqual(
+            TavernEngineDisplayState.classify(TavernStatus(enabled: true, ready: false, lastError: "   \n ")),
+            .starting
+        )
+        XCTAssertEqual(
+            TavernEngineDisplayState.classify(
+                TavernStatus(enabled: true, ready: false, lastError: "  无头浏览器可执行文件缺失  ")
+            ),
+            .startupFailed("无头浏览器可执行文件缺失")
+        )
+    }
 }

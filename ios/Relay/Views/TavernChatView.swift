@@ -68,6 +68,17 @@ struct TavernChatView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 24) {
+                    if let status = store.tavernStatus {
+                        switch TavernEngineDisplayState.classify(status) {
+                        case .startupFailed(let startupErr):
+                            engineOfflineBanner(message: startupErr, isError: true)
+                        case .starting:
+                            engineOfflineBanner(message: "酒馆无头引擎启动中，稍后将自动同步最新对话…", isError: false)
+                        case .disabled, .needsLogin, .ready:
+                            EmptyView()
+                        }
+                    }
+
                     if store.isLoadingTavernChat(for: characterId) && messages.isEmpty {
                         VStack(spacing: 14) {
                             ProgressView()
@@ -355,6 +366,55 @@ struct TavernChatView: View {
         } else {
             perform()
         }
+    }
+
+    private func engineOfflineBanner(message: String, isError: Bool) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            if isError {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Palette.danger)
+                    .padding(.top, 1)
+            } else {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(TavernTheme.tint)
+                    .padding(.top, 1)
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                Text(isError ? "酒馆引擎未就绪" : "酒馆引擎启动中")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(isError ? Palette.danger : Palette.textPrimary)
+                Text(message)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 6)
+            Button {
+                Haptics.tap()
+                Task {
+                    await store.loadTavernOverview()
+                    if store.tavernStatus?.ready == true {
+                        await store.selectTavernCharacter(id: characterId)
+                    }
+                }
+            } label: {
+                Text("重试")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(isError ? Palette.danger : TavernTheme.tint)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Capsule().fill((isError ? Palette.danger : TavernTheme.tint).opacity(0.12)))
+            }
+            .buttonStyle(.pressable)
+        }
+        .padding(12)
+        .cardSurface(radius: 14)
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke((isError ? Palette.danger : TavernTheme.tint).opacity(0.28), lineWidth: 0.7)
+        )
     }
 
     private var pendingAssistantRow: some View {

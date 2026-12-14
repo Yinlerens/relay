@@ -14,6 +14,18 @@ import {
   readCharacterChatsDiskSnapshotAsync,
   type RawExtractedMessage,
 } from "./dom-extractor.js";
+import {
+  cleanupStaleChromiumProfileLocks,
+  detectLinuxSandboxRestriction,
+  findFallbackChromiumExecutables,
+  formatTavernLaunchError,
+  isChromiumSandboxLaunchError,
+  isClosedContextError,
+  isMissingBrowserExecutableError,
+  isTransientNavigationEvalError,
+  resolveNoSandboxMode,
+  type NoSandboxMode,
+} from "./browser-launch.js";
 import type {
   PwBrowserContext,
   PwModule,
@@ -51,17 +63,34 @@ import type {
   TavernSwipeDirection,
 } from "./types.js";
 
-export { classifyTavernError, extractTavernResponseError, formatTavernHttpError };
+export {
+  classifyTavernError,
+  extractTavernResponseError,
+  formatTavernHttpError,
+  cleanupStaleChromiumProfileLocks,
+  detectLinuxSandboxRestriction,
+  findFallbackChromiumExecutables,
+  formatTavernLaunchError,
+  isChromiumSandboxLaunchError,
+  isMissingBrowserExecutableError,
+  resolveNoSandboxMode,
+};
 
 const DEFAULT_EVAL_TIMEOUT_MS = 15_000;
 const LONG_EVAL_TIMEOUT_MS = 30_000;
+const DEFAULT_LAUNCH_TIMEOUT_MS = 30_000;
 
 export interface TavernBridgeOptions {
   playwrightLoader?: () => Promise<PwModule>;
   maxPages?: number;
   idleTabTtlMs?: number;
   evalTimeoutMs?: number;
+  launchTimeoutMs?: number;
   noSandbox?: boolean;
+  executablePath?: string;
+  linuxSandboxRestricted?: boolean;
+  platform?: NodeJS.Platform;
+  fallbackExecutableFinder?: () => string[];
 }
 
 interface TavernPageSession {
@@ -108,11 +137,18 @@ export class TavernBridge implements TavernBridgeLike {
   private readonly idleTabTtlMs: number;
   private readonly evalTimeoutMs: number;
   private readonly longEvalTimeoutMs: number;
-  private readonly noSandbox: boolean;
+  private readonly launchTimeoutMs: number;
+  private readonly noSandboxMode: NoSandboxMode;
+  private readonly isLinuxPlatform: boolean;
+  private readonly linuxSandboxRestricted: boolean;
+  private readonly configuredExecutablePath: string | null;
+  private readonly fallbackExecutableFinder: () => string[];
   private readonly playwrightLoader: () => Promise<PwModule>;
   private readonly pageToSession = new WeakMap<PwPage, TavernPageSession>();
   private readonly boundPages = new WeakSet<PwPage>();
 
+  private resolvedNoSandbox = false;
+  private resolvedExecutablePath: string | null = null;
   private context: PwBrowserContext | null = null;
   private sessions: TavernPageSession[] = [];
   private nextSessionId = 1;
@@ -153,10 +189,27 @@ export class TavernBridge implements TavernBridgeLike {
       typeof options?.evalTimeoutMs === "number" && options.evalTimeoutMs > 0
         ? Math.min(LONG_EVAL_TIMEOUT_MS, options.evalTimeoutMs * 2)
         : LONG_EVAL_TIMEOUT_MS;
-    this.noSandbox =
-      options?.noSandbox ??
-      (process.env.RELAY_TAVERN_NO_SANDBOX === "1" ||
-        process.env.RELAY_TAVERN_NO_SANDBOX?.toLowerCase() === "true");
+    this.launchTimeoutMs =
+      typeof options?.launchTimeoutMs === "number" && options.launchTimeoutMs > 0
+        ? options.launchTimeoutMs
+        : DEFAULT_LAUNCH_TIMEOUT_MS;
+    this.isLinuxPlatform = (options?.platform ?? process.platform) === "linux";
+    this.noSandboxMode = resolveNoSandboxMode(options?.noSandbox);
+    if (typeof options?.linuxSandboxRestricted === "boolean") {
+      this.linuxSandboxRestricted = options.linuxSandboxRestricted;
+    } else {
+      this.linuxSandboxRestricted = detectLinuxSandboxRestriction({
+        platform: options?.platform,
+      }).restricted;
+    }
+    const rawExecPath =
+      options?.executablePath ??
+      process.env.RELAY_TAVERN_EXECUTABLE_PATH ??
+      process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ??
+      "";
+    this.configuredExecutablePath = rawExecPath.trim() || null;
+    this.fallbackExecutableFinder =
+      options?.fallbackExecutableFinder ?? (() => findFallbackChromiumExecutables());
     this.playwrightLoader =
       options?.playwrightLoader ??
       (async () => {
@@ -395,8 +448,8 @@ export class TavernBridge implements TavernBridgeLike {
 
   warmup(): void {
     if (!this.config.tavernEnabled || this.disposed) return;
-    void this.ensureInitialized().catch(() => {
-      // Errors are captured on lastError; keep server startup resilient
+    void this.ensureInitialized().catch((err) => {
+      console.error(`[tavern] warmup failed: ${formatTavernLaunchError(err)}`);
     });
   }
 
@@ -418,12 +471,18 @@ export class TavernBridge implements TavernBridgeLike {
       return this.initPromise;
     }
 
+    this.lastError = null;
     this.initPromise = this.launchAndConnect()
       .catch((err) => {
-        this.lastError = err instanceof Error ? err.message : String(err);
+        const formatted = formatTavernLaunchError(err);
+        this.lastError = formatted;
         this.ready = false;
         this.emitStatus();
-        throw err;
+        const statusCode = (err as { statusCode?: number } | null)?.statusCode;
+        if (typeof statusCode === "number" && statusCode >= 400 && statusCode < 600) {
+          throw err;
+        }
+        throw httpError(503, formatted);
       })
       .finally(() => {
         this.initPromise = null;
@@ -556,29 +615,114 @@ export class TavernBridge implements TavernBridgeLike {
     }
   }
 
-  private async launchAndConnect(): Promise<void> {
+  private shouldUseNoSandboxInitially(): boolean {
+    if (this.noSandboxMode === "force_on") return true;
+    if (this.noSandboxMode === "force_off") return false;
+    return this.resolvedNoSandbox || this.linuxSandboxRestricted;
+  }
+
+  private async launchContextAttempt(
+    pw: PwModule,
+    useNoSandbox: boolean,
+    executablePath?: string
+  ): Promise<PwBrowserContext> {
+    const launchArgs = ["--disable-dev-shm-usage", "--disable-gpu"];
+    if (useNoSandbox) {
+      launchArgs.unshift("--no-sandbox");
+    }
+    const launchOpts: Record<string, unknown> = {
+      headless: true,
+      viewport: { width: 390, height: 844 },
+      deviceScaleFactor: 2,
+      args: launchArgs,
+      timeout: this.launchTimeoutMs,
+    };
+    if (executablePath) {
+      launchOpts.executablePath = executablePath;
+    }
+    return pw.chromium.launchPersistentContext(this.config.tavernProfileDir, launchOpts);
+  }
+
+  private async launchContextWithSandboxFallback(
+    pw: PwModule,
+    executablePath?: string
+  ): Promise<PwBrowserContext> {
+    const initialNoSandbox = this.shouldUseNoSandboxInitially();
+    try {
+      return await this.launchContextAttempt(pw, initialNoSandbox, executablePath);
+    } catch (err) {
+      if (
+        !this.disposed &&
+        !initialNoSandbox &&
+        this.noSandboxMode === "auto" &&
+        this.isLinuxPlatform &&
+        isChromiumSandboxLaunchError(err)
+      ) {
+        console.warn(
+          "[tavern] Chromium sandbox launch failed on Linux; retrying once with --no-sandbox"
+        );
+        const ctx = await this.launchContextAttempt(pw, true, executablePath);
+        this.resolvedNoSandbox = true;
+        return ctx;
+      }
+      throw err;
+    }
+  }
+
+  private async launchBrowserContext(pw: PwModule): Promise<PwBrowserContext> {
+    cleanupStaleChromiumProfileLocks(this.config.tavernProfileDir);
+
+    const primaryExec = this.resolvedExecutablePath || this.configuredExecutablePath || undefined;
+    try {
+      return await this.launchContextWithSandboxFallback(pw, primaryExec);
+    } catch (primaryErr) {
+      if (this.disposed || !isMissingBrowserExecutableError(primaryErr)) {
+        throw primaryErr;
+      }
+      if (this.resolvedExecutablePath && primaryExec === this.resolvedExecutablePath) {
+        this.resolvedExecutablePath = null;
+      }
+      if (this.configuredExecutablePath) {
+        throw primaryErr;
+      }
+
+      const candidates = this.fallbackExecutableFinder().filter((cand) => cand !== primaryExec);
+      if (candidates.length === 0) {
+        throw primaryErr;
+      }
+
+      let lastErr: unknown = primaryErr;
+      for (const candidate of candidates) {
+        if (this.disposed) {
+          throw httpError(503, "Tavern bridge has been disposed");
+        }
+        try {
+          console.warn(
+            `[tavern] Playwright pinned Chromium binary missing; falling back to ${candidate}`
+          );
+          const ctx = await this.launchContextWithSandboxFallback(pw, candidate);
+          this.resolvedExecutablePath = candidate;
+          return ctx;
+        } catch (candErr) {
+          lastErr = candErr;
+        }
+      }
+      throw lastErr;
+    }
+  }
+
+  private async launchAndConnect(allowClosedContextRetry = true): Promise<void> {
     if (this.disposed) {
       throw httpError(503, "Tavern bridge has been disposed");
     }
+    const hadExistingContext = Boolean(this.context);
     if (!this.context) {
       fs.mkdirSync(this.config.tavernProfileDir, { recursive: true });
       const pw = await this.playwrightLoader();
       if (this.disposed) {
         throw httpError(503, "Tavern bridge has been disposed");
       }
-      const launchArgs = ["--disable-dev-shm-usage", "--disable-gpu"];
-      if (this.noSandbox) {
-        launchArgs.unshift("--no-sandbox");
-      }
-      const createdContext = await pw.chromium.launchPersistentContext(
-        this.config.tavernProfileDir,
-        {
-          headless: true,
-          viewport: { width: 390, height: 844 },
-          deviceScaleFactor: 2,
-          args: launchArgs,
-        }
-      );
+      const createdContext = await this.launchBrowserContext(pw);
       if (this.disposed) {
         await createdContext.close().catch(() => {});
         throw httpError(503, "Tavern bridge has been disposed");
@@ -602,25 +746,39 @@ export class TavernBridge implements TavernBridgeLike {
       this.context = createdContext;
     }
 
-    const existingPages = this.context.pages().filter((p) => !p.isClosed());
-    for (const extra of existingPages.slice(1)) {
-      await extra.close().catch(() => {});
-    }
+    try {
+      const existingPages = this.context.pages().filter((p) => !p.isClosed());
+      for (const extra of existingPages.slice(1)) {
+        await extra.close().catch(() => {});
+      }
 
-    const existingPrimary = existingPages[0];
-    const reused = existingPrimary
-      ? this.sessions.find((s) => s.page === existingPrimary)
-      : undefined;
+      const existingPrimary = existingPages[0];
+      const reused = existingPrimary
+        ? this.sessions.find((s) => s.page === existingPrimary)
+        : undefined;
 
-    if (reused) {
-      await this.attachSessionListeners(reused);
-      await reused.page.goto(this.config.stUrl, {
-        waitUntil: "domcontentloaded",
-        timeout: 30_000,
-      });
-      await this.waitForAppOrLogin(reused, false);
-    } else {
-      await this.createAndInitSession(existingPrimary, false);
+      if (reused) {
+        await this.attachSessionListeners(reused);
+        await reused.page.goto(this.config.stUrl, {
+          waitUntil: "domcontentloaded",
+          timeout: 30_000,
+        });
+        await this.waitForAppOrLogin(reused, false);
+      } else {
+        await this.createAndInitSession(existingPrimary, false);
+      }
+    } catch (err) {
+      if (hadExistingContext && allowClosedContextRetry && !this.disposed && isClosedContextError(err)) {
+        this.context = null;
+        for (const s of this.sessions) {
+          this.cleanupSessionTimers(s);
+          s.ready = false;
+        }
+        this.sessions = [];
+        await this.launchAndConnect(false);
+        return;
+      }
+      throw err;
     }
   }
 
@@ -666,14 +824,30 @@ export class TavernBridge implements TavernBridgeLike {
       if (this.disposed || page.isClosed()) {
         throw httpError(503, "Tavern bridge has been disposed");
       }
-      const probe = await this.evaluateWithTimeout<{
+      let probe: {
         isLogin: boolean;
         hasContext: boolean;
         charCount: number;
         preloaderVisible: boolean;
         origin?: string;
         pathname?: string;
-      }>(page, TAVERN_UI_PROBE_SCRIPT);
+      };
+      try {
+        probe = await this.evaluateWithTimeout<{
+          isLogin: boolean;
+          hasContext: boolean;
+          charCount: number;
+          preloaderVisible: boolean;
+          origin?: string;
+          pathname?: string;
+        }>(page, TAVERN_UI_PROBE_SCRIPT);
+      } catch (err) {
+        if (!this.disposed && !page.isClosed() && isTransientNavigationEvalError(err)) {
+          await new Promise((r) => setTimeout(r, 250));
+          continue;
+        }
+        throw err;
+      }
 
       // Prefer hasContext over isLogin so a character card injecting #loginButton can never trigger auto-login
       if (probe.hasContext) {
