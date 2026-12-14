@@ -9,7 +9,7 @@ enum RelayOrientationLock {
     static var allowLandscape = false
 
     static var isLandscape: Bool {
-        activeWindowScene()?.interfaceOrientation.isLandscape ?? false
+        activeWindowScene()?.effectiveGeometry.interfaceOrientation.isLandscape ?? false
     }
 
     static func supportedInterfaceOrientations(for window: UIWindow?) -> UIInterfaceOrientationMask {
@@ -32,7 +32,7 @@ enum RelayOrientationLock {
 
     static func toggleLandscape() {
         guard let scene = activeWindowScene() else { return }
-        let isCurrentlyLandscape = scene.interfaceOrientation.isLandscape
+        let isCurrentlyLandscape = scene.effectiveGeometry.interfaceOrientation.isLandscape
         requestOrientation(isCurrentlyLandscape ? .portrait : .landscapeRight)
     }
 

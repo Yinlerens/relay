@@ -491,53 +491,14 @@ final class ParkStore {
                 let end = min(start + chunkSize, targets.count)
                 let slice = Array(targets[start..<end])
 
-                await withTaskGroup(of: (ParkIndexEntry, Result<[ParkWorkItem], ParkPluginError>).self) { group in
+                await withTaskGroup(of: Result<[ParkWorkItem], ParkPluginError>.self) { group in
                     for site in slice {
-                        group.addTask { @MainActor in
-                            do {
-                                let mf = try await ParkJSRuntime.shared.manifest(for: site)
-                                // 1. Direct URL or ID pattern match (e.g. JM350234 or pasted thread link)
-                                if let directId = Self.matchDirectWorkId(input: query, manifest: mf), mf.capabilities.detail {
-                                    if let rawDetail = try? await ParkJSRuntime.shared.invoke(entry: site, method: "detail", args: [directId]),
-                                       let dDict = rawDetail as? [String: Any] {
-                                        let directItem = ParkWorkItem(
-                                            sourceKey: site.key,
-                                            sourceName: mf.name,
-                                            sourceColor: mf.color,
-                                            defaultMediaKind: mf.type,
-                                            dict: dDict
-                                        )
-                                        return (site, .success([directItem]))
-                                    }
-                                }
-                                guard mf.capabilities.search else {
-                                    return (site, .success([]))
-                                }
-                                var req: [String: Any] = ["keyword": query, "page": 1]
-                                if let filtersOverride, !filtersOverride.isEmpty {
-                                    req["filters"] = filtersOverride
-                                }
-                                let raw = try await ParkJSRuntime.shared.invoke(entry: site, method: "search", args: [req])
-                                guard let dict = raw as? [String: Any] else {
-                                    return (site, .success([]))
-                                }
-                                let page = ParkWorkPage(
-                                    sourceKey: site.key,
-                                    sourceName: mf.name,
-                                    sourceColor: mf.color,
-                                    defaultMediaKind: mf.type,
-                                    dict: dict
-                                )
-                                return (site, .success(page.items))
-                            } catch let pErr as ParkPluginError {
-                                return (site, .failure(pErr))
-                            } catch {
-                                return (site, .failure(ParkPluginError(code: "NETWORK", message: error.localizedDescription, sourceKey: site.key)))
-                            }
+                        group.addTask {
+                            await ParkStore.searchSite(site, query: query, filtersOverride: filtersOverride)
                         }
                     }
 
-                    for await (_, outcome) in group {
+                    for await outcome in group {
                         guard !Task.isCancelled else { break }
                         finished += 1
                         searchProgressText = "已检索 \(finished)/\(totalTargets) 个站点"
@@ -559,6 +520,53 @@ final class ParkStore {
                 isSearching = false
                 searchProgressText = "共检索 \(totalTargets) 个站点，找到 \(searchResults.count) 条结果"
             }
+        }
+    }
+
+    private static func searchSite(
+        _ site: ParkIndexEntry,
+        query: String,
+        filtersOverride: [String: String]?
+    ) async -> Result<[ParkWorkItem], ParkPluginError> {
+        do {
+            let mf = try await ParkJSRuntime.shared.manifest(for: site)
+            // 1. Direct URL or ID pattern match (e.g. JM350234 or pasted thread link)
+            if let directId = Self.matchDirectWorkId(input: query, manifest: mf), mf.capabilities.detail {
+                if let rawDetail = try? await ParkJSRuntime.shared.invoke(entry: site, method: "detail", args: [directId]),
+                   let dDict = rawDetail as? [String: Any] {
+                    let directItem = ParkWorkItem(
+                        sourceKey: site.key,
+                        sourceName: mf.name,
+                        sourceColor: mf.color,
+                        defaultMediaKind: mf.type,
+                        dict: dDict
+                    )
+                    return .success([directItem])
+                }
+            }
+            guard mf.capabilities.search else {
+                return .success([])
+            }
+            var req: [String: Any] = ["keyword": query, "page": 1]
+            if let filtersOverride, !filtersOverride.isEmpty {
+                req["filters"] = filtersOverride
+            }
+            let raw = try await ParkJSRuntime.shared.invoke(entry: site, method: "search", args: [req])
+            guard let dict = raw as? [String: Any] else {
+                return .success([])
+            }
+            let page = ParkWorkPage(
+                sourceKey: site.key,
+                sourceName: mf.name,
+                sourceColor: mf.color,
+                defaultMediaKind: mf.type,
+                dict: dict
+            )
+            return .success(page.items)
+        } catch let pErr as ParkPluginError {
+            return .failure(pErr)
+        } catch {
+            return .failure(ParkPluginError(code: "NETWORK", message: error.localizedDescription, sourceKey: site.key))
         }
     }
 
@@ -859,42 +867,14 @@ final class ParkStore {
         var matches: [ParkReverseMatch] = []
         var errors: [ParkPluginError] = []
 
-        await withTaskGroup(of: (ParkIndexEntry, Result<[ParkReverseMatch], ParkPluginError>).self) { group in
+        await withTaskGroup(of: Result<[ParkReverseMatch], ParkPluginError>.self) { group in
             for svc in services {
-                group.addTask { @MainActor in
-                    do {
-                        let mf = try await ParkJSRuntime.shared.manifest(for: svc)
-                        guard mf.capabilities.reverseSearch else { return (svc, .success([])) }
-                        let payload: [String: Any] = ["base64": b64, "mimeType": mimeType]
-                        let raw = try await ParkJSRuntime.shared.invoke(entry: svc, method: "reverseSearch", args: [payload])
-                        let rawList: [[String: Any]]
-                        if let arr = raw as? [[String: Any]] {
-                            rawList = arr
-                        } else if let obj = raw as? [String: Any], let m = obj["matches"] as? [[String: Any]] {
-                            rawList = m
-                        } else if let obj = raw as? [String: Any], obj["browser"] != nil {
-                            throw ParkPluginError(
-                                code: "UNSUPPORTED",
-                                message: "\(mf.name) 需在内置浏览器网页直接上传识图",
-                                url: mf.homepage,
-                                sourceKey: svc.key
-                            )
-                        } else {
-                            rawList = []
-                        }
-                        let parsed = rawList.enumerated().compactMap { idx, d in
-                            ParkReverseMatch(index: idx, sourceKey: svc.key, sourceName: mf.name, dict: d)
-                        }
-                        return (svc, .success(parsed))
-                    } catch let pErr as ParkPluginError {
-                        return (svc, .failure(pErr))
-                    } catch {
-                        return (svc, .failure(ParkPluginError(code: "NETWORK", message: error.localizedDescription, sourceKey: svc.key)))
-                    }
+                group.addTask {
+                    await ParkStore.reverseSearchService(svc, base64: b64, mimeType: mimeType)
                 }
             }
 
-            for await (_, res) in group {
+            for await res in group {
                 switch res {
                 case .success(let list): matches.append(contentsOf: list)
                 case .failure(let err): errors.append(err)
@@ -902,6 +882,42 @@ final class ParkStore {
             }
         }
         return (matches, errors)
+    }
+
+    private static func reverseSearchService(
+        _ svc: ParkIndexEntry,
+        base64: String,
+        mimeType: String
+    ) async -> Result<[ParkReverseMatch], ParkPluginError> {
+        do {
+            let mf = try await ParkJSRuntime.shared.manifest(for: svc)
+            guard mf.capabilities.reverseSearch else { return .success([]) }
+            let payload: [String: Any] = ["base64": base64, "mimeType": mimeType]
+            let raw = try await ParkJSRuntime.shared.invoke(entry: svc, method: "reverseSearch", args: [payload])
+            let rawList: [[String: Any]]
+            if let arr = raw as? [[String: Any]] {
+                rawList = arr
+            } else if let obj = raw as? [String: Any], let m = obj["matches"] as? [[String: Any]] {
+                rawList = m
+            } else if let obj = raw as? [String: Any], obj["browser"] != nil {
+                throw ParkPluginError(
+                    code: "UNSUPPORTED",
+                    message: "\(mf.name) 需在内置浏览器网页直接上传识图",
+                    url: mf.homepage,
+                    sourceKey: svc.key
+                )
+            } else {
+                rawList = []
+            }
+            let parsed = rawList.enumerated().compactMap { idx, d in
+                ParkReverseMatch(index: idx, sourceKey: svc.key, sourceName: mf.name, dict: d)
+            }
+            return .success(parsed)
+        } catch let pErr as ParkPluginError {
+            return .failure(pErr)
+        } catch {
+            return .failure(ParkPluginError(code: "NETWORK", message: error.localizedDescription, sourceKey: svc.key))
+        }
     }
 
     nonisolated static func encodeImageUnderLimit(image: UIImage, maxBytes: Int) -> ParkEncodedImagePayload? {
