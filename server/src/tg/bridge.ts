@@ -297,6 +297,41 @@ function classifyPlayableVideo(
   return { isPlayableVideo, needsRemux, isHevc };
 }
 
+function extractDocumentVideoAttributes(rawDoc: tl.RawDocument | undefined): {
+  duration: number | null;
+  width: number | null;
+  height: number | null;
+  codec: string | null;
+} {
+  const attrs = rawDoc && Array.isArray(rawDoc.attributes) ? rawDoc.attributes : [];
+  const videoAttr = attrs.find(
+    (a): a is tl.RawDocumentAttributeVideo => a._ === "documentAttributeVideo"
+  );
+  if (!videoAttr) {
+    return { duration: null, width: null, height: null, codec: null };
+  }
+  return {
+    duration:
+      typeof videoAttr.duration === "number" &&
+      Number.isFinite(videoAttr.duration) &&
+      videoAttr.duration > 0
+        ? videoAttr.duration
+        : null,
+    width:
+      typeof videoAttr.w === "number" && Number.isFinite(videoAttr.w) && videoAttr.w > 0
+        ? videoAttr.w
+        : null,
+    height:
+      typeof videoAttr.h === "number" && Number.isFinite(videoAttr.h) && videoAttr.h > 0
+        ? videoAttr.h
+        : null,
+    codec:
+      typeof videoAttr.videoCodec === "string" && videoAttr.videoCodec.trim()
+        ? videoAttr.videoCodec.trim()
+        : null,
+  };
+}
+
 function mapSharedFilter(filter: TgSharedMediaFilter | undefined): tl.TypeMessagesFilter {
   switch (filter) {
     case "videos":
@@ -1766,8 +1801,10 @@ export class TgBridge implements TgBridgeLike {
 
       const rawDoc = media.raw;
       const docWrap = media as RawDocument;
-      const codec = media.type === "video" ? media.codec : null;
-      const duration = media.type === "video" ? media.duration : null;
+      const docVideoAttrs = extractDocumentVideoAttributes(rawDoc);
+      const codec = (media.type === "video" ? media.codec : null) ?? docVideoAttrs.codec;
+      const duration =
+        (media.type === "video" ? media.duration ?? null : null) ?? docVideoAttrs.duration;
       const fileName =
         docWrap.fileName ||
         `tg_${Math.abs(chatId)}_${msgId}${media.type === "video" ? ".mp4" : ".bin"}`;
@@ -1938,6 +1975,7 @@ export class TgBridge implements TgBridgeLike {
     );
 
     return {
+      cacheKey: target.cacheKey,
       start: parsed.start,
       end: parsed.end,
       totalSize: target.fileSize,
@@ -2333,7 +2371,14 @@ export class TgBridge implements TgBridgeLike {
     }
 
     if (media.type === "document") {
-      const cls = classifyPlayableVideo(media.mimeType, media.fileName, null, false);
+      const rawDoc = (media as unknown as { raw?: tl.RawDocument }).raw;
+      const docVideoAttrs = extractDocumentVideoAttributes(rawDoc);
+      const cls = classifyPlayableVideo(
+        media.mimeType,
+        media.fileName,
+        docVideoAttrs.codec,
+        false
+      );
       return {
         kind: "document",
         isPlayableVideo: cls.isPlayableVideo,
@@ -2344,9 +2389,9 @@ export class TgBridge implements TgBridgeLike {
         fileName: media.fileName,
         mimeType: media.mimeType,
         fileSize: media.fileSize ?? null,
-        width: null,
-        height: null,
-        duration: null,
+        width: docVideoAttrs.width,
+        height: docVideoAttrs.height,
+        duration: docVideoAttrs.duration,
         dcId: media.dcId ?? null,
         stickerEmoji: null,
         isAnimatedSticker: false,

@@ -128,6 +128,10 @@ export async function disposeActiveFfmpegProcesses(): Promise<void> {
   );
 }
 
+const DEFAULT_REMUX_PROBE_SIZE_BYTES = 1_048_576; // 1 MB (reduces FFmpeg default 5 MB probe latency)
+const DEFAULT_REMUX_ANALYZE_DURATION_US = 1_200_000; // 1.2s (reduces FFmpeg default 5s analyze latency)
+const DEFAULT_REMUX_RECONNECT_DELAY_MAX_SEC = 2;
+
 export interface LiveRemuxParams {
   inputUrl: string;
   /** Short-lived scoped HMAC token bound to `tg:raw:${chatId}:${msgId}` (never the raw global secret). */
@@ -141,6 +145,10 @@ export interface LiveRemuxParams {
   maxConcurrent?: number;
   startupTimeoutMs?: number;
   timeoutMs?: number;
+  probeSizeBytes?: number;
+  analyzeDurationUs?: number;
+  reconnectDelayMaxSec?: number;
+  flushPackets?: boolean;
 }
 
 /**
@@ -173,6 +181,26 @@ export function spawnLiveFmp4Remux(params: LiveRemuxParams): Readable {
   const args: string[] = params.customArgs
     ? [...params.customArgs]
     : (() => {
+        const probeSizeBytes =
+          typeof params.probeSizeBytes === "number" &&
+          Number.isFinite(params.probeSizeBytes) &&
+          params.probeSizeBytes > 0
+            ? Math.trunc(params.probeSizeBytes)
+            : DEFAULT_REMUX_PROBE_SIZE_BYTES;
+        const analyzeDurationUs =
+          typeof params.analyzeDurationUs === "number" &&
+          Number.isFinite(params.analyzeDurationUs) &&
+          params.analyzeDurationUs > 0
+            ? Math.trunc(params.analyzeDurationUs)
+            : DEFAULT_REMUX_ANALYZE_DURATION_US;
+        const reconnectDelayMaxSec =
+          typeof params.reconnectDelayMaxSec === "number" &&
+          Number.isFinite(params.reconnectDelayMaxSec) &&
+          params.reconnectDelayMaxSec >= 0
+            ? Math.trunc(params.reconnectDelayMaxSec)
+            : DEFAULT_REMUX_RECONNECT_DELAY_MAX_SEC;
+        const flushPackets = params.flushPackets !== false;
+
         const list: string[] = [
           "-nostdin",
           "-hide_banner",
@@ -180,6 +208,10 @@ export function spawnLiveFmp4Remux(params: LiveRemuxParams): Readable {
           "error",
           "-fflags",
           "+genpts+discardcorrupt",
+          "-probesize",
+          String(probeSizeBytes),
+          "-analyzeduration",
+          String(analyzeDurationUs),
         ];
 
         if (Number.isFinite(params.startSeconds) && params.startSeconds > 0.05) {
@@ -193,6 +225,8 @@ export function spawnLiveFmp4Remux(params: LiveRemuxParams): Readable {
           "1",
           "-reconnect_streamed",
           "1",
+          "-reconnect_delay_max",
+          String(reconnectDelayMaxSec),
           "-i",
           params.inputUrl,
           "-map",
@@ -217,11 +251,14 @@ export function spawnLiveFmp4Remux(params: LiveRemuxParams): Readable {
           "-b:a",
           "192k",
           "-movflags",
-          "+frag_keyframe+empty_moov+default_base_moof",
-          "-f",
-          "mp4",
-          "pipe:1"
+          "+frag_keyframe+empty_moov+default_base_moof"
         );
+
+        if (flushPackets) {
+          list.push("-flush_packets", "1");
+        }
+
+        list.push("-f", "mp4", "pipe:1");
         return list;
       })();
 

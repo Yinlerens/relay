@@ -9,7 +9,104 @@ const DEFAULT_STREAM_WORKERS = 8; // 8 concurrent block workers per active strea
 const DEFAULT_HOT_RAM_BLOCKS = 96; // 96 * 512 KB = 48 MB hot in-memory ring cache
 const HEAD_PREWARM_BLOCKS = 4; // First 2 MB (ftyp + faststart moov + initial keyframes)
 const TAIL_PREWARM_BLOCKS = 3; // Last 1.5 MB (EOF moov atom for unoptimized/document MP4s)
-const MAX_CONSECUTIVE_PREFETCH_FAILURES = 3;
+const MAX_TRANSIENT_BLOCK_RETRIES = 2;
+const TRANSIENT_RETRY_BASE_MS = [40, 120] as const;
+const MAX_CIRCUIT_BREAKER_PREFETCH_FAILURES = 8;
+const MAX_COALESCED_DISK_READ_BLOCKS = 4; // 4 * 512 KB = 2 MB per coalesced fh.read
+
+const TRANSIENT_ERROR_CODES = new Set([
+  "ETIMEDOUT",
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+const TRANSIENT_HTTP_STATUSES = new Set([502, 503, 504]);
+const NON_RETRYABLE_HTTP_STATUSES = new Set([400, 401, 403, 404, 413, 416]);
+
+function isTransientTransportError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const anyErr = err as {
+    name?: unknown;
+    code?: unknown;
+    statusCode?: unknown;
+    transient?: unknown;
+    message?: unknown;
+    text?: unknown;
+    cause?: unknown;
+  };
+
+  if (anyErr.name === "AbortError") return false;
+
+  const msg = typeof anyErr.message === "string" ? anyErr.message : "";
+  const rpcText = typeof anyErr.text === "string" ? anyErr.text : "";
+
+  if (msg.startsWith("Short read") || msg.includes("Short read for block")) {
+    return false;
+  }
+
+  const combined = `${rpcText} ${msg}`;
+  if (
+    combined.includes("FILE_MIGRATE") ||
+    combined.includes("MTPROTO_CLUSTER_INVALID") ||
+    combined.includes("FILE_REFERENCE_") ||
+    combined.includes("FILEREF_UPGRADE_NEEDED")
+  ) {
+    return false;
+  }
+
+  if (typeof anyErr.statusCode === "number") {
+    if (NON_RETRYABLE_HTTP_STATUSES.has(anyErr.statusCode)) {
+      return false;
+    }
+    if (TRANSIENT_HTTP_STATUSES.has(anyErr.statusCode)) {
+      return true;
+    }
+    if (anyErr.statusCode >= 400 && anyErr.statusCode < 500) {
+      return false;
+    }
+  }
+
+  if (anyErr.transient === true) {
+    return true;
+  }
+
+  if (typeof anyErr.code === "string" && TRANSIENT_ERROR_CODES.has(anyErr.code)) {
+    return true;
+  }
+
+  if (anyErr.cause && typeof anyErr.cause === "object") {
+    const causeCode = (anyErr.cause as { code?: unknown }).code;
+    if (typeof causeCode === "string" && TRANSIENT_ERROR_CODES.has(causeCode)) {
+      return true;
+    }
+  }
+
+  if (/\b(?:ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|UND_ERR_CONNECT_TIMEOUT)\b/.test(msg)) {
+    return true;
+  }
+
+  return false;
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  if (ms <= 0) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 export type SparseChunkFetcher = (
   blockIndex: number,
@@ -39,6 +136,7 @@ interface PersistedSparseMeta {
 
 interface InFlightBlock {
   promise: Promise<Buffer>;
+  persistPromise: Promise<void> | null;
   controller: AbortController;
   waiters: number;
 }
@@ -57,6 +155,7 @@ interface SparseEntry {
   handlePromise: Promise<fs.promises.FileHandle> | null;
   handle: fs.promises.FileHandle | null;
   inFlight: Map<number, InFlightBlock>;
+  pendingDiskWrites: Set<Promise<void>>;
   activeReaders: number;
   metaDirty: boolean;
   metaSaveTimer: NodeJS.Timeout | null;
@@ -196,6 +295,7 @@ export class SparseVideoCache {
 
   private readonly entries = new Map<string, SparseEntry>();
   private readonly hotRam = new Map<string, Buffer>();
+  private readonly pendingEvictions = new Map<string, Promise<void>>();
   private activeStreamsCount = 0;
   private closed = false;
 
@@ -286,6 +386,7 @@ export class SparseVideoCache {
                 handlePromise: null,
                 handle: null,
                 inFlight: new Map(),
+                pendingDiskWrites: new Set(),
                 activeReaders: 0,
                 metaDirty: false,
                 metaSaveTimer: null,
@@ -354,6 +455,7 @@ export class SparseVideoCache {
       handlePromise: null,
       handle: null,
       inFlight: new Map(),
+      pendingDiskWrites: new Set(),
       activeReaders: 0,
       metaDirty: true,
       metaSaveTimer: null,
@@ -366,6 +468,13 @@ export class SparseVideoCache {
   private async ensureHandle(entry: SparseEntry): Promise<fs.promises.FileHandle> {
     if (entry.evicted || this.closed) {
       throw new Error("Sparse cache entry is closed or evicted");
+    }
+    const pendingEviction = this.pendingEvictions.get(entry.cacheKey);
+    if (pendingEviction) {
+      await pendingEviction.catch(() => {});
+      if (entry.evicted || this.closed) {
+        throw new Error("Sparse cache entry is closed or evicted");
+      }
     }
     if (entry.handle) return entry.handle;
     if (entry.handlePromise) return entry.handlePromise;
@@ -463,7 +572,7 @@ export class SparseVideoCache {
   }
 
   private flushMetaSync(entry: SparseEntry): void {
-    if (!entry.metaDirty || entry.evicted) return;
+    if (!entry.metaDirty || entry.evicted || this.pendingEvictions.has(entry.cacheKey)) return;
     entry.metaDirty = false;
     const payload: PersistedSparseMeta = {
       cacheKey: entry.cacheKey,
@@ -502,7 +611,9 @@ export class SparseVideoCache {
 
   private async evictEntry(entry: SparseEntry): Promise<void> {
     entry.evicted = true;
-    this.entries.delete(entry.cacheKey);
+    if (this.entries.get(entry.cacheKey) === entry) {
+      this.entries.delete(entry.cacheKey);
+    }
     if (entry.metaSaveTimer) {
       clearTimeout(entry.metaSaveTimer);
       entry.metaSaveTimer = null;
@@ -513,27 +624,53 @@ export class SparseVideoCache {
       }
     }
 
-    // Abort and await all in-flight block fetches before closing the handle / removing files
-    const flights = Array.from(entry.inFlight.values());
-    for (const flight of flights) {
-      flight.controller.abort();
-    }
-    if (flights.length > 0) {
-      await Promise.allSettled(flights.map((f) => f.promise));
-    }
+    const prevEviction = this.pendingEvictions.get(entry.cacheKey);
+    const runEviction = async () => {
+      if (prevEviction) {
+        await prevEviction.catch(() => {});
+      }
 
-    await this.closeEntryHandle(entry);
+      // Abort and await all in-flight block fetches and pending disk writes before closing the handle / removing files
+      const flights = Array.from(entry.inFlight.values());
+      for (const flight of flights) {
+        flight.controller.abort();
+      }
+      if (flights.length > 0) {
+        await Promise.allSettled(flights.map((f) => f.promise));
+      }
+      if (entry.pendingDiskWrites.size > 0) {
+        await Promise.allSettled(Array.from(entry.pendingDiskWrites));
+      }
 
-    try {
-      fs.rmSync(entry.partPath, { force: true });
-    } catch {
-      // ignore
-    }
-    try {
-      fs.rmSync(entry.metaPath, { force: true });
-    } catch {
-      // ignore
-    }
+      await this.closeEntryHandle(entry);
+
+      const replacement = this.entries.get(entry.cacheKey);
+      if (
+        !replacement ||
+        (!replacement.handle &&
+          !replacement.handlePromise &&
+          replacement.downloadedBlocks === 0)
+      ) {
+        try {
+          fs.rmSync(entry.partPath, { force: true });
+        } catch {
+          // ignore
+        }
+        try {
+          fs.rmSync(entry.metaPath, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const evictionPromise = runEviction().finally(() => {
+      if (this.pendingEvictions.get(entry.cacheKey) === evictionPromise) {
+        this.pendingEvictions.delete(entry.cacheKey);
+      }
+    });
+    this.pendingEvictions.set(entry.cacheKey, evictionPromise);
+    await evictionPromise;
   }
 
   async ensureBlock(
@@ -541,23 +678,55 @@ export class SparseVideoCache {
     blockIndex: number,
     callerSignal?: AbortSignal
   ): Promise<Buffer> {
+    return this.ensureBlockInternal(desc, blockIndex, callerSignal, {
+      deferPersist: false,
+    });
+  }
+
+  private async ensureBlockInternal(
+    desc: SparseFileDescriptor,
+    blockIndex: number,
+    callerSignal?: AbortSignal,
+    opts?: {
+      deferPersist?: boolean;
+      onTransientRetry?: () => void;
+    }
+  ): Promise<Buffer> {
     if (this.closed) {
       throw new Error("SparseVideoCache is closed");
+    }
+    if (callerSignal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    const pendingEviction = this.pendingEvictions.get(desc.cacheKey);
+    if (pendingEviction) {
+      await pendingEviction.catch(() => {});
+      if (this.closed) {
+        throw new Error("SparseVideoCache is closed");
+      }
+      if (callerSignal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
     }
     const entry = this.getOrCreateEntry(desc);
     entry.lastAccessedAt = Date.now();
     if (blockIndex < 0 || blockIndex >= entry.totalBlocks) {
       throw new RangeError(`Invalid block index ${blockIndex}/${entry.totalBlocks}`);
     }
-    if (callerSignal?.aborted) {
-      throw new DOMException("Aborted", "AbortError");
-    }
 
     const expectedLen = this.blockLength(entry, blockIndex);
+    const deferPersist = Boolean(opts?.deferPersist);
 
     const ramHit = this.getHotRam(entry.cacheKey, blockIndex);
     if (ramHit && ramHit.length === expectedLen) {
-      return ramHit;
+      if (!deferPersist && !hasBit(entry.bitset, blockIndex) && entry.pendingDiskWrites.size > 0) {
+        await Promise.allSettled(Array.from(entry.pendingDiskWrites));
+      } else {
+        return ramHit;
+      }
+      if (hasBit(entry.bitset, blockIndex)) {
+        return ramHit;
+      }
     }
 
     if (hasBit(entry.bitset, blockIndex)) {
@@ -582,11 +751,39 @@ export class SparseVideoCache {
       const offset = blockIndex * SPARSE_BLOCK_SIZE;
       // MTProto upload.getFile requires limit to divide 1MB (e.g. 512KB); the server naturally truncates EOF block.
       const requestLimit = SPARSE_BLOCK_SIZE;
+      const flightObj: InFlightBlock = {
+        promise: null as unknown as Promise<Buffer>,
+        persistPromise: null,
+        controller,
+        waiters: 0,
+      };
+
       const promise = (async () => {
-        const raw = await desc.fetcher(blockIndex, offset, requestLimit, controller.signal);
-        const rawBuf = Buffer.isBuffer(raw)
-          ? raw
-          : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+        let rawBuf!: Buffer;
+        for (let attempt = 0; attempt <= MAX_TRANSIENT_BLOCK_RETRIES; attempt++) {
+          try {
+            const raw = await desc.fetcher(blockIndex, offset, requestLimit, controller.signal);
+            rawBuf = Buffer.isBuffer(raw)
+              ? raw
+              : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+            break;
+          } catch (err: unknown) {
+            if (controller.signal.aborted || entry.evicted || this.closed) {
+              throw err;
+            }
+            if (
+              attempt < MAX_TRANSIENT_BLOCK_RETRIES &&
+              isTransientTransportError(err)
+            ) {
+              opts?.onTransientRetry?.();
+              const baseDelay = TRANSIENT_RETRY_BASE_MS[attempt] ?? 120;
+              const jitterFactor = 0.85 + Math.random() * 0.3;
+              await sleepAbortable(Math.round(baseDelay * jitterFactor), controller.signal);
+              continue;
+            }
+            throw err;
+          }
+        }
 
         if (rawBuf.length < expectedLen) {
           throw new Error(
@@ -596,11 +793,16 @@ export class SparseVideoCache {
         const buf = rawBuf.length === expectedLen ? rawBuf : rawBuf.subarray(0, expectedLen);
 
         if (!entry.evicted && !this.closed) {
+          this.putHotRam(entry.cacheKey, blockIndex, buf);
+        }
+
+        const persistToDisk = async () => {
+          if (entry.evicted || this.closed) return;
           const fh = await this.ensureHandle(entry);
           let totalWritten = 0;
           while (totalWritten < buf.length) {
             if (entry.evicted || this.closed) {
-              return buf;
+              return;
             }
             const writeRes = await fh.write(
               buf,
@@ -624,11 +826,25 @@ export class SparseVideoCache {
             this.putHotRam(entry.cacheKey, blockIndex, buf);
             void this.maybeEvictIfOverQuota(entry.cacheKey);
           }
+        };
+
+        if (deferPersist) {
+          const persistPromise = persistToDisk().catch(() => {
+            // Disk write failed: keep bitset unset so future disk reads re-fetch safely
+          });
+          flightObj.persistPromise = persistPromise;
+          entry.pendingDiskWrites.add(persistPromise);
+          void persistPromise.finally(() => {
+            entry.pendingDiskWrites.delete(persistPromise);
+          });
+        } else {
+          await persistToDisk();
         }
         return buf;
       })();
 
-      flight = { promise, controller, waiters: 0 };
+      flightObj.promise = promise;
+      flight = flightObj;
       entry.inFlight.set(blockIndex, flight);
       promise
         .finally(() => {
@@ -642,43 +858,49 @@ export class SparseVideoCache {
     }
 
     flight.waiters++;
+    let buf: Buffer;
     if (!callerSignal) {
       try {
-        return await flight.promise;
+        buf = await flight.promise;
       } finally {
         flight.waiters = Math.max(0, flight.waiters - 1);
       }
+    } else {
+      buf = await new Promise<Buffer>((resolve, reject) => {
+        let settled = false;
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          flight!.waiters = Math.max(0, flight!.waiters - 1);
+          if (flight!.waiters === 0) {
+            flight!.controller.abort();
+          }
+          reject(new DOMException("Aborted", "AbortError"));
+        };
+        callerSignal.addEventListener("abort", onAbort, { once: true });
+        flight!.promise.then(
+          (resolvedBuf) => {
+            if (settled) return;
+            settled = true;
+            callerSignal.removeEventListener("abort", onAbort);
+            flight!.waiters = Math.max(0, flight!.waiters - 1);
+            resolve(resolvedBuf);
+          },
+          (err) => {
+            if (settled) return;
+            settled = true;
+            callerSignal.removeEventListener("abort", onAbort);
+            flight!.waiters = Math.max(0, flight!.waiters - 1);
+            reject(err);
+          }
+        );
+      });
     }
 
-    return await new Promise<Buffer>((resolve, reject) => {
-      let settled = false;
-      const onAbort = () => {
-        if (settled) return;
-        settled = true;
-        flight!.waiters = Math.max(0, flight!.waiters - 1);
-        if (flight!.waiters === 0) {
-          flight!.controller.abort();
-        }
-        reject(new DOMException("Aborted", "AbortError"));
-      };
-      callerSignal.addEventListener("abort", onAbort, { once: true });
-      flight!.promise.then(
-        (buf) => {
-          if (settled) return;
-          settled = true;
-          callerSignal.removeEventListener("abort", onAbort);
-          flight!.waiters = Math.max(0, flight!.waiters - 1);
-          resolve(buf);
-        },
-        (err) => {
-          if (settled) return;
-          settled = true;
-          callerSignal.removeEventListener("abort", onAbort);
-          flight!.waiters = Math.max(0, flight!.waiters - 1);
-          reject(err);
-        }
-      );
-    });
+    if (!deferPersist && flight.persistPromise) {
+      await flight.persistPromise;
+    }
+    return buf;
   }
 
   /**
@@ -687,6 +909,11 @@ export class SparseVideoCache {
    */
   async prewarmHeadAndTail(desc: SparseFileDescriptor): Promise<void> {
     if (this.closed) return;
+    const pendingEviction = this.pendingEvictions.get(desc.cacheKey);
+    if (pendingEviction) {
+      await pendingEviction.catch(() => {});
+      if (this.closed) return;
+    }
     const entry = this.getOrCreateEntry(desc);
     const targets = new Set<number>();
     for (let i = 0; i < Math.min(HEAD_PREWARM_BLOCKS, entry.totalBlocks); i++) {
@@ -705,7 +932,8 @@ export class SparseVideoCache {
 
   /**
    * Opens a backpressure-aware Node Readable stream for byte range `[start, end]`
-   * backed by an 8-worker +32MB sliding read-ahead window and preemptive abort on close.
+   * backed by an adaptive ramp-up sliding read-ahead window, AIMD congestion backoff,
+   * deferred disk persistence, coalesced disk reads, and preemptive abort on close.
    */
   openRangeStream(
     desc: SparseFileDescriptor,
@@ -713,29 +941,31 @@ export class SparseVideoCache {
     end: number,
     externalSignal?: AbortSignal
   ): Readable {
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      start > end
+    ) {
+      throw new RangeError(`Invalid byte range [${start}, ${end}]`);
+    }
+
+    if (externalSignal?.aborted) {
+      const abortedStream = new Readable({
+        read() {},
+      });
+      abortedStream.destroy(new DOMException("Aborted", "AbortError"));
+      return abortedStream;
+    }
+
     const entry = this.getOrCreateEntry(desc);
     const firstBlock = Math.floor(start / SPARSE_BLOCK_SIZE);
     const lastBlock = Math.floor(end / SPARSE_BLOCK_SIZE);
-
-    // If probing the start of a fresh file (e.g. AVPlayer bytes=0-1 or initial stream),
-    // fire head+tail moov dual-prefetch asynchronously in parallel!
-    if (
-      start < HEAD_PREWARM_BLOCKS * SPARSE_BLOCK_SIZE &&
-      entry.totalBlocks > HEAD_PREWARM_BLOCKS &&
-      !hasBit(entry.bitset, entry.totalBlocks - 1)
-    ) {
-      void this.prewarmHeadAndTail(desc);
-    }
+    const requestedBytes = Math.max(0, end - start + 1);
+    const requestedBlocks = Math.max(1, lastBlock - firstBlock + 1);
+    const isTinyRange = requestedBytes <= SPARSE_BLOCK_SIZE;
 
     const streamController = new AbortController();
-    const onExternalAbort = () => streamController.abort();
-    if (externalSignal) {
-      if (externalSignal.aborted) {
-        streamController.abort();
-      } else {
-        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
-      }
-    }
 
     entry.activeReaders++;
     this.activeStreamsCount++;
@@ -743,15 +973,93 @@ export class SparseVideoCache {
 
     const activePrefetches = new Set<number>();
     const failedPrefetchBlocks = new Set<number>();
-    let consecutivePrefetchFailures = 0;
+    let consecutiveTransientFailures = 0;
     let prefetchHalted = false;
     let currentReadBlock = firstBlock;
+    let consumedBlocks = 0;
     let pumping = false;
     let finished = false;
+    let tailPrewarmTriggered = false;
+    let backoffTimer: NodeJS.Timeout | null = null;
+    let backoffUntilMs = 0;
+
+    // Adaptive ramp-up window & AIMD concurrency state
+    let effectiveReadahead = isTinyRange
+      ? Math.min(this.readaheadBlocks, requestedBlocks)
+      : Math.min(this.readaheadBlocks, 4);
+    let targetMaxWorkers = isTinyRange
+      ? Math.min(this.streamWorkers, requestedBlocks)
+      : Math.min(this.streamWorkers, 4);
+    let effectiveWorkers = targetMaxWorkers;
+    let inAimdBackoff = false;
+
+    const onTransientSignal = () => {
+      if (isTinyRange) return;
+      inAimdBackoff = true;
+      effectiveWorkers = Math.max(2, Math.floor(effectiveWorkers / 2));
+    };
+
+    const recordSuccessForAimd = (blocks = 1) => {
+      consecutiveTransientFailures = 0;
+      if (!inAimdBackoff) return;
+      effectiveWorkers = Math.min(targetMaxWorkers, effectiveWorkers + blocks);
+      if (effectiveWorkers >= targetMaxWorkers) {
+        inAimdBackoff = false;
+      }
+    };
+
+    const updateRampUpOnConsume = (blocksCount: number) => {
+      consumedBlocks += blocksCount;
+      if (!isTinyRange) {
+        if (consumedBlocks >= 24) {
+          effectiveReadahead = this.readaheadBlocks;
+          targetMaxWorkers = this.streamWorkers;
+        } else if (consumedBlocks >= 16) {
+          effectiveReadahead = Math.min(this.readaheadBlocks, 32);
+          targetMaxWorkers = this.streamWorkers;
+        } else if (consumedBlocks >= 8) {
+          effectiveReadahead = Math.min(this.readaheadBlocks, 16);
+          targetMaxWorkers = this.streamWorkers;
+        } else if (consumedBlocks >= 4) {
+          effectiveReadahead = Math.min(this.readaheadBlocks, 8);
+          targetMaxWorkers = Math.min(this.streamWorkers, 6);
+        }
+
+        if (!inAimdBackoff) {
+          effectiveWorkers = targetMaxWorkers;
+        }
+      }
+
+      if (
+        !tailPrewarmTriggered &&
+        !isTinyRange &&
+        consumedBlocks >= 4 &&
+        start < HEAD_PREWARM_BLOCKS * SPARSE_BLOCK_SIZE &&
+        entry.totalBlocks > HEAD_PREWARM_BLOCKS &&
+        !hasBit(entry.bitset, entry.totalBlocks - 1)
+      ) {
+        tailPrewarmTriggered = true;
+        void this.prewarmHeadAndTail(desc);
+      }
+    };
+
+    let stream!: Readable;
+    const onExternalAbort = () => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      if (stream && !stream.destroyed) {
+        stream.destroy(new DOMException("Aborted", "AbortError"));
+      }
+    };
 
     const cleanup = () => {
       if (cleanedUp) return;
       cleanedUp = true;
+      if (backoffTimer) {
+        clearTimeout(backoffTimer);
+        backoffTimer = null;
+      }
       streamController.abort();
       if (externalSignal) {
         externalSignal.removeEventListener("abort", onExternalAbort);
@@ -762,13 +1070,23 @@ export class SparseVideoCache {
     };
 
     const refillSlidingWindow = () => {
-      if (streamController.signal.aborted || finished || prefetchHalted || entry.evicted || this.closed) {
+      if (
+        streamController.signal.aborted ||
+        finished ||
+        prefetchHalted ||
+        entry.evicted ||
+        this.closed
+      ) {
         return;
       }
-      const windowEnd = Math.min(lastBlock, currentReadBlock + this.readaheadBlocks - 1);
+      if (Date.now() < backoffUntilMs) {
+        return;
+      }
+
+      const windowEnd = Math.min(lastBlock, currentReadBlock + effectiveReadahead - 1);
       for (
         let b = currentReadBlock;
-        b <= windowEnd && activePrefetches.size < this.streamWorkers;
+        b <= windowEnd && activePrefetches.size < effectiveWorkers;
         b++
       ) {
         if (activePrefetches.has(b) || failedPrefetchBlocks.has(b)) continue;
@@ -776,54 +1094,227 @@ export class SparseVideoCache {
           continue;
         }
         activePrefetches.add(b);
-        this.ensureBlock(desc, b, streamController.signal).then(
+        this.ensureBlockInternal(desc, b, streamController.signal, {
+          deferPersist: true,
+          onTransientRetry: onTransientSignal,
+        }).then(
           () => {
             activePrefetches.delete(b);
-            consecutivePrefetchFailures = 0;
+            recordSuccessForAimd(1);
             if (!streamController.signal.aborted && !finished && !prefetchHalted) {
               queueMicrotask(refillSlidingWindow);
             }
           },
           (err: unknown) => {
             activePrefetches.delete(b);
-            failedPrefetchBlocks.add(b);
-            consecutivePrefetchFailures += 1;
-            const statusCode = (err as { statusCode?: number } | null)?.statusCode;
-            if (
-              statusCode === 401 ||
-              statusCode === 403 ||
-              statusCode === 404 ||
-              consecutivePrefetchFailures >= MAX_CONSECUTIVE_PREFETCH_FAILURES
-            ) {
-              prefetchHalted = true;
+            if (streamController.signal.aborted || finished || entry.evicted || this.closed) {
+              return;
             }
-            // Do NOT recursively re-prefetch failed blocks; pump() handles currentReadBlock explicitly.
+            if (isTransientTransportError(err)) {
+              consecutiveTransientFailures += 1;
+              if (consecutiveTransientFailures >= MAX_CIRCUIT_BREAKER_PREFETCH_FAILURES) {
+                failedPrefetchBlocks.add(b);
+                prefetchHalted = true;
+                return;
+              }
+              onTransientSignal();
+              const delayMs = Math.min(400, 80 * consecutiveTransientFailures);
+              backoffUntilMs = Date.now() + delayMs;
+              if (!backoffTimer) {
+                backoffTimer = setTimeout(() => {
+                  backoffTimer = null;
+                  if (!streamController.signal.aborted && !finished && !prefetchHalted) {
+                    refillSlidingWindow();
+                  }
+                }, delayMs);
+              }
+              return;
+            }
+            // Non-recoverable or non-transient error (e.g. 401/403/404, Short read, FILE_MIGRATE): halt immediately
+            failedPrefetchBlocks.add(b);
+            prefetchHalted = true;
           }
         );
       }
     };
 
-    const stream = new Readable({
+    stream = new Readable({
       highWaterMark: 2 * 1024 * 1024,
       read() {
         refillSlidingWindow();
         void pump();
       },
       destroy(err, cb) {
+        finished = true;
         cleanup();
         cb(err);
       },
     });
 
+    if (externalSignal) {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+
+    const terminateIfInterrupted = () => {
+      if (finished) return;
+      finished = true;
+      const err = this.closed
+        ? new Error("SparseVideoCache is closed")
+        : entry.evicted
+          ? new Error("Sparse cache entry evicted")
+          : new DOMException("Aborted", "AbortError");
+      cleanup();
+      if (!stream.destroyed) {
+        stream.destroy(err);
+      }
+    };
+
     const pump = async () => {
-      if (pumping || finished || streamController.signal.aborted) return;
+      if (pumping || finished) return;
+      if (streamController.signal.aborted || entry.evicted || this.closed) {
+        terminateIfInterrupted();
+        return;
+      }
       pumping = true;
+      let pausedByBackpressure = false;
       try {
-        while (currentReadBlock <= lastBlock && !streamController.signal.aborted) {
+        while (
+          currentReadBlock <= lastBlock &&
+          !finished &&
+          !streamController.signal.aborted &&
+          !entry.evicted &&
+          !this.closed
+        ) {
           refillSlidingWindow();
           const blockIdx = currentReadBlock;
-          const blockBuf = await this.ensureBlock(desc, blockIdx, streamController.signal);
-          if (streamController.signal.aborted) break;
+          const expectedLen = this.blockLength(entry, blockIdx);
+          const ramHit = this.getHotRam(entry.cacheKey, blockIdx);
+
+          if (ramHit && ramHit.length === expectedLen) {
+            const blockByteStart = blockIdx * SPARSE_BLOCK_SIZE;
+            const sliceStart = blockIdx === firstBlock ? start - blockByteStart : 0;
+            const sliceEnd =
+              blockIdx === lastBlock
+                ? Math.min(ramHit.length, end - blockByteStart + 1)
+                : ramHit.length;
+            const chunk =
+              sliceStart === 0 && sliceEnd === ramHit.length
+                ? ramHit
+                : ramHit.subarray(sliceStart, sliceEnd);
+
+            currentReadBlock++;
+            recordSuccessForAimd(1);
+            updateRampUpOnConsume(1);
+
+            const canContinue = stream.push(chunk);
+            if (currentReadBlock > lastBlock) {
+              finished = true;
+              stream.push(null);
+              cleanup();
+              break;
+            }
+            if (!canContinue) {
+              pausedByBackpressure = true;
+              break;
+            }
+            refillSlidingWindow();
+            continue;
+          }
+
+          // Coalesce up to 4 consecutive disk-hit blocks (2 MB) into a single fh.read syscall
+          if (hasBit(entry.bitset, blockIdx)) {
+            const maxCoalesce = Math.min(
+              MAX_COALESCED_DISK_READ_BLOCKS,
+              lastBlock - blockIdx + 1
+            );
+            let coalesceCount = 0;
+            let totalCoalesceBytes = 0;
+            for (let k = 0; k < maxCoalesce; k++) {
+              const b = blockIdx + k;
+              if (!hasBit(entry.bitset, b) || this.hotRam.has(`${entry.cacheKey}:${b}`)) {
+                break;
+              }
+              coalesceCount++;
+              totalCoalesceBytes += this.blockLength(entry, b);
+            }
+
+            if (coalesceCount >= 1 && totalCoalesceBytes > 0) {
+              let coalescedOk = false;
+              try {
+                const fh = await this.ensureHandle(entry);
+                if (streamController.signal.aborted || entry.evicted || this.closed) break;
+                const coalescedBuf = Buffer.allocUnsafe(totalCoalesceBytes);
+                const rangeStartOffset = blockIdx * SPARSE_BLOCK_SIZE;
+                let totalRead = 0;
+                while (totalRead < totalCoalesceBytes) {
+                  if (streamController.signal.aborted || entry.evicted || this.closed) break;
+                  const { bytesRead } = await fh.read(
+                    coalescedBuf,
+                    totalRead,
+                    totalCoalesceBytes - totalRead,
+                    rangeStartOffset + totalRead
+                  );
+                  if (bytesRead <= 0) break;
+                  totalRead += bytesRead;
+                }
+                if (streamController.signal.aborted || entry.evicted || this.closed) break;
+
+                if (totalRead === totalCoalesceBytes) {
+                  coalescedOk = true;
+                  let viewOff = 0;
+                  for (let k = 0; k < coalesceCount; k++) {
+                    const b = blockIdx + k;
+                    const bLen = this.blockLength(entry, b);
+                    this.putHotRam(
+                      entry.cacheKey,
+                      b,
+                      coalescedBuf.subarray(viewOff, viewOff + bLen)
+                    );
+                    viewOff += bLen;
+                  }
+
+                  const sliceStart = blockIdx === firstBlock ? start - rangeStartOffset : 0;
+                  const endBlockIdx = blockIdx + coalesceCount - 1;
+                  const sliceEnd =
+                    endBlockIdx === lastBlock
+                      ? Math.min(totalCoalesceBytes, end - rangeStartOffset + 1)
+                      : totalCoalesceBytes;
+                  const chunk =
+                    sliceStart === 0 && sliceEnd === totalCoalesceBytes
+                      ? coalescedBuf
+                      : coalescedBuf.subarray(sliceStart, sliceEnd);
+
+                  currentReadBlock += coalesceCount;
+                  recordSuccessForAimd(coalesceCount);
+                  updateRampUpOnConsume(coalesceCount);
+
+                  const canContinue = stream.push(chunk);
+                  if (currentReadBlock > lastBlock) {
+                    finished = true;
+                    stream.push(null);
+                    cleanup();
+                    break;
+                  }
+                  if (!canContinue) {
+                    pausedByBackpressure = true;
+                    break;
+                  }
+                  refillSlidingWindow();
+                }
+              } catch {
+                if (streamController.signal.aborted || entry.evicted || this.closed) break;
+              }
+              if (coalescedOk) {
+                continue;
+              }
+            }
+          }
+
+          const blockBuf = await this.ensureBlockInternal(desc, blockIdx, streamController.signal, {
+            deferPersist: true,
+            onTransientRetry: onTransientSignal,
+          });
+          if (streamController.signal.aborted || entry.evicted || this.closed) break;
 
           const blockByteStart = blockIdx * SPARSE_BLOCK_SIZE;
           const sliceStart = blockIdx === firstBlock ? start - blockByteStart : 0;
@@ -838,7 +1329,8 @@ export class SparseVideoCache {
               : blockBuf.subarray(sliceStart, sliceEnd);
 
           currentReadBlock++;
-          refillSlidingWindow();
+          recordSuccessForAimd(1);
+          updateRampUpOnConsume(1);
 
           const canContinue = stream.push(chunk);
           if (currentReadBlock > lastBlock) {
@@ -848,14 +1340,22 @@ export class SparseVideoCache {
             break;
           }
           if (!canContinue) {
+            pausedByBackpressure = true;
             break;
           }
+          refillSlidingWindow();
+        }
+
+        if (!finished && !pausedByBackpressure && currentReadBlock <= lastBlock) {
+          terminateIfInterrupted();
         }
       } catch (err) {
-        if (!streamController.signal.aborted) {
+        if (!finished) {
           finished = true;
           cleanup();
-          stream.destroy(err instanceof Error ? err : new Error(String(err)));
+          if (!stream.destroyed) {
+            stream.destroy(err instanceof Error ? err : new Error(String(err)));
+          }
         }
       } finally {
         pumping = false;
@@ -900,8 +1400,14 @@ export class SparseVideoCache {
       if (flights.length > 0) {
         await Promise.allSettled(flights.map((f) => f.promise));
       }
+      if (entry.pendingDiskWrites.size > 0) {
+        await Promise.allSettled(Array.from(entry.pendingDiskWrites));
+      }
       this.flushMetaSync(entry);
       await this.closeEntryHandle(entry);
+    }
+    if (this.pendingEvictions.size > 0) {
+      await Promise.allSettled(Array.from(this.pendingEvictions.values()));
     }
   }
 }

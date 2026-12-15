@@ -22,13 +22,14 @@ private final class ParkVoiceRedirectGuardDelegate: NSObject, URLSessionTaskDele
 }
 
 private struct ParkRemoteCommandRegistration: @unchecked Sendable {
+    let kind: String
     let command: MPRemoteCommand
     let token: Any
 }
 
 @MainActor
 @Observable
-private final class ParkVoiceAudioEngine {
+final class ParkVoiceAudioEngine {
     var isPlaying = false
     var isBuffering = false
     var currentSeconds: Double = 0
@@ -38,12 +39,26 @@ private final class ParkVoiceAudioEngine {
     var activeCueId: Int?
     var errorMessage: String?
 
+    private(set) var seekStabilizer = RelaySeekStabilizer()
+
     private let player = AVPlayer()
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
     private var playlist: [ParkVoiceNode] = []
     private var onNextTrackCallback: ((ParkVoiceNode) -> Void)?
+    private var currentWorkTitle: String = ""
+    private var currentTrackTitle: String = ""
     @ObservationIgnored private let remoteCommandRegistrations = OSAllocatedUnfairLock(initialState: [ParkRemoteCommandRegistration]())
+
+    var isRemoteChangePlaybackPositionRegistered: Bool {
+        remoteCommandRegistrations.withLock { regs in
+            regs.contains(where: { $0.kind == "changePlaybackPosition" })
+        }
+    }
+
+    var registeredRemoteCommandCount: Int {
+        remoteCommandRegistrations.withLock { $0.count }
+    }
 
     init() {
         configureAudioSessionAndRemoteCommands()
@@ -75,6 +90,7 @@ private final class ParkVoiceAudioEngine {
         center.pauseCommand.isEnabled = true
         center.nextTrackCommand.isEnabled = true
         center.previousTrackCommand.isEnabled = true
+        center.changePlaybackPositionCommand.isEnabled = true
 
         let playToken = center.playCommand.addTarget { [weak self] _ in
             Task { @MainActor in self?.resume() }
@@ -92,12 +108,23 @@ private final class ParkVoiceAudioEngine {
             Task { @MainActor in self?.skipTrack(delta: -1) }
             return .success
         }
+        let scrubToken = center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let positionEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            let targetPosition = positionEvent.positionTime
+            Task { @MainActor in
+                self?.handleRemotePlaybackPositionChange(targetPosition)
+            }
+            return .success
+        }
 
         let registrations = [
-            ParkRemoteCommandRegistration(command: center.playCommand, token: playToken),
-            ParkRemoteCommandRegistration(command: center.pauseCommand, token: pauseToken),
-            ParkRemoteCommandRegistration(command: center.nextTrackCommand, token: nextToken),
-            ParkRemoteCommandRegistration(command: center.previousTrackCommand, token: prevToken),
+            ParkRemoteCommandRegistration(kind: "play", command: center.playCommand, token: playToken),
+            ParkRemoteCommandRegistration(kind: "pause", command: center.pauseCommand, token: pauseToken),
+            ParkRemoteCommandRegistration(kind: "next", command: center.nextTrackCommand, token: nextToken),
+            ParkRemoteCommandRegistration(kind: "previous", command: center.previousTrackCommand, token: prevToken),
+            ParkRemoteCommandRegistration(kind: "changePlaybackPosition", command: center.changePlaybackPositionCommand, token: scrubToken),
         ]
         remoteCommandRegistrations.withLock { $0 = registrations }
     }
@@ -113,6 +140,15 @@ private final class ParkVoiceAudioEngine {
         }
     }
 
+    static func matchingCue(in cues: [ParkSubtitleCue], at seconds: Double) -> ParkSubtitleCue? {
+        let safe = seconds.isFinite ? max(0, seconds) : 0
+        return cues.last(where: { safe >= $0.startTime && safe <= $0.endTime + 0.5 })
+    }
+
+    func subtitleText(at seconds: Double) -> String? {
+        Self.matchingCue(in: cues, at: seconds)?.text
+    }
+
     func play(
         track: ParkVoiceNode,
         streamURL: URL,
@@ -123,11 +159,16 @@ private final class ParkVoiceAudioEngine {
         onSwitchTrack: @escaping (ParkVoiceNode) -> Void
     ) {
         cleanup()
+        seekStabilizer.reset()
         configureAudioSessionAndRemoteCommands()
         currentTrack = track
+        currentWorkTitle = workTitle
+        currentTrackTitle = track.name
         playlist = siblings.filter(\.isPlayable)
         cues = subtitleCues
         activeCueId = nil
+        currentSeconds = 0
+        durationSeconds = 0
         errorMessage = nil
         isBuffering = true
         onNextTrackCallback = onSwitchTrack
@@ -148,11 +189,7 @@ private final class ParkVoiceAudioEngine {
                 let cur = time.seconds.isFinite ? max(0, time.seconds) : 0
                 let durRaw = self.player.currentItem?.duration.seconds ?? 0
                 let dur = (durRaw.isFinite && durRaw > 0) ? durRaw : 0
-                self.currentSeconds = cur
-                self.durationSeconds = dur
-                self.isBuffering = (self.player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
-                self.activeCueId = self.cues.last(where: { cur >= $0.startTime && cur <= $0.endTime + 0.5 })?.id
-                self.refreshNowPlayingElapsed(workTitle: workTitle, trackTitle: track.name)
+                self.processTimeUpdate(seconds: cur, duration: dur)
             }
         }
 
@@ -170,16 +207,67 @@ private final class ParkVoiceAudioEngine {
     func resume() {
         player.play()
         isPlaying = true
+        refreshNowPlayingElapsedIfActive()
     }
 
     func pause() {
         player.pause()
         isPlaying = false
+        refreshNowPlayingElapsedIfActive()
+    }
+
+    func beginScrub() {
+        seekStabilizer.beginScrub()
+    }
+
+    func endScrubWithoutSeek() {
+        seekStabilizer.endScrubWithoutSeek()
     }
 
     func seek(to seconds: Double) {
-        player.seek(to: CMTime(seconds: max(0, seconds), preferredTimescale: 600))
-        currentSeconds = max(0, seconds)
+        let raw = (seconds.isFinite && seconds > 0) ? seconds : 0
+        let clamped = durationSeconds > 0 ? min(raw, durationSeconds) : raw
+        let token = seekStabilizer.commitSeek(target: clamped)
+        currentSeconds = clamped
+        activeCueId = Self.matchingCue(in: cues, at: clamped)?.id
+        refreshNowPlayingElapsedIfActive()
+
+        player.currentItem?.cancelPendingSeeks()
+        let targetTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        player.seek(to: targetTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor in
+                guard let self else { return }
+                self.seekStabilizer.markSeekCompletion(token: token, finished: finished)
+            }
+        }
+    }
+
+    func handleRemotePlaybackPositionChange(_ positionTime: TimeInterval) {
+        guard positionTime.isFinite else { return }
+        seek(to: max(0, positionTime))
+    }
+
+    @discardableResult
+    func processTimeUpdate(
+        seconds cur: Double,
+        duration dur: Double,
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate
+    ) -> Bool {
+        let safeDur = (dur.isFinite && dur > 0) ? dur : 0
+        if safeDur > 0 {
+            durationSeconds = safeDur
+        }
+        isBuffering = (player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
+
+        let safeCur = (cur.isFinite && cur > 0) ? cur : 0
+        guard seekStabilizer.shouldAcceptTimeUpdate(safeCur, now: now) else {
+            return false
+        }
+
+        currentSeconds = safeCur
+        activeCueId = Self.matchingCue(in: cues, at: safeCur)?.id
+        refreshNowPlayingElapsedIfActive()
+        return true
     }
 
     func skipTrack(delta: Int) {
@@ -194,8 +282,11 @@ private final class ParkVoiceAudioEngine {
         player.pause()
         isPlaying = false
         cleanup()
+        seekStabilizer.reset()
         teardownRemoteCommands()
         onNextTrackCallback = nil
+        currentWorkTitle = ""
+        currentTrackTitle = ""
         player.replaceCurrentItem(with: nil)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
@@ -217,6 +308,11 @@ private final class ParkVoiceAudioEngine {
             MPMediaItemPropertyAlbumTitle: workTitle,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
+    }
+
+    private func refreshNowPlayingElapsedIfActive() {
+        guard !currentTrackTitle.isEmpty || !currentWorkTitle.isEmpty else { return }
+        refreshNowPlayingElapsed(workTitle: currentWorkTitle, trackTitle: currentTrackTitle)
     }
 
     private func refreshNowPlayingElapsed(workTitle: String, trackTitle: String) {
@@ -263,6 +359,7 @@ struct ParkVoicePlayerView: View {
             VStack(spacing: 0) {
                 if engine.currentTrack != nil {
                     activePlayerHeader
+                        .zIndex(2)
                     Divider().overlay(Palette.hairline)
                 }
 
@@ -473,12 +570,14 @@ struct ParkVoicePlayerView: View {
                 }
             }
             .onDisappear {
+                isScrubbing = false
                 audioLoadTask?.cancel()
                 audioLoadTask = nil
                 engine.stopAll()
                 parkStore.flushPendingLibrarySaves()
             }
         }
+        .interactiveDismissDisabled(isScrubbing)
     }
 
     private var activePlayerHeader: some View {
@@ -520,25 +619,36 @@ struct ParkVoicePlayerView: View {
 
             // Progress bar + separated time labels (never squeezed against transport controls)
             VStack(spacing: 4) {
-                if engine.durationSeconds > 0 {
-                    Slider(
-                        value: Binding(
-                            get: { displaySeconds },
-                            set: { newValue in
-                                isScrubbing = true
-                                scrubSeconds = newValue
-                            }
-                        ),
-                        in: 0...max(1, engine.durationSeconds),
-                        onEditingChanged: { editing in
-                            if !editing {
-                                engine.seek(to: scrubSeconds)
-                                isScrubbing = false
-                            }
+                RelayMediaScrubBar(
+                    currentTime: engine.currentSeconds,
+                    duration: engine.durationSeconds,
+                    bufferedTime: nil,
+                    tintColor: ParkTheme.tint,
+                    videoAsset: nil,
+                    enableFramePreview: false,
+                    fallbackPoster: nil,
+                    subtitlePreviewProvider: { previewSeconds in
+                        engine.subtitleText(at: previewSeconds)
+                    },
+                    onScrubStateChanged: { active in
+                        if active {
+                            isScrubbing = true
+                            scrubSeconds = engine.currentSeconds
+                            engine.beginScrub()
+                        } else {
+                            isScrubbing = false
+                            engine.endScrubWithoutSeek()
                         }
-                    )
-                    .tint(ParkTheme.tint)
-                }
+                    },
+                    onScrubPositionChanged: { previewSec in
+                        scrubSeconds = previewSec
+                    },
+                    onSeekCommitted: { committedSec in
+                        isScrubbing = false
+                        scrubSeconds = committedSec
+                        engine.seek(to: committedSec)
+                    }
+                )
 
                 HStack {
                     Text(ParkWorkItem.formatDuration(Int(displaySeconds)))

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -18,6 +20,7 @@ import {
   convertSmallWebmToMp4,
   disposeActiveFfmpegProcesses,
   getActiveFfmpegCount,
+  resolveFfmpegPath,
   spawnLiveFmp4Remux,
 } from "../src/tg/remux.js";
 import {
@@ -1193,6 +1196,835 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
     } finally {
       await app.close();
       await sparse.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("SparseVideoCache adaptive ramp-up keeps probe/early reads narrow and scales window on sequential consume", async () => {
+    const tmpDir = makeTempDir("relay-tg-ramp-");
+    try {
+      const totalBlocks = 32;
+      const fileSize = totalBlocks * SPARSE_BLOCK_SIZE;
+      const fullSource = Buffer.allocUnsafe(fileSize);
+      for (let i = 0; i < fileSize; i++) {
+        fullSource[i] = (i * 19 + 3) & 0xff;
+      }
+
+      // 1. Tiny probe (bytes=0-1023) only fetches block 0 (never prewarms tail or fills readahead)
+      {
+        const cache = new SparseVideoCache({
+          cacheDir: path.join(tmpDir, "tiny"),
+          readaheadBlocks: 32,
+          streamWorkers: 8,
+        });
+        const fetched = new Set<number>();
+        const desc: SparseFileDescriptor = {
+          cacheKey: "doc_ramp_tiny",
+          fileSize,
+          mimeType: "video/mp4",
+          fileName: "ramp.mp4",
+          fetcher: async (idx, offset, limit) => {
+            fetched.add(idx);
+            return fullSource.subarray(offset, Math.min(fileSize, offset + limit));
+          },
+        };
+        const probeStream = cache.openRangeStream(desc, 0, 1023);
+        const bytes = await readAllStream(probeStream);
+        assert.deepEqual(bytes, fullSource.subarray(0, 1024));
+        assert.deepEqual(Array.from(fetched), [0]);
+        await cache.close();
+      }
+
+      // 2. Large stream aborted after consuming 1 block stays bounded to initial ramp-up window (<= 4 workers)
+      {
+        const cache = new SparseVideoCache({
+          cacheDir: path.join(tmpDir, "early_abort"),
+          readaheadBlocks: 32,
+          streamWorkers: 8,
+        });
+        const fetched = new Set<number>();
+        let activeFetches = 0;
+        let peakActive = 0;
+        const desc: SparseFileDescriptor = {
+          cacheKey: "doc_ramp_abort",
+          fileSize,
+          mimeType: "video/mp4",
+          fileName: "ramp.mp4",
+          fetcher: async (idx, offset, limit, signal) => {
+            fetched.add(idx);
+            activeFetches += 1;
+            peakActive = Math.max(peakActive, activeFetches);
+            try {
+              await new Promise<void>((resolve, reject) => {
+                const timer = setTimeout(resolve, 25);
+                signal.addEventListener(
+                  "abort",
+                  () => {
+                    clearTimeout(timer);
+                    reject(new DOMException("Aborted", "AbortError"));
+                  },
+                  { once: true }
+                );
+              });
+              return fullSource.subarray(offset, Math.min(fileSize, offset + limit));
+            } finally {
+              activeFetches -= 1;
+            }
+          },
+        };
+
+        const stream = cache.openRangeStream(desc, 0, fileSize - 1);
+        let received = 0;
+        for await (const chunk of stream) {
+          received += (chunk as Buffer).length;
+          if (received >= SPARSE_BLOCK_SIZE) {
+            stream.destroy();
+            break;
+          }
+        }
+        assert.ok(peakActive <= 4, `expected initial ramp-up workers <= 4, got ${peakActive}`);
+        assert.ok(fetched.size <= 6, `expected early abort not to overfetch 32 blocks, got ${fetched.size}`);
+        await cache.close();
+      }
+
+      // 3. Full sequential consumption ramps concurrency up beyond initial 4 workers to full streamWorkers (8)
+      {
+        const cache = new SparseVideoCache({
+          cacheDir: path.join(tmpDir, "full"),
+          readaheadBlocks: 32,
+          streamWorkers: 8,
+        });
+        let activeEarly = 0;
+        let peakEarly = 0;
+        let activeLate = 0;
+        let peakLate = 0;
+        const desc: SparseFileDescriptor = {
+          cacheKey: "doc_ramp_full",
+          fileSize,
+          mimeType: "video/mp4",
+          fileName: "ramp_full.mp4",
+          fetcher: async (idx, offset, limit, signal) => {
+            const isEarly = idx < 4;
+            const isLate = idx >= 16 && idx < totalBlocks - 3;
+            if (isEarly) {
+              activeEarly += 1;
+              peakEarly = Math.max(peakEarly, activeEarly);
+            }
+            if (isLate) {
+              activeLate += 1;
+              peakLate = Math.max(peakLate, activeLate);
+            }
+            try {
+              await new Promise<void>((resolve, reject) => {
+                const timer = setTimeout(resolve, 20);
+                signal.addEventListener(
+                  "abort",
+                  () => {
+                    clearTimeout(timer);
+                    reject(new DOMException("Aborted", "AbortError"));
+                  },
+                  { once: true }
+                );
+              });
+              return fullSource.subarray(offset, Math.min(fileSize, offset + limit));
+            } finally {
+              if (isEarly) activeEarly -= 1;
+              if (isLate) activeLate -= 1;
+            }
+          },
+        };
+
+        const stream = cache.openRangeStream(desc, 0, fileSize - 1);
+        const streamed = await readAllStream(stream);
+        assert.deepEqual(streamed, fullSource);
+        assert.ok(peakEarly <= 4, `expected initial concurrency <= 4, got ${peakEarly}`);
+        assert.ok(peakLate >= 5, `expected ramped-up concurrency >= 5, got ${peakLate}`);
+        await cache.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("SparseVideoCache retries strict transient transport errors with AIMD recovery while never retrying non-transient errors", async () => {
+    const tmpDir = makeTempDir("relay-tg-transient-");
+    try {
+      // Part A: Transient errors (ETIMEDOUT, ECONNRESET, 503) recover cleanly on stream & restore concurrency
+      {
+        const cache = new SparseVideoCache({
+          cacheDir: path.join(tmpDir, "recover"),
+          readaheadBlocks: 16,
+          streamWorkers: 8,
+        });
+        const totalBlocks = 16;
+        const fileSize = totalBlocks * SPARSE_BLOCK_SIZE;
+        const fullSource = Buffer.allocUnsafe(fileSize);
+        for (let i = 0; i < fileSize; i++) fullSource[i] = (i * 29 + 5) & 0xff;
+
+        const attempts = new Map<number, number>();
+        let activeLate = 0;
+        let peakLate = 0;
+
+        const desc: SparseFileDescriptor = {
+          cacheKey: "doc_transient_ok",
+          fileSize,
+          mimeType: "video/mp4",
+          fileName: "transient.mp4",
+          fetcher: async (idx, offset, limit) => {
+            const attempt = (attempts.get(idx) ?? 0) + 1;
+            attempts.set(idx, attempt);
+
+            if (idx === 0 && attempt === 1) {
+              const e = new Error("ETIMEDOUT connect") as Error & { code: string };
+              e.code = "ETIMEDOUT";
+              throw e;
+            }
+            if (idx === 2 && attempt === 1) {
+              const e = new Error("socket hang up") as Error & { code: string };
+              e.code = "ECONNRESET";
+              throw e;
+            }
+            if (idx === 5 && attempt <= 2) {
+              const e = new Error("Service Unavailable") as Error & { statusCode: number };
+              e.statusCode = 503;
+              throw e;
+            }
+
+            const isLate = idx >= 10 && idx < totalBlocks - 3;
+            if (isLate) {
+              activeLate += 1;
+              peakLate = Math.max(peakLate, activeLate);
+            }
+            try {
+              await new Promise((r) => setTimeout(r, 15));
+              return fullSource.subarray(offset, Math.min(fileSize, offset + limit));
+            } finally {
+              if (isLate) activeLate -= 1;
+            }
+          },
+        };
+
+        const stream = cache.openRangeStream(desc, 0, fileSize - 1);
+        const got = await readAllStream(stream);
+        assert.deepEqual(got, fullSource);
+        assert.equal(attempts.get(0), 2);
+        assert.equal(attempts.get(2), 2);
+        assert.equal(attempts.get(5), 3);
+        assert.ok(peakLate >= 3, `expected AIMD concurrency recovery >= 3, got ${peakLate}`);
+        await cache.close();
+      }
+
+      // Part B: Non-transient errors MUST NOT trigger SparseVideoCache whitelist retries
+      {
+        const cache = new SparseVideoCache({ cacheDir: path.join(tmpDir, "no_retry") });
+        const nonTransientErrors: Array<{ label: string; err: Error; pattern: RegExp }> = [
+          {
+            label: "HTTP 401",
+            err: Object.assign(new Error("Unauthorized"), { statusCode: 401 }),
+            pattern: /Unauthorized/,
+          },
+          {
+            label: "HTTP 403",
+            err: Object.assign(new Error("Forbidden"), { statusCode: 403 }),
+            pattern: /Forbidden/,
+          },
+          {
+            label: "HTTP 404",
+            err: Object.assign(new Error("Not Found"), { statusCode: 404 }),
+            pattern: /Not Found/,
+          },
+          {
+            label: "FILE_MIGRATE",
+            err: Object.assign(new Error("FILE_MIGRATE_4"), { text: "FILE_MIGRATE_4" }),
+            pattern: /FILE_MIGRATE_4/,
+          },
+          {
+            label: "MTPROTO_CLUSTER_INVALID",
+            err: Object.assign(new Error("MTPROTO_CLUSTER_INVALID"), { text: "MTPROTO_CLUSTER_INVALID" }),
+            pattern: /MTPROTO_CLUSTER_INVALID/,
+          },
+          {
+            label: "AbortError",
+            err: new DOMException("Aborted", "AbortError"),
+            pattern: /Aborted/,
+          },
+        ];
+
+        for (let i = 0; i < nonTransientErrors.length; i++) {
+          const item = nonTransientErrors[i]!;
+          let calls = 0;
+          const desc: SparseFileDescriptor = {
+            cacheKey: `doc_noret_${i}`,
+            fileSize: SPARSE_BLOCK_SIZE,
+            mimeType: "video/mp4",
+            fileName: "bad.mp4",
+            fetcher: async () => {
+              calls += 1;
+              throw item.err;
+            },
+          };
+          await assert.rejects(() => cache.ensureBlock(desc, 0), item.pattern);
+          assert.equal(calls, 1, `${item.label} must NOT be retried by SparseVideoCache`);
+        }
+
+        // Short read also must NOT trigger transient retry inside ensureBlock
+        let shortCalls = 0;
+        const shortDesc: SparseFileDescriptor = {
+          cacheKey: "doc_noret_short",
+          fileSize: SPARSE_BLOCK_SIZE,
+          mimeType: "video/mp4",
+          fileName: "short.mp4",
+          fetcher: async () => {
+            shortCalls += 1;
+            return Buffer.alloc(128, 0xaa);
+          },
+        };
+        await assert.rejects(() => cache.ensureBlock(shortDesc, 0), /Short read/);
+        assert.equal(shortCalls, 1, "Short read must NOT be retried by SparseVideoCache");
+
+        await cache.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("SparseVideoCache coalesces disk reads, preserves ensureBlock strong persistence, and awaits pendingDiskWrites cleanly", async () => {
+    const tmpDir = makeTempDir("relay-tg-coalesce-");
+    try {
+      const cacheDir = path.join(tmpDir, "cache");
+      const totalBlocks = 10;
+      const fileSize = totalBlocks * SPARSE_BLOCK_SIZE - 1234;
+      const fullSource = Buffer.allocUnsafe(fileSize);
+      for (let i = 0; i < fileSize; i++) fullSource[i] = (i * 41 + 9) & 0xff;
+
+      // 1. ensureBlock persists synchronously before returning (survives immediate close + reload)
+      {
+        const cache1 = new SparseVideoCache({ cacheDir });
+        const desc: SparseFileDescriptor = {
+          cacheKey: "doc_coalesce",
+          fileSize,
+          mimeType: "video/mp4",
+          fileName: "coalesce.mp4",
+          fetcher: async (_idx, offset, limit) =>
+            fullSource.subarray(offset, Math.min(fileSize, offset + limit)),
+        };
+        for (let b = 0; b < totalBlocks; b++) {
+          await cache1.ensureBlock(desc, b);
+        }
+        assert.equal(cache1.usedBytes, fileSize);
+        await cache1.close();
+      }
+
+      // 2. Reloaded cold-RAM cache reads unaligned sub-range via coalesced fh.read with 0 network fetches
+      {
+        const cache2 = new SparseVideoCache({ cacheDir });
+        let fetchCount = 0;
+        const desc: SparseFileDescriptor = {
+          cacheKey: "doc_coalesce",
+          fileSize,
+          mimeType: "video/mp4",
+          fileName: "coalesce.mp4",
+          fetcher: async () => {
+            fetchCount += 1;
+            throw new Error("Should not fetch disk-cached blocks");
+          },
+        };
+        const sliceStart = 12_345;
+        const sliceEnd = 8 * SPARSE_BLOCK_SIZE + 54_321;
+        const stream = cache2.openRangeStream(desc, sliceStart, sliceEnd);
+        const streamed = await readAllStream(stream);
+        assert.equal(fetchCount, 0);
+        assert.deepEqual(streamed, fullSource.subarray(sliceStart, sliceEnd + 1));
+        await cache2.close();
+      }
+
+      // 3. Deferred persist failure does NOT set bitset; close()/clearAll() await pendingDiskWrites without EBADF
+      {
+        const failDir = path.join(tmpDir, "defer_fail");
+        const cache3 = new SparseVideoCache({ cacheDir: failDir });
+        fs.mkdirSync(path.join(failDir, "videos", "doc_fail_part.part"), { recursive: true });
+        const payload = Buffer.alloc(2 * SPARSE_BLOCK_SIZE, 0x5c);
+        const descFail: SparseFileDescriptor = {
+          cacheKey: "doc_fail_part",
+          fileSize: payload.length,
+          mimeType: "video/mp4",
+          fileName: "fail_part.mp4",
+          fetcher: async (_idx, offset, limit) =>
+            payload.subarray(offset, Math.min(payload.length, offset + limit)),
+        };
+
+        const stream = cache3.openRangeStream(descFail, 0, payload.length - 1);
+        const got = await readAllStream(stream);
+        assert.deepEqual(got, payload);
+        await cache3.close();
+        // Bitset must remain unset since .part open/write failed
+        assert.equal(cache3.usedBytes, 0, "failed deferred disk write must NOT mark bitset/usedBytes");
+      }
+
+      // 4. Rapid openRangeStream -> immediate clearAll() / close() awaits pendingDiskWrites with zero EBADF
+      {
+        const raceDir = path.join(tmpDir, "race_close");
+        const cache4 = new SparseVideoCache({ cacheDir: raceDir });
+        const payload = Buffer.alloc(6 * SPARSE_BLOCK_SIZE, 0x7e);
+        const descRace: SparseFileDescriptor = {
+          cacheKey: "doc_race_writes",
+          fileSize: payload.length,
+          mimeType: "video/mp4",
+          fileName: "race.mp4",
+          fetcher: async (_idx, offset, limit) =>
+            payload.subarray(offset, Math.min(payload.length, offset + limit)),
+        };
+        const stream = cache4.openRangeStream(descRace, 0, payload.length - 1);
+        const got = await readAllStream(stream);
+        assert.deepEqual(got, payload);
+        await cache4.clearAll();
+        await cache4.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("routes/tg.ts returns consistent ETag and Accept-Ranges across HEAD and GET", async () => {
+    const tmpDir = makeTempDir("relay-tg-etag-");
+    const fakeVideo = crypto.randomBytes(600_000);
+    const sparse = new SparseVideoCache({ cacheDir: tmpDir });
+    const mockBridge = createMockTgBridge(sparse, fakeVideo, {
+      openRangeStream: async (_chatId, _msgId, rangeHeader, signal) => {
+        const parsed = parseHttpByteRange(rangeHeader, fakeVideo.length);
+        if (parsed.kind === "unsatisfiable") {
+          const err = new Error("Unsatisfiable") as Error & { statusCode: number; totalSize: number };
+          err.statusCode = 416;
+          err.totalSize = fakeVideo.length;
+          throw err;
+        }
+        const desc: SparseFileDescriptor = {
+          cacheKey: "doc_test",
+          fileSize: fakeVideo.length,
+          mimeType: "video/mp4",
+          fileName: "demo.mp4",
+          fetcher: async (_idx, offset, limit) =>
+            fakeVideo.subarray(offset, Math.min(fakeVideo.length, offset + limit)),
+        };
+        return {
+          cacheKey: "doc_test",
+          start: parsed.start,
+          end: parsed.end,
+          totalSize: fakeVideo.length,
+          isPartial: parsed.isPartial,
+          mimeType: "video/mp4",
+          fileName: "demo.mp4",
+          stream: sparse.openRangeStream(desc, parsed.start, parsed.end, signal),
+        };
+      },
+    });
+
+    const cfg = makeBaseConfig(tmpDir);
+    const srv = await createRelayServer(cfg, [], { tgBridge: mockBridge });
+    try {
+      const bearer = { authorization: "Bearer secret-relay-token" };
+      const expectedEtag = `W/"tg-doc_test-${fakeVideo.length}"`;
+
+      const headFull = await srv.app.inject({
+        method: "HEAD",
+        url: "/api/tg/stream/-100123456/77",
+        headers: bearer,
+      });
+      const getFull = await srv.app.inject({
+        method: "GET",
+        url: "/api/tg/stream/-100123456/77",
+        headers: bearer,
+      });
+      const headPartial = await srv.app.inject({
+        method: "HEAD",
+        url: "/api/tg/stream/-100123456/77",
+        headers: { ...bearer, range: "bytes=0-1023" },
+      });
+      const getPartial = await srv.app.inject({
+        method: "GET",
+        url: "/api/tg/stream/-100123456/77",
+        headers: { ...bearer, range: "bytes=0-1023" },
+      });
+
+      assert.equal(headFull.statusCode, 200);
+      assert.equal(getFull.statusCode, 200);
+      assert.equal(headPartial.statusCode, 206);
+      assert.equal(getPartial.statusCode, 206);
+
+      for (const res of [headFull, getFull, headPartial, getPartial]) {
+        assert.equal(res.headers["accept-ranges"], "bytes");
+        assert.equal(res.headers["etag"], expectedEtag);
+      }
+    } finally {
+      await srv.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("TgBridge extracts duration, width, height, and codec from documentAttributeVideo for document videos", async () => {
+    const tmpDir = makeTempDir("relay-tg-docattrs-");
+    try {
+      const cfg = makeBaseConfig(tmpDir);
+      const fakeManager = { emitExternal: () => {} } as unknown as SessionManager;
+      const docMedia = {
+        type: "document",
+        fileName: "movie_4k.mkv",
+        mimeType: "video/x-matroska",
+        fileSize: 2 * SPARSE_BLOCK_SIZE,
+        dcId: 2,
+        thumbnails: [],
+        raw: {
+          _: "document",
+          id: 888999n,
+          accessHash: 1n,
+          fileReference: new Uint8Array([1, 2, 3]),
+          dcId: 2,
+          size: 2 * SPARSE_BLOCK_SIZE,
+          attributes: [
+            {
+              _: "documentAttributeVideo",
+              duration: 1845,
+              w: 1920,
+              h: 1080,
+              videoCodec: "hvc1",
+            },
+          ],
+        },
+      };
+
+      const fakeClient = {
+        onError: { add: () => {} },
+        onNewMessage: { add: () => {} },
+        onEditMessage: { add: () => {} },
+        onDeleteMessage: { add: () => {} },
+        startUpdatesLoop: async () => {},
+        destroy: async () => {},
+        getMe: async () => ({
+          id: 777,
+          firstName: "Tester",
+          lastName: null,
+          username: "tester",
+          isPremium: false,
+          raw: { phone: "123456" },
+        }),
+        getDialogs: async () => [],
+        iterDialogs: async function* () {},
+        getPeer: async (id: number) => ({
+          type: "chat",
+          id,
+          title: "MediaChat",
+          username: null,
+          isForum: false,
+          isVerified: false,
+          membersCount: 10,
+          photo: null,
+        }),
+        getHistory: async () => [
+          {
+            id: 42,
+            raw: { _: "message" },
+            chat: { id: -100777, type: "chat", title: "MediaChat", chatType: "supergroup", isForum: false, isVerified: false, photo: null },
+            sender: { id: 1, type: "user", firstName: "Sender", lastName: null, username: null, isBot: false, isSelf: false, isVerified: false, photo: null },
+            date: new Date(),
+            isOutgoing: false,
+            isChannelPost: false,
+            isService: false,
+            isPinned: false,
+            isEdited: false,
+            isContentProtected: false,
+            text: "",
+            entities: [],
+            media: docMedia,
+            markup: null,
+            reactions: null,
+            views: null,
+            forwards: null,
+            replyToMessage: null,
+            forward: null,
+          },
+        ],
+        getMessages: async () => [
+          {
+            id: 42,
+            media: docMedia,
+          },
+        ],
+      } as unknown as TelegramClient;
+
+      const bridge = new TgBridge(cfg, fakeManager, "secret", () => "http://127.0.0.1:0", {
+        clientFactory: () => fakeClient,
+        restoreRetryBaseMs: 60_000,
+      });
+
+      try {
+        fs.writeFileSync(path.join(cfg.tgDir!, "session.sqlite"), "sqlite");
+        await bridge.restoreExistingSession();
+
+        const history = await bridge.getHistory(-100777, { limit: 10 });
+        assert.equal(history.messages.length, 1);
+        const mediaInfo = history.messages[0]!.media!;
+        assert.equal(mediaInfo.kind, "document");
+        assert.equal(mediaInfo.isPlayableVideo, true);
+        assert.equal(mediaInfo.needsRemux, true);
+        assert.equal(mediaInfo.isHevc, true);
+        assert.equal(mediaInfo.duration, 1845);
+        assert.equal(mediaInfo.width, 1920);
+        assert.equal(mediaInfo.height, 1080);
+
+        const desc = await bridge.getStreamDescriptor(-100777, 42);
+        assert.equal(desc.duration, 1845);
+        assert.equal(desc.isHevc, true);
+        assert.equal(desc.needsRemux, true);
+      } finally {
+        await bridge.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("remux.ts streams fMP4 with default low-latency flags and supports LiveRemuxParams overrides", async () => {
+    const ffmpegBin = resolveFfmpegPath();
+    assert.ok(ffmpegBin, "ffmpeg must be available in PATH for remux low-latency verification");
+
+    const tmpDir = makeTempDir("relay-tg-remux-lowlat-");
+    const mkvPath = path.join(tmpDir, "clip_1s.mkv");
+    const gen = spawnSync(
+      ffmpegBin!,
+      [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=15:duration=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=1",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "96k",
+        mkvPath,
+      ],
+      { windowsHide: true, timeout: 20_000 }
+    );
+    assert.equal(gen.status, 0, `ffmpeg fixture creation failed: ${gen.stderr?.toString("utf8")}`);
+    const mkvBytes = fs.readFileSync(mkvPath);
+
+    let receivedToken = "";
+    const server = http.createServer((req, res) => {
+      receivedToken = String(req.headers["x-relay-internal-token"] ?? "");
+      const parsed = parseHttpByteRange(
+        typeof req.headers.range === "string" ? req.headers.range : undefined,
+        mkvBytes.length
+      );
+      if (parsed.kind === "unsatisfiable") {
+        res.writeHead(416, { "Content-Range": `bytes */${mkvBytes.length}` });
+        res.end();
+        return;
+      }
+      const slice = mkvBytes.subarray(parsed.start, parsed.end + 1);
+      res.writeHead(parsed.isPartial ? 206 : 200, {
+        "Accept-Ranges": "bytes",
+        "Content-Length": String(slice.length),
+        "Content-Type": "video/x-matroska",
+        ...(parsed.isPartial
+          ? { "Content-Range": `bytes ${parsed.start}-${parsed.end}/${mkvBytes.length}` }
+          : {}),
+      });
+      res.end(slice);
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const inputUrl = `http://127.0.0.1:${port}/internal/tg/raw/-1001/1`;
+
+    try {
+      // 1. Default low-latency params (-probesize 1048576, -analyzeduration 1200000, -reconnect_delay_max 2, -flush_packets 1)
+      const defaultOut = await readAllStream(
+        spawnLiveFmp4Remux({
+          inputUrl,
+          internalToken: "scoped-tok-1",
+          startSeconds: 0,
+          ffmpegBin: ffmpegBin!,
+        })
+      );
+      assert.equal(receivedToken, "scoped-tok-1");
+      assert.ok(defaultOut.includes(Buffer.from("ftyp")), "expected fMP4 ftyp box");
+      assert.ok(defaultOut.includes(Buffer.from("moof")), "expected fMP4 moof box");
+
+      // 2. Explicit LiveRemuxParams overrides (probeSizeBytes, analyzeDurationUs, reconnectDelayMaxSec, flushPackets=false)
+      const customOut = await readAllStream(
+        spawnLiveFmp4Remux({
+          inputUrl,
+          internalToken: "scoped-tok-2",
+          startSeconds: 0,
+          ffmpegBin: ffmpegBin!,
+          probeSizeBytes: 524_288,
+          analyzeDurationUs: 600_000,
+          reconnectDelayMaxSec: 1,
+          flushPackets: false,
+        })
+      );
+      assert.equal(receivedToken, "scoped-tok-2");
+      assert.ok(customOut.includes(Buffer.from("ftyp")), "expected fMP4 ftyp box with overrides");
+    } finally {
+      await disposeActiveFfmpegProcesses();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("SparseVideoCache terminates openRangeStream cleanly on pre/mid external AbortSignal, concurrent close during coalesced disk read, invalid ranges, and clearAll/ensureBlock races", async () => {
+    const tmpDir = makeTempDir("relay-tg-gate2-reg-");
+    try {
+      const totalBlocks = 8;
+      const fileSize = totalBlocks * SPARSE_BLOCK_SIZE;
+      const fullSource = Buffer.allocUnsafe(fileSize);
+      for (let i = 0; i < fileSize; i++) fullSource[i] = (i * 53 + 11) & 0xff;
+
+      // 1. Pre-aborted and mid-stream external AbortSignal without manual stream.destroy()
+      {
+        const cache = new SparseVideoCache({ cacheDir: path.join(tmpDir, "abort_sig") });
+        const desc: SparseFileDescriptor = {
+          cacheKey: "doc_abort_sig",
+          fileSize,
+          mimeType: "video/mp4",
+          fileName: "abort.mp4",
+          fetcher: async (_idx, offset, limit, signal) => {
+            await new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(resolve, 35);
+              signal.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(timer);
+                  reject(new DOMException("Aborted", "AbortError"));
+                },
+                { once: true }
+              );
+            });
+            return fullSource.subarray(offset, Math.min(fileSize, offset + limit));
+          },
+        };
+
+        const preAborted = new AbortController();
+        preAborted.abort();
+        const preStream = cache.openRangeStream(desc, 0, fileSize - 1, preAborted.signal);
+        await assert.rejects(() => readAllStream(preStream), /Abort/i);
+        assert.equal(cache.activeStreams, 0);
+
+        const midAbort = new AbortController();
+        const midStream = cache.openRangeStream(desc, 0, fileSize - 1, midAbort.signal);
+        let sawFirstChunk = false;
+        await assert.rejects(async () => {
+          for await (const _chunk of midStream) {
+            if (!sawFirstChunk) {
+              sawFirstChunk = true;
+              midAbort.abort();
+            }
+          }
+        }, /Abort/i);
+        assert.equal(sawFirstChunk, true);
+        assert.equal(cache.activeStreams, 0);
+        await cache.close();
+      }
+
+      // 2. Concurrent cache.close() during coalesced disk read exits immediately and zeros activeStreams
+      {
+        const coalDir = path.join(tmpDir, "close_coalesce");
+        const desc: SparseFileDescriptor = {
+          cacheKey: "doc_close_coalesce",
+          fileSize,
+          mimeType: "video/mp4",
+          fileName: "close_coalesce.mp4",
+          fetcher: async (_idx, offset, limit) =>
+            fullSource.subarray(offset, Math.min(fileSize, offset + limit)),
+        };
+
+        const seedCache = new SparseVideoCache({ cacheDir: coalDir });
+        for (let b = 0; b < totalBlocks; b++) {
+          await seedCache.ensureBlock(desc, b);
+        }
+        await seedCache.close();
+
+        const coldCache = new SparseVideoCache({ cacheDir: coalDir });
+        const diskStream = coldCache.openRangeStream(desc, 0, fileSize - 1);
+        const readPromise = readAllStream(diskStream).catch((err) => err as Error);
+        await Promise.resolve();
+        await coldCache.close();
+        const outcome = await readPromise;
+        if (outcome instanceof Error) {
+          assert.match(outcome.message, /closed/i);
+        } else {
+          assert.equal(outcome.length, fileSize);
+        }
+        assert.equal(coldCache.activeStreams, 0);
+      }
+
+      // 3. Invalid byte range (start > end across blocks, or negative start) throws RangeError without leaking activeStreams
+      {
+        const cache = new SparseVideoCache({ cacheDir: path.join(tmpDir, "bad_range") });
+        const desc: SparseFileDescriptor = {
+          cacheKey: "doc_bad_range",
+          fileSize,
+          mimeType: "video/mp4",
+          fileName: "bad_range.mp4",
+          fetcher: async (_idx, offset, limit) =>
+            fullSource.subarray(offset, Math.min(fileSize, offset + limit)),
+        };
+        assert.throws(() => cache.openRangeStream(desc, 600_000, 100), RangeError);
+        assert.throws(() => cache.openRangeStream(desc, -1, 100), RangeError);
+        assert.equal(cache.activeStreams, 0);
+        await cache.close();
+      }
+
+      // 4. clearAll() racing with concurrent ensureBlock() on same cacheKey preserves newly persisted files
+      {
+        const raceDir = path.join(tmpDir, "evict_rebuild_race");
+        const desc: SparseFileDescriptor = {
+          cacheKey: "doc_evict_rebuild",
+          fileSize: 2 * SPARSE_BLOCK_SIZE,
+          mimeType: "video/mp4",
+          fileName: "rebuild.mp4",
+          fetcher: async (_idx, offset, limit) =>
+            fullSource.subarray(offset, Math.min(2 * SPARSE_BLOCK_SIZE, offset + limit)),
+        };
+
+        const cache = new SparseVideoCache({ cacheDir: raceDir });
+        await cache.ensureBlock(desc, 0);
+
+        const clearPromise = cache.clearAll();
+        const rebuildPromise = cache.ensureBlock(desc, 0);
+        await Promise.all([clearPromise, rebuildPromise]);
+        assert.ok(cache.usedBytes >= SPARSE_BLOCK_SIZE);
+        await cache.close();
+
+        // Reload from disk with a failing fetcher: rebuilt block 0 must survive intact on disk
+        const reloaded = new SparseVideoCache({ cacheDir: raceDir });
+        const reloadedDesc: SparseFileDescriptor = {
+          ...desc,
+          fetcher: async () => {
+            throw new Error("Unexpected fetch: rebuilt block 0 must be persisted on disk");
+          },
+        };
+        const persisted = await reloaded.ensureBlock(reloadedDesc, 0);
+        assert.deepEqual(persisted, fullSource.subarray(0, SPARSE_BLOCK_SIZE));
+        await reloaded.close();
+      }
+    } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

@@ -268,9 +268,11 @@ async function handleByteRangeStream(
       return reply.code(416).send({ error: "Range Not Satisfiable" });
     }
     const chunkLen = parsed.end - parsed.start + 1;
+    const etagKey = desc.cacheKey || `${chatId}_${msgId}`;
     reply
       .code(parsed.isPartial ? 206 : 200)
       .header("Accept-Ranges", "bytes")
+      .header("ETag", `W/"tg-${etagKey}-${desc.fileSize}"`)
       .header("Content-Length", chunkLen)
       .header("Cache-Control", "private, max-age=3600");
     if (parsed.isPartial) {
@@ -292,10 +294,12 @@ async function handleByteRangeStream(
 
     const chunkLen = handle.end - handle.start + 1;
     const isPartial = handle.isPartial;
+    const etagKey = handle.cacheKey || `${chatId}_${msgId}`;
 
     reply
       .code(isPartial ? 206 : 200)
       .header("Accept-Ranges", "bytes")
+      .header("ETag", `W/"tg-${etagKey}-${handle.totalSize}"`)
       .header("Content-Length", chunkLen)
       .header("Cache-Control", "private, no-transform");
 

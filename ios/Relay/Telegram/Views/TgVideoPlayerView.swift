@@ -1,9 +1,38 @@
 import AVFoundation
 import AVKit
 import Observation
+import os
 import Photos
 import SwiftUI
 import UIKit
+
+private struct RelaySendableObserverToken: @unchecked Sendable {
+    let token: NSObjectProtocol
+}
+
+private final class RelayNotificationTokenBag: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<[RelaySendableObserverToken]>(initialState: [])
+
+    func add(_ token: NSObjectProtocol) {
+        let wrapped = RelaySendableObserverToken(token: token)
+        lock.withLock { $0.append(wrapped) }
+    }
+
+    func removeAll() {
+        let tokens = lock.withLock { current -> [RelaySendableObserverToken] in
+            let copy = current
+            current.removeAll()
+            return copy
+        }
+        for entry in tokens {
+            NotificationCenter.default.removeObserver(entry.token)
+        }
+    }
+
+    deinit {
+        removeAll()
+    }
+}
 
 // MARK: - Player Coordinator + Native PiP Controller
 
@@ -12,19 +41,34 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
     let player = AVPlayer()
     var pipController: AVPictureInPictureController?
     var desiredRate: Float = 1.0
-    var shouldPlayWhenReady = true
+    var shouldPlayWhenReady = true {
+        didSet {
+            evaluateStallWatchdog()
+        }
+    }
     private(set) var isPiPActive = false
+    private(set) var streamGeneration: UInt64 = 0
+    private(set) var seekStabilizer = RelaySeekStabilizer()
+    private(set) var adaptiveBufferPolicy = RelayAdaptiveBufferPolicy()
+    var recoveryPolicy = RelayStreamRecoveryPolicy()
+    private(set) var bufferedAheadSeconds: Double = 0
+    private(set) var isStallWatchdogActive: Bool = false
 
+    private var preparedForLoadGeneration: UInt64?
+    private var hasUserSeekedSinceLoad = false
     private var timeObserver: Any?
     private var statusObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
     private var bufferEmptyObservation: NSKeyValueObservation?
     private var likelyToKeepUpObservation: NSKeyValueObservation?
     private var lastReportedBuffering: Bool?
+    private let notificationBag = RelayNotificationTokenBag()
+    private let stallWatchdogLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
 
     var onTimeUpdate: ((Double, Double, Double) -> Void)?
     var onBufferingChanged: ((Bool) -> Void)?
     var onError: ((String) -> Void)?
+    var onStallTimeout: (() -> Void)?
     var onPiPStopped: (() -> Void)?
     var onRestoreFromPiP: (() -> Void)?
 
@@ -32,6 +76,16 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
         super.init()
         player.automaticallyWaitsToMinimizeStalling = true
         configureAudioSession()
+    }
+
+    deinit {
+        let task = stallWatchdogLock.withLock { current -> Task<Void, Never>? in
+            let existing = current
+            current = nil
+            return existing
+        }
+        task?.cancel()
+        notificationBag.removeAll()
     }
 
     private func configureAudioSession() {
@@ -49,30 +103,136 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
         }
     }
 
-    func load(url: URL, initialSeekSeconds: Double, isDirectRange: Bool, playbackRate: Float) {
-        desiredRate = playbackRate
-        shouldPlayWhenReady = true
+    /// Immediately pauses any previous stream, detaches all observers, advances `streamGeneration`,
+    /// and resets seek/buffer state BEFORE entering async ticket resolution so stale callbacks
+    /// cannot pollute `remuxBaseOffset` or `currentTime`.
+    @discardableResult
+    func prepareForStreamSwitch() -> UInt64 {
+        streamGeneration &+= 1
+        if streamGeneration == 0 {
+            streamGeneration = 1
+        }
+        preparedForLoadGeneration = streamGeneration
+        hasUserSeekedSinceLoad = false
+        stopStallWatchdog()
         cleanupItemObservers()
+        player.currentItem?.cancelPendingSeeks()
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+        seekStabilizer.reset()
+        adaptiveBufferPolicy.resetForNewStream()
+        bufferedAheadSeconds = 0
+        return streamGeneration
+    }
+
+    func beginScrub() {
+        seekStabilizer.beginScrub()
+        evaluateStallWatchdog()
+    }
+
+    func endScrubWithoutSeek() {
+        seekStabilizer.endScrubWithoutSeek()
+        evaluateStallWatchdog()
+    }
+
+    func evaluateTimeUpdate(
+        _ reportedSeconds: Double,
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate
+    ) -> Bool {
+        seekStabilizer.shouldAcceptTimeUpdate(reportedSeconds, now: now)
+    }
+
+    @discardableResult
+    func seek(
+        to seconds: Double,
+        rate: Float? = nil,
+        shouldResume: Bool? = nil,
+        completion: (@MainActor (Bool) -> Void)? = nil
+    ) -> UInt64 {
+        let clamped = max(0, seconds.isFinite ? seconds : 0)
+        hasUserSeekedSinceLoad = true
+        player.currentItem?.cancelPendingSeeks()
+        let token = seekStabilizer.commitSeek(target: clamped)
+        adaptiveBufferPolicy.noteSeek()
+        if let item = player.currentItem {
+            adaptiveBufferPolicy.apply(to: item)
+        }
+
+        if let rate {
+            desiredRate = rate
+        }
+        let targetRate = rate ?? desiredRate
+        let resumePlaying = shouldResume ?? shouldPlayWhenReady
+        let loadGen = streamGeneration
+        let cm = CMTime(seconds: clamped, preferredTimescale: 600)
+
+        evaluateStallWatchdog()
+
+        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
+            Task { @MainActor in
+                guard let self, self.streamGeneration == loadGen else { return }
+                let isCurrentToken = (self.seekStabilizer.activeToken == token)
+                self.seekStabilizer.markSeekCompletion(token: token, finished: finished)
+                guard isCurrentToken else { return }
+                if finished && resumePlaying && self.shouldPlayWhenReady {
+                    self.player.rate = targetRate
+                }
+                self.refreshBufferingState(force: true)
+                completion?(finished)
+            }
+        }
+        return token
+    }
+
+    func load(url: URL, initialSeekSeconds: Double, isDirectRange: Bool, playbackRate: Float) {
+        if preparedForLoadGeneration != streamGeneration {
+            streamGeneration &+= 1
+            if streamGeneration == 0 {
+                streamGeneration = 1
+            }
+        }
+        preparedForLoadGeneration = nil
+        hasUserSeekedSinceLoad = false
+        let loadGen = streamGeneration
+
+        desiredRate = playbackRate
+        stopStallWatchdog()
+        shouldPlayWhenReady = true
+        stopStallWatchdog()
+        cleanupItemObservers()
+        player.currentItem?.cancelPendingSeeks()
+        seekStabilizer.reset()
+        adaptiveBufferPolicy.resetForNewStream()
+        bufferedAheadSeconds = 0
+
+        let clampedInitialSeek = max(0, initialSeekSeconds.isFinite ? initialSeekSeconds : 0)
+        if isDirectRange && clampedInitialSeek > 1.5 {
+            _ = seekStabilizer.commitSeek(target: clampedInitialSeek)
+        }
 
         let asset = AVURLAsset(url: url)
         let item = AVPlayerItem(asset: asset)
-        // Buffer 30s smoothly on device while Relay server maintains a multi-connection sliding window
-        item.preferredForwardBufferDuration = 30
+        adaptiveBufferPolicy.apply(to: item)
         player.replaceCurrentItem(with: item)
 
         statusObservation = item.observe(\.status, options: [.new, .initial]) { [weak self] observed, _ in
             let currentStatus = observed.status
             let errText = observed.error?.localizedDescription
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.streamGeneration == loadGen else { return }
                 switch currentStatus {
                 case .readyToPlay:
-                    if isDirectRange && initialSeekSeconds > 1.5 {
-                        let target = CMTime(seconds: initialSeekSeconds, preferredTimescale: 600)
-                        self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    if isDirectRange && clampedInitialSeek > 1.5 && !self.hasUserSeekedSinceLoad {
+                        self.player.currentItem?.cancelPendingSeeks()
+                        let token = self.seekStabilizer.commitSeek(target: clampedInitialSeek)
+                        let target = CMTime(seconds: clampedInitialSeek, preferredTimescale: 600)
+                        self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
                             Task { @MainActor in
-                                guard let self else { return }
-                                if self.shouldPlayWhenReady {
+                                guard let self, self.streamGeneration == loadGen else { return }
+                                let isCurrentToken = (self.seekStabilizer.activeToken == token)
+                                self.seekStabilizer.markSeekCompletion(token: token, finished: finished)
+                                guard isCurrentToken else { return }
+                                if finished && self.shouldPlayWhenReady {
                                     self.player.playImmediately(atRate: self.desiredRate)
                                 }
                                 self.refreshBufferingState(force: true)
@@ -85,6 +245,7 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
                         self.refreshBufferingState(force: true)
                     }
                 case .failed:
+                    self.stopStallWatchdog()
                     self.lastReportedBuffering = false
                     self.onBufferingChanged?(false)
                     self.onError?(errText ?? "视频流加载失败")
@@ -96,26 +257,60 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
 
         timeControlObservation = player.observe(\.timeControlStatus, options: [.new, .initial]) { [weak self] _, _ in
             Task { @MainActor in
-                self?.refreshBufferingState()
+                guard let self, self.streamGeneration == loadGen else { return }
+                self.refreshBufferingState()
             }
         }
 
         bufferEmptyObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in
-                self?.refreshBufferingState()
+                guard let self, self.streamGeneration == loadGen else { return }
+                self.refreshBufferingState()
             }
         }
 
         likelyToKeepUpObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in
-                self?.refreshBufferingState()
+                guard let self, self.streamGeneration == loadGen else { return }
+                self.refreshBufferingState()
             }
         }
 
+        let stallToken = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: item,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.streamGeneration == loadGen else { return }
+                self.handlePlaybackStall()
+            }
+        }
+        notificationBag.add(stallToken)
+
+        let failedToEndToken = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: item,
+            queue: .main
+        ) { [weak self] notification in
+            let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+            let message = err?.localizedDescription ?? "视频流播放中断"
+            MainActor.assumeIsolated {
+                guard let self, self.streamGeneration == loadGen else { return }
+                self.stopStallWatchdog()
+                self.lastReportedBuffering = false
+                self.onBufferingChanged?(false)
+                self.onError?(message)
+            }
+        }
+        notificationBag.add(failedToEndToken)
+
         let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            Task { @MainActor in
-                guard let self, let currentItem = self.player.currentItem else { return }
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.streamGeneration == loadGen,
+                      let currentItem = self.player.currentItem else { return }
                 let cur = time.seconds.isFinite ? max(0, time.seconds) : 0
                 let durRaw = currentItem.duration.seconds
                 let dur = (durRaw.isFinite && durRaw > 0) ? durRaw : 0
@@ -124,9 +319,88 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
                     let end = CMTimeGetSeconds(lastRange.start) + CMTimeGetSeconds(lastRange.duration)
                     if end.isFinite { bufferedEnd = end }
                 }
+                self.bufferedAheadSeconds = max(0, bufferedEnd - cur)
+
+                let isActivelyPlaying = self.shouldPlayWhenReady && self.player.timeControlStatus == .playing
+                let buffering = self.computeIsBuffering()
+                self.adaptiveBufferPolicy.notePlaybackProgress(
+                    isPlaying: isActivelyPlaying,
+                    isBuffering: buffering
+                )
+                self.adaptiveBufferPolicy.apply(to: currentItem)
+                if self.adaptiveBufferPolicy.phase == .steady {
+                    self.recoveryPolicy.resetReconnectAttempts()
+                }
+
+                guard self.evaluateTimeUpdate(cur) else { return }
                 self.onTimeUpdate?(cur, dur, bufferedEnd)
             }
         }
+        evaluateStallWatchdog()
+    }
+
+    func handlePlaybackStall() {
+        adaptiveBufferPolicy.noteStall()
+        if let item = player.currentItem {
+            adaptiveBufferPolicy.apply(to: item)
+        }
+        if shouldPlayWhenReady {
+            lastReportedBuffering = true
+            onBufferingChanged?(true)
+        }
+        evaluateStallWatchdog()
+    }
+
+    func evaluateStallWatchdog() {
+        let buffering = lastReportedBuffering ?? computeIsBuffering()
+        let shouldRun = recoveryPolicy.shouldRunStallWatchdog(
+            shouldPlayWhenReady: shouldPlayWhenReady,
+            isBuffering: buffering,
+            isScrubbing: seekStabilizer.isScrubbing
+        )
+        guard shouldRun else {
+            stopStallWatchdog()
+            return
+        }
+        guard player.currentItem != nil, !isStallWatchdogActive else {
+            return
+        }
+
+        let watchdogGen = streamGeneration
+        let timeout = recoveryPolicy.stallWatchdogTimeout
+        isStallWatchdogActive = true
+        let task = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(timeout))
+            guard !Task.isCancelled,
+                  let self,
+                  self.streamGeneration == watchdogGen else { return }
+            self.stallWatchdogLock.withLock { $0 = nil }
+            self.isStallWatchdogActive = false
+            let stillBuffering = self.lastReportedBuffering ?? self.computeIsBuffering()
+            guard self.recoveryPolicy.shouldRunStallWatchdog(
+                shouldPlayWhenReady: self.shouldPlayWhenReady,
+                isBuffering: stillBuffering,
+                isScrubbing: self.seekStabilizer.isScrubbing
+            ) else {
+                return
+            }
+            self.adaptiveBufferPolicy.noteStall()
+            if let item = self.player.currentItem {
+                self.adaptiveBufferPolicy.apply(to: item)
+            }
+            self.onStallTimeout?()
+        }
+        stallWatchdogLock.withLock { $0 = task }
+    }
+
+    func stopStallWatchdog() {
+        let existing = stallWatchdogLock.withLock { current -> Task<Void, Never>? in
+            let t = current
+            current = nil
+            return t
+        }
+        existing?.cancel()
+        isStallWatchdogActive = false
     }
 
     func refreshBufferingState(force: Bool = false) {
@@ -135,6 +409,7 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
             lastReportedBuffering = buffering
             onBufferingChanged?(buffering)
         }
+        evaluateStallWatchdog()
     }
 
     private func computeIsBuffering() -> Bool {
@@ -173,6 +448,7 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
         bufferEmptyObservation = nil
         likelyToKeepUpObservation?.invalidate()
         likelyToKeepUpObservation = nil
+        notificationBag.removeAll()
         lastReportedBuffering = nil
         if let timeObserver {
             player.removeTimeObserver(timeObserver)
@@ -181,7 +457,17 @@ final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDele
     }
 
     func stop() {
+        stopStallWatchdog()
         cleanupItemObservers()
+        seekStabilizer.reset()
+        adaptiveBufferPolicy.resetForNewStream()
+        bufferedAheadSeconds = 0
+        onTimeUpdate = nil
+        onBufferingChanged = nil
+        onError = nil
+        onStallTimeout = nil
+        onPiPStopped = nil
+        onRestoreFromPiP = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
     }
@@ -277,17 +563,40 @@ struct TgVideoPlayerView: View {
 
     @State private var controlsHideTask: Task<Void, Never>? = nil
     @State private var streamLoadTask: Task<Void, Never>? = nil
+    @State private var remuxSeekDebounceTask: Task<Void, Never>? = nil
     @State private var streamGeneration: UInt64 = 0
     @State private var downloadTask: Task<Void, Never>? = nil
+    @State private var activeVideoAsset: AVAsset? = nil
+    @State private var topBarHeight: CGFloat = 0
+    @State private var bottomControlsHeight: CGFloat = 0
+    @State private var stallGraceUsedForCurrentStream = false
 
     private var effectiveDuration: Double {
         max(knownDuration, target.media.duration ?? 0)
+    }
+
+    private var scrubMaxDuration: Double {
+        effectiveDuration
     }
 
     private var displayedCurrentTime: Double {
         if isScrubbing { return scrubTarget }
         if let preview = gestureSeekPreview { return preview }
         return usingRemux ? (remuxBaseOffset + currentTime) : currentTime
+    }
+
+    private var scrubBufferedTime: Double? {
+        let candidate = bufferedTime > 0
+            ? bufferedTime
+            : (coordinator.bufferedAheadSeconds > 0 ? displayedCurrentTime + coordinator.bufferedAheadSeconds : 0)
+        return candidate > 0 ? candidate : nil
+    }
+
+    private var cachedPosterImage: UIImage? {
+        guard let thumbPath = target.media.thumbUrl, !thumbPath.isEmpty else {
+            return nil
+        }
+        return TgImageCache.shared.cachedImage(relativePath: thumbPath, api: tg.api)
     }
 
     private var bufferingStatusText: String {
@@ -303,97 +612,102 @@ struct TgVideoPlayerView: View {
             return "正在重封装…"
         }
         if isPreparingStream {
-            return "正在连接…"
+            return coordinator.recoveryPolicy.reconnectAttempts > 0 ? "正在重连…" : "正在连接…"
         }
         return displayedCurrentTime <= 0.1 ? "正在加载…" : "缓冲中…"
     }
 
     var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
+        GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
 
-            RelayPlayerLayerView(
-                player: coordinator.player,
-                videoGravity: fillScreen ? .resizeAspectFill : .resizeAspect,
-                onLayerReady: { layer in
-                    coordinator.attachLayer(layer)
-                }
-            )
-            .ignoresSafeArea()
-            .allowsHitTesting(false)
-
-            RelayVideoGestureOverlay(
-                onSingleTap: {
-                    handleSingleTap()
-                },
-                onDoubleTap: {
-                    handleDoubleTap()
-                },
-                onLongPressChanged: { active in
-                    handleLongPressChanged(active)
-                },
-                onHorizontalPanChanged: { translationX in
-                    handleHorizontalPanChanged(translationX)
-                },
-                onHorizontalPanEnded: { translationX, committed in
-                    handleHorizontalPanEnded(translationX, committed: committed)
-                },
-                onVerticalDismissEnded: {
-                    closePlayer()
-                }
-            )
-            .ignoresSafeArea()
-
-            topStatusOverlay
-
-            // Center gesture seek / error / buffering indicator
-            if let preview = gestureSeekPreview {
-                Text("\(TgFormatters.formatDuration(preview)) / \(TgFormatters.formatDuration(effectiveDuration))")
-                    .font(.system(size: 20, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 12)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.72)))
-                    .allowsHitTesting(false)
-            } else if let err = errorMessage {
-                VStack(spacing: 12) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.yellow)
-                    Text(err)
-                        .font(.system(size: 14))
-                        .foregroundStyle(.white)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                    Button("重试（切换重封装流）") {
-                        errorMessage = nil
-                        startStream(forceRemux: true, startAt: displayedCurrentTime, refreshTicket: true)
+                RelayPlayerLayerView(
+                    player: coordinator.player,
+                    videoGravity: fillScreen ? .resizeAspectFill : .resizeAspect,
+                    onLayerReady: { layer in
+                        coordinator.attachLayer(layer)
                     }
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 9)
-                    .background(Capsule().fill(TgTheme.tint))
-                }
-            } else if isBuffering || isPreparingStream {
-                VStack(spacing: 8) {
-                    ProgressView()
-                        .tint(.white)
-                        .scaleEffect(1.25)
-                    Text(bufferingStatusText)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(.white.opacity(0.92))
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 14)
-                .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.62)))
+                )
+                .ignoresSafeArea()
                 .allowsHitTesting(false)
-            }
 
-            if showControls {
-                controlsOverlay
-                    .transition(.opacity)
+                RelayVideoGestureOverlay(
+                    onSingleTap: {
+                        handleSingleTap()
+                    },
+                    onDoubleTap: {
+                        handleDoubleTap()
+                    },
+                    onLongPressChanged: { active in
+                        handleLongPressChanged(active)
+                    },
+                    onHorizontalPanChanged: { translationX in
+                        handleHorizontalPanChanged(translationX)
+                    },
+                    onHorizontalPanEnded: { translationX, committed in
+                        handleHorizontalPanEnded(translationX, committed: committed)
+                    },
+                    onVerticalDismissEnded: {
+                        closePlayer()
+                    },
+                    excludedTopHeight: showControls ? (geo.safeAreaInsets.top + topBarHeight) : 0,
+                    excludedBottomHeight: showControls ? (geo.safeAreaInsets.bottom + bottomControlsHeight) : 0
+                )
+                .ignoresSafeArea()
+
+                topStatusOverlay
+
+                // Center gesture seek / error / buffering indicator
+                if let preview = gestureSeekPreview {
+                    Text("\(TgFormatters.formatDuration(preview)) / \(TgFormatters.formatDuration(effectiveDuration))")
+                        .font(.system(size: 20, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 12)
+                        .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.72)))
+                        .allowsHitTesting(false)
+                } else if let err = errorMessage {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 32))
+                            .foregroundStyle(.yellow)
+                        Text(err)
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                        Button("重试（切换重封装流）") {
+                            errorMessage = nil
+                            coordinator.recoveryPolicy.resetAll()
+                            startStream(forceRemux: true, startAt: displayedCurrentTime, refreshTicket: true)
+                        }
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(Capsule().fill(TgTheme.tint))
+                    }
+                } else if isBuffering || isPreparingStream {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                            .tint(.white)
+                            .scaleEffect(1.25)
+                        Text(bufferingStatusText)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white.opacity(0.92))
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 14)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.62)))
+                    .allowsHitTesting(false)
+                }
+
+                if showControls {
+                    controlsOverlay
+                        .transition(.opacity)
+                }
             }
         }
         .statusBarHidden(!showControls)
@@ -406,6 +720,7 @@ struct TgVideoPlayerView: View {
             speedTracker.attach(player: coordinator.player)
 
             coordinator.onTimeUpdate = { cur, dur, buf in
+                guard coordinator.streamGeneration == streamGeneration, !isPreparingStream else { return }
                 currentTime = cur
                 if dur > 0 && !usingRemux {
                     knownDuration = dur
@@ -417,10 +732,18 @@ struct TgVideoPlayerView: View {
                 syncSpeedTrackerState()
             }
             coordinator.onError = { msg in
-                isPreparingStream = false
-                isBuffering = false
-                errorMessage = msg
-                syncSpeedTrackerState()
+                attemptStreamRecovery(reason: msg)
+            }
+            coordinator.onStallTimeout = {
+                guard isViewVisible, !isScrubbing, !isPreparingStream else { return }
+                if speedTracker.isTracking,
+                   speedTracker.bytesPerSecond > 64 * 1024,
+                   !stallGraceUsedForCurrentStream {
+                    stallGraceUsedForCurrentStream = true
+                    coordinator.evaluateStallWatchdog()
+                    return
+                }
+                attemptStreamRecovery(reason: "视频流缓冲超时")
             }
             coordinator.onRestoreFromPiP = {
                 if tg.activeVideo == nil {
@@ -440,12 +763,14 @@ struct TgVideoPlayerView: View {
             }
 
             let saved = tg.savedPosition(chatId: target.chatId, messageId: target.messageId)
+            coordinator.recoveryPolicy.resetAll()
             startStream(forceRemux: target.media.needsRemux, startAt: saved, refreshTicket: false)
             scheduleAutoHideControls()
         }
         .onDisappear {
             isViewVisible = false
             controlsHideTask?.cancel()
+            remuxSeekDebounceTask?.cancel()
             streamLoadTask?.cancel()
             downloadTask?.cancel()
             cancelLongPressBoostIfNeeded()
@@ -457,6 +782,7 @@ struct TgVideoPlayerView: View {
                 duration: effectiveDuration
             )
             if !coordinator.isPiPActive {
+                activeVideoAsset = nil
                 coordinator.stop()
             }
             RelayOrientationLock.restorePortrait()
@@ -561,6 +887,20 @@ struct TgVideoPlayerView: View {
             }
             .padding(.horizontal, 18)
             .padding(.top, 12)
+            .background {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        scheduleAutoHideControls()
+                    }
+            }
+            .background(
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { topBarHeight = proxy.size.height }
+                        .onChange(of: proxy.size.height) { _, newVal in topBarHeight = newVal }
+                }
+            )
 
             Spacer()
 
@@ -607,29 +947,33 @@ struct TgVideoPlayerView: View {
                         .font(.system(size: 12.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(.white)
 
-                    Slider(
-                        value: Binding(
-                            get: { min(displayedCurrentTime, max(effectiveDuration, 1)) },
-                            set: { newVal in
-                                isScrubbing = true
-                                scrubTarget = newVal
-                            }
-                        ),
-                        in: 0...max(effectiveDuration, max(displayedCurrentTime + 1, 1)),
-                        onEditingChanged: { editing in
-                            if editing {
+                    RelayMediaScrubBar(
+                        currentTime: displayedCurrentTime,
+                        duration: scrubMaxDuration,
+                        bufferedTime: scrubBufferedTime,
+                        tintColor: TgTheme.tint,
+                        videoAsset: activeVideoAsset ?? coordinator.player.currentItem?.asset,
+                        enableFramePreview: !usingRemux,
+                        fallbackPoster: cachedPosterImage,
+                        onScrubStateChanged: { active in
+                            if active {
                                 scrubTarget = displayedCurrentTime
                                 isScrubbing = true
                                 controlsHideTask?.cancel()
-                            } else if isScrubbing {
-                                let dest = scrubTarget
+                                coordinator.beginScrub()
+                            } else {
                                 isScrubbing = false
-                                seek(to: dest)
+                                coordinator.endScrubWithoutSeek()
                                 scheduleAutoHideControls()
                             }
+                        },
+                        onScrubPositionChanged: { seconds in
+                            scrubTarget = seconds
+                        },
+                        onSeekCommitted: { committedSeconds in
+                            seek(to: committedSeconds)
                         }
                     )
-                    .tint(TgTheme.tint)
 
                     Text(TgFormatters.formatDuration(effectiveDuration))
                         .font(.system(size: 12.5, weight: .medium, design: .monospaced))
@@ -637,8 +981,9 @@ struct TgVideoPlayerView: View {
                 }
 
                 HStack {
-                    if bufferedTime > displayedCurrentTime + 1 {
-                        Text("已超前缓冲 +\(Int(bufferedTime - displayedCurrentTime))s")
+                    let aheadSeconds = max(bufferedTime - displayedCurrentTime, coordinator.bufferedAheadSeconds)
+                    if aheadSeconds > 1 {
+                        Text("已超前缓冲 +\(Int(aheadSeconds))s")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.white.opacity(0.68))
                     } else {
@@ -707,12 +1052,26 @@ struct TgVideoPlayerView: View {
             }
             .padding(.horizontal, 18)
             .padding(.bottom, 18)
+            .background {
+                ZStack {
+                    LinearGradient(
+                        colors: [.clear, .black.opacity(0.75)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    Color.black.opacity(0.001)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            scheduleAutoHideControls()
+                        }
+                }
+            }
             .background(
-                LinearGradient(
-                    colors: [.clear, .black.opacity(0.75)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { bottomControlsHeight = proxy.size.height }
+                        .onChange(of: proxy.size.height) { _, newVal in bottomControlsHeight = newVal }
+                }
             )
         }
     }
@@ -720,6 +1079,7 @@ struct TgVideoPlayerView: View {
     // MARK: - Gesture Handlers
 
     private func handleSingleTap() {
+        guard !isScrubbing else { return }
         let action = gestureState.handleSingleTap()
         if case .toggleControls(let visible) = action {
             withAnimation(.easeInOut(duration: 0.2)) {
@@ -764,10 +1124,11 @@ struct TgVideoPlayerView: View {
     }
 
     private func handleHorizontalPanChanged(_ translationX: CGFloat) {
-        guard !gestureState.isLongPressSpeeding else { return }
+        guard !gestureState.isLongPressSpeeding, !isScrubbing else { return }
         if panSeekOriginTime == nil {
             panSeekOriginTime = usingRemux ? (remuxBaseOffset + currentTime) : currentTime
             controlsHideTask?.cancel()
+            coordinator.beginScrub()
         }
         let dur = max(effectiveDuration, 60)
         let delta = Double(translationX / 320.0) * min(180.0, dur * 0.25)
@@ -776,11 +1137,14 @@ struct TgVideoPlayerView: View {
     }
 
     private func handleHorizontalPanEnded(_ translationX: CGFloat, committed: Bool) {
+        let didBeginPanScrub = (panSeekOriginTime != nil)
         let dest = gestureSeekPreview
         gestureSeekPreview = nil
         panSeekOriginTime = nil
         if committed, let dest {
             seek(to: dest)
+        } else if didBeginPanScrub {
+            coordinator.endScrubWithoutSeek()
         }
         if showControls {
             scheduleAutoHideControls()
@@ -795,22 +1159,32 @@ struct TgVideoPlayerView: View {
     // MARK: - Playback & Seek Actions
 
     private func startStream(forceRemux: Bool, startAt: Double, refreshTicket: Bool = false) {
+        remuxSeekDebounceTask?.cancel()
+        remuxSeekDebounceTask = nil
         streamLoadTask?.cancel()
-        streamGeneration &+= 1
-        let gen = streamGeneration
+
+        let gen = coordinator.prepareForStreamSwitch()
+        streamGeneration = gen
+        activeVideoAsset = nil
+        stallGraceUsedForCurrentStream = false
 
         cancelLongPressBoostIfNeeded()
         usingRemux = forceRemux
         isPreparingStream = true
         isBuffering = true
         errorMessage = nil
-        remuxBaseOffset = forceRemux ? max(0, startAt) : 0
-        currentTime = 0
+
+        let clampedStart = max(0, startAt.isFinite ? startAt : 0)
+        remuxBaseOffset = forceRemux ? clampedStart : 0
+        currentTime = forceRemux ? 0 : (clampedStart > 1.5 ? clampedStart : 0)
+        bufferedTime = forceRemux ? clampedStart : 0
         speedTracker.reset()
         syncSpeedTrackerState()
 
+        // Concurrent prewarm (30s per-video cooldown & concurrency window protected in TgStore)
+        tg.prewarmVideo(chatId: target.chatId, messageId: target.messageId)
+
         let rate = selectedRate
-        let clampedStart = max(0, startAt)
         streamLoadTask = Task {
             do {
                 let url = try await tg.resolvedStreamURL(
@@ -820,7 +1194,7 @@ struct TgVideoPlayerView: View {
                     startSeconds: forceRemux ? clampedStart : 0,
                     forceRefreshTicket: refreshTicket
                 )
-                guard !Task.isCancelled, gen == streamGeneration else { return }
+                guard !Task.isCancelled, gen == coordinator.streamGeneration else { return }
                 isPreparingStream = false
                 coordinator.load(
                     url: url,
@@ -828,17 +1202,107 @@ struct TgVideoPlayerView: View {
                     isDirectRange: !forceRemux,
                     playbackRate: rate
                 )
+                activeVideoAsset = coordinator.player.currentItem?.asset
                 isPlaying = true
                 syncSpeedTrackerState()
             } catch is CancellationError {
                 return
             } catch {
-                guard gen == streamGeneration else { return }
-                isPreparingStream = false
-                isBuffering = false
-                errorMessage = error.localizedDescription
-                syncSpeedTrackerState()
+                guard gen == coordinator.streamGeneration else { return }
+                if Self.isNonTransientError(error) {
+                    isPreparingStream = false
+                    isBuffering = false
+                    errorMessage = error.localizedDescription
+                    syncSpeedTrackerState()
+                } else {
+                    attemptStreamRecovery(reason: error.localizedDescription)
+                }
             }
+        }
+    }
+
+    private static func isNonTransientError(_ error: Error) -> Bool {
+        guard let apiError = error as? RelayAPIError else { return false }
+        switch apiError {
+        case .invalidURL, .unauthorized:
+            return true
+        case .server(let status, _):
+            return [400, 401, 403, 404].contains(status)
+        case .decoding, .transport:
+            return false
+        }
+    }
+
+    private func attemptStreamRecovery(reason: String) {
+        guard isViewVisible else { return }
+        let resumeAt = displayedCurrentTime
+        if let delay = coordinator.recoveryPolicy.nextReconnectDelay() {
+            remuxSeekDebounceTask?.cancel()
+            remuxSeekDebounceTask = nil
+            streamLoadTask?.cancel()
+
+            let gen = coordinator.prepareForStreamSwitch()
+            streamGeneration = gen
+            activeVideoAsset = nil
+            stallGraceUsedForCurrentStream = false
+
+            isPreparingStream = true
+            isBuffering = true
+            errorMessage = nil
+
+            let clampedResume = max(0, resumeAt.isFinite ? resumeAt : 0)
+            let forceRemux = usingRemux
+            remuxBaseOffset = forceRemux ? clampedResume : 0
+            currentTime = forceRemux ? 0 : (clampedResume > 1.5 ? clampedResume : 0)
+            bufferedTime = forceRemux ? clampedResume : 0
+            speedTracker.reset()
+            syncSpeedTrackerState()
+
+            let rate = selectedRate
+            streamLoadTask = Task {
+                do {
+                    try await Task.sleep(for: .seconds(delay))
+                    guard !Task.isCancelled, gen == coordinator.streamGeneration else { return }
+                    let url = try await tg.resolvedStreamURL(
+                        chatId: target.chatId,
+                        messageId: target.messageId,
+                        forceRemux: forceRemux,
+                        startSeconds: forceRemux ? clampedResume : 0,
+                        forceRefreshTicket: true
+                    )
+                    guard !Task.isCancelled, gen == coordinator.streamGeneration else { return }
+                    isPreparingStream = false
+                    coordinator.load(
+                        url: url,
+                        initialSeekSeconds: forceRemux ? 0 : clampedResume,
+                        isDirectRange: !forceRemux,
+                        playbackRate: rate
+                    )
+                    activeVideoAsset = coordinator.player.currentItem?.asset
+                    isPlaying = true
+                    syncSpeedTrackerState()
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard gen == coordinator.streamGeneration else { return }
+                    if Self.isNonTransientError(error) {
+                        isPreparingStream = false
+                        isBuffering = false
+                        errorMessage = error.localizedDescription
+                        syncSpeedTrackerState()
+                    } else {
+                        attemptStreamRecovery(reason: error.localizedDescription)
+                    }
+                }
+            }
+        } else if !usingRemux {
+            coordinator.recoveryPolicy.resetReconnectAttempts()
+            startStream(forceRemux: true, startAt: resumeAt, refreshTicket: true)
+        } else {
+            isPreparingStream = false
+            isBuffering = false
+            errorMessage = reason
+            syncSpeedTrackerState()
         }
     }
 
@@ -864,29 +1328,43 @@ struct TgVideoPlayerView: View {
     }
 
     private func seek(to seconds: Double) {
-        let clamped = max(0, seconds)
+        let clamped = max(0, seconds.isFinite ? seconds : 0)
         speedTracker.reset()
         if usingRemux {
-            // Instant FFmpeg -ss Range jump on Relay server
-            startStream(forceRemux: true, startAt: clamped, refreshTicket: false)
+            // Debounce Remux seeks (150ms) and immediately fence off old stream callbacks to prevent FFmpeg storms
+            remuxSeekDebounceTask?.cancel()
+            streamLoadTask?.cancel()
+            let gen = coordinator.prepareForStreamSwitch()
+            streamGeneration = gen
+            activeVideoAsset = nil
+            stallGraceUsedForCurrentStream = false
+            remuxBaseOffset = clamped
+            currentTime = 0
+            bufferedTime = clamped
+            isPreparingStream = true
+            isBuffering = true
+            errorMessage = nil
+            syncSpeedTrackerState()
+
+            remuxSeekDebounceTask = Task {
+                do {
+                    try await Task.sleep(for: .milliseconds(150))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, gen == coordinator.streamGeneration else { return }
+                startStream(forceRemux: true, startAt: clamped, refreshTicket: false)
+            }
         } else {
+            currentTime = clamped
             if isPlaying {
                 isBuffering = true
                 syncSpeedTrackerState()
             }
-            let cm = CMTime(seconds: clamped, preferredTimescale: 600)
             let rate = gestureState.activeBoostRate ?? selectedRate
             let shouldResume = isPlaying
-            let playerCoordinator = coordinator
-            playerCoordinator.desiredRate = selectedRate
-            playerCoordinator.player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
-                Task { @MainActor in
-                    if shouldResume && playerCoordinator.shouldPlayWhenReady {
-                        playerCoordinator.player.rate = rate
-                    }
-                    playerCoordinator.refreshBufferingState(force: true)
-                }
-            }
+            coordinator.desiredRate = selectedRate
+            _ = coordinator.seek(to: clamped, rate: rate, shouldResume: shouldResume)
         }
         if showControls {
             scheduleAutoHideControls()

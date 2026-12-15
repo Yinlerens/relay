@@ -248,6 +248,7 @@ export interface TgStreamDescriptor {
 }
 
 export interface TgRangeStreamHandle {
+  cacheKey?: string;
   start: number;
   end: number;
   totalSize: number;

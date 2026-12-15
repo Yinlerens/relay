@@ -57,10 +57,14 @@ final class TgStore {
     @ObservationIgnored private var bootstrappedServerScope: String? = nil
     @ObservationIgnored private var mediaTicketCache: [String: CachedMediaTicket] = [:]
     @ObservationIgnored private var seenMessageIdsByChat: [Int: Set<Int>] = [:]
+    @ObservationIgnored private var prewarmLastTriggeredAt: [String: Date] = [:]
+    @ObservationIgnored private var inFlightPrewarmKeys: Set<String> = []
 
     private static let resumeDefaultsKeyV1 = "relay.tg.playbackPositions.v1"
     private static let resumeDefaultsKeyV2 = "relay.tg.playbackPositions.v2"
     private static let ticketRefreshMarginMs: Double = 30_000
+    private static let prewarmCooldownSeconds: TimeInterval = 30
+    private static let maxConcurrentPrewarms: Int = 3
 
     init(
         userDefaults: UserDefaults = .standard,
@@ -441,15 +445,45 @@ final class TgStore {
     }
 
     func prewarmVideo(chatId: Int, messageId: Int) {
-        guard api != nil else { return }
-        Task {
-            _ = try? await request(
+        _ = triggerPrewarmVideo(chatId: chatId, messageId: messageId)
+    }
+
+    /// Triggers `/api/tg/prewarm` with per-video `30s` cooldown deduplication and concurrency window protection.
+    @discardableResult
+    func triggerPrewarmVideo(chatId: Int, messageId: Int, now: Date = Date()) -> Bool {
+        guard let api else { return false }
+        let key = "\(api.cacheScopeKey)|\(chatId):\(messageId)"
+
+        if inFlightPrewarmKeys.contains(key) {
+            return false
+        }
+        if let lastTriggered = prewarmLastTriggeredAt[key],
+           now.timeIntervalSince(lastTriggered) < Self.prewarmCooldownSeconds {
+            return false
+        }
+        guard inFlightPrewarmKeys.count < Self.maxConcurrentPrewarms else {
+            return false
+        }
+
+        prewarmLastTriggeredAt[key] = now
+        if prewarmLastTriggeredAt.count > 128 {
+            prewarmLastTriggeredAt = prewarmLastTriggeredAt.filter {
+                now.timeIntervalSince($0.value) < Self.prewarmCooldownSeconds
+            }
+        }
+        inFlightPrewarmKeys.insert(key)
+
+        Task { @MainActor [weak self] in
+            defer { self?.inFlightPrewarmKeys.remove(key) }
+            guard let self else { return }
+            _ = try? await self.request(
                 "/api/tg/prewarm/\(chatId)/\(messageId)",
                 method: "POST",
                 timeout: 15,
                 as: TgOkResponse.self
             )
         }
+        return true
     }
 
     // MARK: - Bootstrap & Dialogs

@@ -563,6 +563,8 @@ struct RelayVideoGestureOverlay: UIViewRepresentable {
     var onHorizontalPanChanged: @MainActor (CGFloat) -> Void
     var onHorizontalPanEnded: @MainActor (CGFloat, Bool) -> Void
     var onVerticalDismissEnded: (@MainActor () -> Void)? = nil
+    var excludedTopHeight: CGFloat = 0
+    var excludedBottomHeight: CGFloat = 0
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -721,6 +723,20 @@ struct RelayVideoGestureOverlay: UIViewRepresentable {
         // MARK: - UIGestureRecognizerDelegate
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if Self.isInsideInteractiveControl(touch.view, stopAt: gestureRecognizer.view) {
+                return false
+            }
+
+            if let view = gestureRecognizer.view {
+                let location = touch.location(in: view)
+                if parent.excludedTopHeight > 0 && location.y <= parent.excludedTopHeight {
+                    return false
+                }
+                if parent.excludedBottomHeight > 0 && location.y >= view.bounds.height - parent.excludedBottomHeight {
+                    return false
+                }
+            }
+
             guard gestureRecognizer === pan || gestureRecognizer === longPress,
                   let view = gestureRecognizer.view else {
                 return true
@@ -737,6 +753,17 @@ struct RelayVideoGestureOverlay: UIViewRepresentable {
                 return false
             }
             return true
+        }
+
+        private static func isInsideInteractiveControl(_ touchedView: UIView?, stopAt rootView: UIView?) -> Bool {
+            var cursor = touchedView
+            while let current = cursor, current !== rootView {
+                if current is UIControl {
+                    return true
+                }
+                cursor = current.superview
+            }
+            return false
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
