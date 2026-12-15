@@ -199,11 +199,12 @@ final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControllerDeleg
         }
         failedToEndObserver = failedToken
 
+        let tokenBoxes = [
+            ParkVideoNotificationTokenBox(token: stalledToken),
+            ParkVideoNotificationTokenBox(token: failedToken),
+        ]
         notificationTokensLock.withLock { tokens in
-            tokens = [
-                ParkVideoNotificationTokenBox(token: stalledToken),
-                ParkVideoNotificationTokenBox(token: failedToken),
-            ]
+            tokens = tokenBoxes
         }
 
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
