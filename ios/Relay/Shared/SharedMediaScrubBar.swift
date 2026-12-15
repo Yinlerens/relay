@@ -80,7 +80,7 @@ struct RelayScrubBarStateMachine: Equatable, Sendable {
     /// Locks `lockedDuration` for the entire scrub session so external updates cannot shift the range.
     @discardableResult
     mutating func begin(atFraction fraction: Double, currentTime: Double, duration: Double) -> Double? {
-        let safeDuration = sanitizeSeconds(duration)
+        let safeDuration = Self.sanitizeSeconds(duration)
         guard safeDuration > 0 else { return nil }
         lockedDuration = safeDuration
         originalSeconds = Self.clamp(currentTime, duration: safeDuration)

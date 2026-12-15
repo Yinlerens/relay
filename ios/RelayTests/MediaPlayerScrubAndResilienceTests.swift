@@ -403,7 +403,7 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         .padding(.horizontal, 16)
         .frame(width: 390, height: 120, alignment: .bottom)
 
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 160))
+        let window = makeTestWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 160))
         let host = UIHostingController(rootView: scrubBar)
         window.rootViewController = host
         window.makeKeyAndVisible()
@@ -709,7 +709,7 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         let model = ScrubBarDynamicModel()
         let recorder = ScrubTestRecorder()
 
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 160))
+        let window = makeTestWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 160))
         let host = UIHostingController(rootView: ScrubBarDynamicHostView(model: model, recorder: recorder))
         window.rootViewController = host
         window.makeKeyAndVisible()
@@ -733,7 +733,9 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
 
         // Suddenly drop duration to 0 while actively scrubbing (e.g. stream reset / invalidation)
         model.duration = 0
-        try await Task.sleep(for: .milliseconds(80))
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(120))
         host.view.layoutIfNeeded()
 
         XCTAssertEqual(recorder.states, [true, false], "Scrubbing must reset cleanly when duration becomes invalid")
@@ -776,6 +778,18 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    @MainActor
+    private func makeTestWindow(frame: CGRect) -> UIWindow {
+        if let scene = UIApplication.shared.connectedScenes
+            .compactMap({ $0 as? UIWindowScene })
+            .first {
+            let window = UIWindow(windowScene: scene)
+            window.frame = frame
+            return window
+        }
+        return UIWindow(frame: frame)
+    }
 
     @MainActor
     private func findFirstSubview<T: UIView>(ofType type: T.Type, in root: UIView) -> T? {

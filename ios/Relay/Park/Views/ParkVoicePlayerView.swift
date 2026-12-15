@@ -140,7 +140,7 @@ final class ParkVoiceAudioEngine {
         }
     }
 
-    static func matchingCue(in cues: [ParkSubtitleCue], at seconds: Double) -> ParkSubtitleCue? {
+    nonisolated static func matchingCue(in cues: [ParkSubtitleCue], at seconds: Double) -> ParkSubtitleCue? {
         let safe = seconds.isFinite ? max(0, seconds) : 0
         return cues.last(where: { safe >= $0.startTime && safe <= $0.endTime + 0.5 })
     }
