@@ -3,6 +3,7 @@ import SwiftUI
 enum GameModule: String, CaseIterable, Identifiable, Sendable {
     case wuwa
     case zzz
+    case silver
 
     var id: String { rawValue }
 
@@ -10,6 +11,7 @@ enum GameModule: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .wuwa: return "鸣潮"
         case .zzz: return "绝区零"
+        case .silver: return "白银之城"
         }
     }
 
@@ -17,6 +19,7 @@ enum GameModule: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .wuwa: return "waveform.circle.fill"
         case .zzz: return "opticaldisc.fill"
+        case .silver: return "magnifyingglass.circle.fill"
         }
     }
 
@@ -24,6 +27,7 @@ enum GameModule: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .wuwa: return Color(hex: 0x2B93CF)
         case .zzz: return ZzzStyle.accent
+        case .silver: return SilverStyle.accentRaw
         }
     }
 }
@@ -32,7 +36,7 @@ struct GameModuleSwitcherPill: View {
     @Binding var selection: GameModule
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             ForEach(GameModule.allCases) { item in
                 let active = selection == item
                 Button {
@@ -42,14 +46,16 @@ struct GameModuleSwitcherPill: View {
                         selection = item
                     }
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Image(systemName: item.symbol)
-                            .font(.system(size: 12, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                         Text(item.title)
-                            .font(.system(size: 13, weight: active ? .semibold : .medium))
+                            .font(.system(size: 12.5, weight: active ? .semibold : .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .foregroundStyle(active ? Palette.textPrimary : Palette.textSecondary)
-                    .padding(.horizontal, 11)
+                    .padding(.horizontal, 8.5)
                     .padding(.vertical, 6)
                     .background {
                         if active {
@@ -80,6 +86,11 @@ struct GamesRootView: View {
                 )
             case .zzz:
                 ZzzRootView(
+                    showSettings: $showSettings,
+                    gameSelection: $selectedGame
+                )
+            case .silver:
+                SilverRootView(
                     showSettings: $showSettings,
                     gameSelection: $selectedGame
                 )

@@ -25,6 +25,7 @@ import type {
   MessageStatus,
   RelayDatabaseOptions,
   SessionSummary,
+  SilverPullRecord,
   UploadRecord,
   WuwaPullRecord,
   WuwaResonatorHistoryEntry,
@@ -36,6 +37,7 @@ export type {
   MessageStatus,
   RelayDatabaseOptions,
   SessionSummary,
+  SilverPullRecord,
   UploadRecord,
   WuwaPullRecord,
   WuwaResonatorHistoryEntry,
@@ -342,6 +344,20 @@ export class RelayDatabase {
     total: number;
   } {
     return this.games.mergeZzzAgentHistory(entries);
+  }
+
+  // MARK: - Silver Palace (白银之城)
+
+  countSilverPulls(roleId?: string): number {
+    return this.games.countSilverPulls(roleId);
+  }
+
+  listSilverPulls(roleId?: string): SilverPullRecord[] {
+    return this.games.listSilverPulls(roleId);
+  }
+
+  mergeSilverPulls(records: SilverPullRecord[]): { added: number; total: number } {
+    return this.games.mergeSilverPulls(records);
   }
 
   close(): void {

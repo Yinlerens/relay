@@ -240,7 +240,7 @@ final class TgTests: XCTestCase {
         XCTAssertEqual(HomeSection.tg.title, "TG")
         XCTAssertEqual(HomeSection.games.title, "游戏")
         XCTAssertEqual(HomeSection.search.title, "搜索")
-        XCTAssertEqual(GameModule.allCases, [.wuwa, .zzz])
+        XCTAssertEqual(GameModule.allCases, [.wuwa, .zzz, .silver])
     }
 
     func testTgTimelineGrouperMergesAlbumsAndInsertsDateHeaders() {

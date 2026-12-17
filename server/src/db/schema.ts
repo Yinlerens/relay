@@ -159,6 +159,20 @@ export function initializeDatabase(
       discs_json TEXT NOT NULL DEFAULT '[]',
       detail_json TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS silver_pulls (
+      id TEXT PRIMARY KEY,
+      role_id TEXT NOT NULL,
+      pool_id INTEGER NOT NULL,
+      pool_type_name TEXT NOT NULL DEFAULT '',
+      item_type_name TEXT NOT NULL DEFAULT '',
+      item_name TEXT NOT NULL,
+      level INTEGER NOT NULL DEFAULT 0,
+      pulled_at TEXT NOT NULL,
+      seq INTEGER NOT NULL DEFAULT 1,
+      occurrence INTEGER NOT NULL DEFAULT 1,
+      imported_at TEXT NOT NULL DEFAULT ''
+    );
   `);
 
   const readColumns = (table: string): Set<string> =>
@@ -217,6 +231,10 @@ export function initializeDatabase(
       ON wuwa_resonator_history(game_role_id, resonator_id, recorded_at DESC, id DESC);
     CREATE INDEX IF NOT EXISTS idx_zzz_hist_role_agent
       ON zzz_agent_history(game_role_id, agent_id, recorded_at DESC, id DESC);
+    CREATE INDEX IF NOT EXISTS idx_silver_pulls_time
+      ON silver_pulls(pulled_at DESC, seq DESC);
+    CREATE INDEX IF NOT EXISTS idx_silver_pulls_role_pool
+      ON silver_pulls(role_id, pool_id, pulled_at DESC, seq DESC);
   `);
 
   const versionRow = db.prepare("PRAGMA user_version").get() as { user_version?: number } | undefined;

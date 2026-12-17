@@ -44,6 +44,7 @@ export interface AppConfig {
   tgEnabled?: boolean;
   tgCacheMaxBytes?: number;
   tgDownloadPoolSize?: number;
+  silverPalaceLogDir?: string | null;
 }
 
 export function isLoopbackHost(host: string | undefined): boolean {
@@ -186,6 +187,24 @@ export function loadConfig(): AppConfig {
     ? Math.min(12, Math.max(2, rawPoolSize))
     : 8;
 
+  const rawSilverLogDir = (process.env.SILVER_PALACE_LOG_DIR || "").trim();
+  let silverPalaceLogDir: string | null = null;
+  if (rawSilverLogDir) {
+    silverPalaceLogDir = path.resolve(rawSilverLogDir);
+  } else if (process.platform === "win32") {
+    const candidates = [
+      "D:\\Program Files\\SilverPalaceGames\\Silver Palace\\SilverPalace\\Saved\\Logs",
+      "C:\\Program Files\\SilverPalaceGames\\Silver Palace\\SilverPalace\\Saved\\Logs",
+      "E:\\Program Files\\SilverPalaceGames\\Silver Palace\\SilverPalace\\Saved\\Logs",
+    ];
+    for (const candidate of candidates) {
+      if (fs.existsSync(candidate)) {
+        silverPalaceLogDir = candidate;
+        break;
+      }
+    }
+  }
+
   return {
     host,
     port,
@@ -214,6 +233,7 @@ export function loadConfig(): AppConfig {
     tgEnabled,
     tgCacheMaxBytes,
     tgDownloadPoolSize,
+    silverPalaceLogDir,
   };
 }
 

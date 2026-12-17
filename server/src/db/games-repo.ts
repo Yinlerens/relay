@@ -2,6 +2,7 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import {
   compareRecordedAtAsc,
   safeJson,
+  type SilverPullRecord,
   type WuwaPullRecord,
   type WuwaResonatorHistoryEntry,
   type ZzzAgentHistoryEntry,
@@ -89,6 +90,12 @@ export class GamesRepository {
   private readonly stmtDeleteZzzHistGroup: StatementSync;
   private readonly stmtInsertZzzHist: StatementSync;
 
+  private readonly stmtListSilverPulls: StatementSync;
+  private readonly stmtListSilverPullsByRole: StatementSync;
+  private readonly stmtCountSilverPulls: StatementSync;
+  private readonly stmtCountSilverPullsByRole: StatementSync;
+  private readonly stmtInsertSilverPull: StatementSync;
+
   constructor(private readonly db: DatabaseSync) {
     this.stmtListWuwaPulls = db.prepare(
       `SELECT * FROM wuwa_pulls ORDER BY pulled_at DESC, occurrence DESC, id DESC`
@@ -157,6 +164,23 @@ export class GamesRepository {
         level, rank, weapon_name, weapon_level, weapon_star,
         valid_hits, equip_rating, properties_json, discs_json, detail_json
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    this.stmtListSilverPulls = db.prepare(
+      `SELECT * FROM silver_pulls ORDER BY pulled_at DESC, seq DESC, id DESC`
+    );
+    this.stmtListSilverPullsByRole = db.prepare(
+      `SELECT * FROM silver_pulls WHERE role_id = ? ORDER BY pulled_at DESC, seq DESC, id DESC`
+    );
+    this.stmtCountSilverPulls = db.prepare(`SELECT COUNT(*) AS cnt FROM silver_pulls`);
+    this.stmtCountSilverPullsByRole = db.prepare(
+      `SELECT COUNT(*) AS cnt FROM silver_pulls WHERE role_id = ?`
+    );
+    this.stmtInsertSilverPull = db.prepare(
+      `INSERT OR IGNORE INTO silver_pulls (
+        id, role_id, pool_id, pool_type_name, item_type_name,
+        item_name, level, pulled_at, seq, occurrence, imported_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
   }
 
@@ -584,5 +608,81 @@ export class GamesRepository {
     }
 
     return { added: netAdded, total: this.countZzzAgentHistory() };
+  }
+
+  private mapSilverPull(row: Record<string, unknown>): SilverPullRecord {
+    return {
+      id: String(row.id),
+      roleId: String(row.role_id),
+      poolId: Number(row.pool_id),
+      poolTypeName: String(row.pool_type_name || ""),
+      itemTypeName: String(row.item_type_name || ""),
+      itemName: String(row.item_name || ""),
+      level: Number(row.level || 0),
+      pulledAt: String(row.pulled_at),
+      seq: Number(row.seq || 1),
+      occurrence: Number(row.occurrence || 1),
+      importedAt: String(row.imported_at || ""),
+    };
+  }
+
+  countSilverPulls(roleId?: string): number {
+    const trimmed = roleId?.trim();
+    const row = (
+      trimmed ? this.stmtCountSilverPullsByRole.get(trimmed) : this.stmtCountSilverPulls.get()
+    ) as { cnt?: number } | undefined;
+    return Number(row?.cnt || 0);
+  }
+
+  listSilverPulls(roleId?: string): SilverPullRecord[] {
+    const trimmed = roleId?.trim();
+    const rows = (
+      trimmed ? this.stmtListSilverPullsByRole.all(trimmed) : this.stmtListSilverPulls.all()
+    ) as Record<string, unknown>[];
+    return rows.map((row) => this.mapSilverPull(row));
+  }
+
+  mergeSilverPulls(records: SilverPullRecord[]): { added: number; total: number } {
+    if (records.length === 0) {
+      return { added: 0, total: this.countSilverPulls() };
+    }
+
+    let added = 0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const rec of records) {
+        if (!rec || typeof rec !== "object") continue;
+        const id = typeof rec.id === "string" ? rec.id.trim() : "";
+        const roleId = typeof rec.roleId === "string" ? rec.roleId.trim() : "";
+        const itemName = typeof rec.itemName === "string" ? rec.itemName.trim() : "";
+        const pulledAt = typeof rec.pulledAt === "string" ? rec.pulledAt.trim() : "";
+        if (!id || !roleId || !itemName || !pulledAt) continue;
+
+        const poolId = toSafeInt(rec.poolId, Number.NaN);
+        const level = toSafeInt(rec.level, Number.NaN);
+        if (!Number.isFinite(poolId) || !Number.isFinite(level)) continue;
+
+        const res = this.stmtInsertSilverPull.run(
+          id,
+          roleId,
+          poolId,
+          String(rec.poolTypeName || ""),
+          String(rec.itemTypeName || ""),
+          itemName,
+          Math.max(0, Math.min(10, level)),
+          pulledAt,
+          Math.max(1, toSafeInt(rec.seq, 1)),
+          Math.max(1, toSafeInt(rec.occurrence, 1)),
+          String(rec.importedAt || "")
+        );
+        added += Number(res.changes || 0);
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+
+    return { added, total: this.countSilverPulls() };
   }
 }

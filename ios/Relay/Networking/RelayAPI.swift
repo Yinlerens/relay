@@ -786,4 +786,37 @@ struct RelayAPI: Sendable {
         request.httpBody = try JSONEncoder().encode(ZzzSyncPushRequest(histories: histories))
         return try await send(request, as: ZzzSyncPushResponse.self)
     }
+
+    // MARK: Silver Palace (白银之城) Sync & Local Log Scanner endpoints
+
+    func fetchSilverSync(roleId: String? = nil) async throws -> SilverSyncPayload {
+        let items = (roleId?.isEmpty == false)
+            ? [URLQueryItem(name: "roleId", value: roleId!)]
+            : nil
+        var request = authorizedRequest("/api/silver/sync", queryItems: items)
+        request.timeoutInterval = 45
+        return try await send(request, as: SilverSyncPayload.self)
+    }
+
+    func pushSilverSync(pulls: [SilverPullRecord]) async throws -> SilverSyncPushResponse {
+        var request = authorizedRequest("/api/silver/sync", method: "POST")
+        request.timeoutInterval = 60
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(SilverSyncPushRequest(pulls: pulls))
+        return try await send(request, as: SilverSyncPushResponse.self)
+    }
+
+    func fetchSilverLocalStatus() async throws -> SilverLocalStatusResponse {
+        var request = authorizedRequest("/api/silver/local-status")
+        request.timeoutInterval = 15
+        return try await send(request, as: SilverLocalStatusResponse.self)
+    }
+
+    func scanSilverPalaceLocal() async throws -> SilverLocalScanResponse {
+        var request = authorizedRequest("/api/silver/scan-local", method: "POST")
+        request.timeoutInterval = 90
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+        return try await send(request, as: SilverLocalScanResponse.self)
+    }
 }

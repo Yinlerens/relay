@@ -58,6 +58,20 @@ export interface ZzzAgentHistoryEntry {
   detail: Record<string, unknown> | null;
 }
 
+export interface SilverPullRecord {
+  id: string;
+  roleId: string;
+  poolId: number;
+  poolTypeName: string;
+  itemTypeName: string;
+  itemName: string;
+  level: number;
+  pulledAt: string;
+  seq: number;
+  occurrence: number;
+  importedAt: string;
+}
+
 export interface SessionSummary {
   id: string;
   agentId: string;

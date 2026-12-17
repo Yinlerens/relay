@@ -20,6 +20,7 @@ import { registerTavernRoutes } from "./routes/tavern.js";
 import { registerUploadRoutes } from "./routes/uploads.js";
 import { registerWuwaRoutes } from "./routes/wuwa.js";
 import { registerZzzRoutes } from "./routes/zzz.js";
+import { registerSilverRoutes } from "./routes/silver.js";
 import { registerTgRoutes } from "./routes/tg.js";
 import { SwarmManager } from "./swarm/manager.js";
 import { registerSwarmMcpRoutes } from "./swarm/mcp.js";
@@ -58,6 +59,7 @@ export interface CreateRelayServerOptions {
   allowLegacyTgInternalToken?: boolean;
   cancelGraceMs?: number;
   onPermissionAudit?: (entry: AcpPermissionAuditEntry) => void;
+  silverFetch?: typeof fetch;
 }
 
 interface TrackedWsClient {
@@ -227,6 +229,12 @@ export async function createRelayServer(
   registerTgRoutes(app, tgBridge, internalSecret);
   registerWuwaRoutes(app, db);
   registerZzzRoutes(app, db);
+  registerSilverRoutes(
+    app,
+    config,
+    db,
+    options?.silverFetch ? { fetchImpl: options.silverFetch } : undefined
+  );
 
   const wsClients = new Set<TrackedWsClient>();
   const wsMaxBufferedBytes =

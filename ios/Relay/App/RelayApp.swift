@@ -25,6 +25,7 @@ struct RelayApp: App {
     @State private var store: AppStore
     @State private var wuwaStore: WuwaStore
     @State private var zzzStore: ZzzStore
+    @State private var silverStore: SilverStore
     @State private var tgStore: TgStore
     @State private var parkStore: ParkStore
     @AppStorage(SettingsKey.appearance) private var appearance: AppearanceMode = .system
@@ -44,6 +45,7 @@ struct RelayApp: App {
         let appStore = AppStore()
         let wuwa = WuwaStore()
         let zzz = ZzzStore()
+        let silver = SilverStore()
         let tg = TgStore()
         let park = ParkStore()
 
@@ -54,6 +56,11 @@ struct RelayApp: App {
         }
         zzz.relayAPIProvider = { [weak appStore] in appStore?.api }
         zzz.onBanner = { [weak appStore] message, isError in
+            appStore?.showBanner(message, isError: isError)
+        }
+        silver.relayAPIProvider = { [weak appStore] in appStore?.api }
+        silver.localAPIProvider = { [weak appStore] in appStore?.localApi }
+        silver.onBanner = { [weak appStore] message, isError in
             appStore?.showBanner(message, isError: isError)
         }
         tg.relayAPIProvider = { [weak appStore] in appStore?.api }
@@ -75,12 +82,18 @@ struct RelayApp: App {
             usageBytes: { await SharedCacheCoordinator.cachesSubdirectoryBytes(named: "ZzzArtCache") },
             clear: { await ZzzImageCache.shared.clear() }
         )
+        SharedCacheCoordinator.shared.register(
+            id: "silver.images",
+            usageBytes: { await SharedCacheCoordinator.cachesSubdirectoryBytes(named: "SilverArtCache") },
+            clear: { await SilverImageCache.shared.clear() }
+        )
         TgImageCache.registerWithSharedCoordinator()
         ParkImageLoader.registerWithCacheCoordinator()
 
         _store = State(initialValue: appStore)
         _wuwaStore = State(initialValue: wuwa)
         _zzzStore = State(initialValue: zzz)
+        _silverStore = State(initialValue: silver)
         _tgStore = State(initialValue: tg)
         _parkStore = State(initialValue: park)
     }
@@ -91,6 +104,7 @@ struct RelayApp: App {
                 .environment(store)
                 .environment(wuwaStore)
                 .environment(zzzStore)
+                .environment(silverStore)
                 .environment(tgStore)
                 .environment(parkStore)
                 .onAppear {
@@ -110,6 +124,7 @@ struct RootView: View {
     @Environment(AppStore.self) private var store
     @Environment(WuwaStore.self) private var wuwaStore
     @Environment(ZzzStore.self) private var zzzStore
+    @Environment(SilverStore.self) private var silverStore
     @Environment(ParkStore.self) private var parkStore
     @Environment(\.scenePhase) private var scenePhase
 
@@ -146,6 +161,12 @@ struct RootView: View {
                     if zzzStore.hasBootstrapped {
                         await zzzStore.syncFromRelayServer()
                     }
+                    if silverStore.hasBootstrapped {
+                        await silverStore.syncFromRelayServer()
+                    }
+                }
+                if store.isLocalNodeConfigured, silverStore.hasBootstrapped {
+                    await silverStore.refreshLocalNodeStatus()
                 }
             }
             .onChange(of: scenePhase) { _, phase in

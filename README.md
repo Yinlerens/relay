@@ -8,7 +8,7 @@
 - `ios/`：Swift 6 / SwiftUI 原生 iOS 客户端，**最低系统要求 iOS 26.0**（基于 Xcode 26 Liquid Glass 材质与 `XcodeGen` 生成工程）：
   - **共享基础设施（`ios/Relay/Shared/`）**：提供带磁盘配额 LRU 淘汰与 `generation` 防回写竞态的图片缓存底座、通用 `AVPlayerLayer` 与横竖屏锁控制器、线程安全日期格式化器、SHA-256 指纹与历史折叠工具及跨模块缓存清理协调器。
   - **核心控制面模块（需配对自托管服务端）**：多 Agent ACP 会话与流式渲染、跨 Agent 蜂群协作、SillyTavern 酒馆桥接、Telegram 客户端；支持同时连接局域网电脑节点（与主服务端按命名空间严格隔离路由与磁盘缓存）。
-  - **独立本地模块（无需配对主服务端即可直接使用）**：鸣潮 / 绝区零本地数值与历史分析、本机隐私聚合搜索与阅读器。
+  - **独立本地模块（无需配对主服务端即可直接使用）**：鸣潮 / 绝区零 / 白银之城本地图鉴、数值与历史分析、本机隐私聚合搜索与阅读器。
 - `.github/workflows/build-ios-ipa.yml`：GitHub Actions `macos-latest` 自动运行单元测试、打包版本化未签名 `.ipa`；仅在 `main` 分支通过串行原子 `release` 阶段发布到 `latest` Release 并更新 SideStore 软件源（保留最近 10 个版本历史）。
 
 ## 安全与沙箱边界说明
