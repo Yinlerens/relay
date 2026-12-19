@@ -244,4 +244,78 @@ final class SilverPalaceTests: XCTestCase {
         XCTAssertTrue(store.isOwned(character: cinderella))
         XCTAssertEqual(store.iconURL(forItemName: "厄什栗"), "https://api.everness.info/sp/head_1501.webp")
     }
+
+    // MARK: - Live-Shape GraphQL Character Detail Decoding
+
+    func testDecodeLiveShapeCharacterDetailWithArrayImpressionsAndNullMaterialLevel() throws {
+        let json = """
+        {
+          "data": {
+            "character": {
+              "id": "1501",
+              "name": "<TextMask MaskID=\\"1\\">",
+              "title": "灰姑娘",
+              "rarity": 5,
+              "birthday": "12月14日",
+              "elementName": "燃烧",
+              "elementDesc": "",
+              "elementIconUrl": "https://api.everness.info/sp/el.webp",
+              "identityName": "<img id=\\"icon_character_charactertype_04\\"/> Outlaw",
+              "identityDesc": "",
+              "identityIconUrl": "",
+              "tagName": "战技输出",
+              "tagDesc": "",
+              "teamHeadIconUrl": "https://api.everness.info/sp/head.webp",
+              "portraitUrl": "https://api.everness.info/sp/portrait.webp",
+              "stats": [
+                { "id": "hp", "name": "生命值", "iconUrl": "", "bShowPercent": false, "values": [705, 5145] }
+              ],
+              "abilities": [
+                {
+                  "type": "passive",
+                  "typeName": "被动技能",
+                  "name": "热失控",
+                  "briefIntro": "淬火状态下提升暴击",
+                  "intro": "完整说明",
+                  "iconUrl": "",
+                  "stats": [
+                    { "id": "s1", "name": "伤害", "bShowPercent": false, "values": ["19.92%", "85.95%"] }
+                  ],
+                  "nodes": [
+                    { "id": "150101", "type": "ATK_Multi", "name": "攻击力百分比", "iconUrl": "", "value": 1.6, "bShowPercent": true }
+                  ],
+                  "materials": [
+                    { "level": null, "items": [{ "id": "1", "name": "材料", "iconUrl": "", "rarity": 4, "amount": 2 }] }
+                  ]
+                }
+              ],
+              "persona": [
+                { "id": "p1", "name": "灰烬重燃", "desc": "技能伤害提升20%", "iconUrl": "" }
+              ],
+              "breakthrough": [
+                { "level": "20", "items": [{ "id": "2", "name": "突破石", "iconUrl": "", "rarity": 3, "amount": 4 }] }
+              ],
+              "bio": {
+                "description": "简介",
+                "likes": "火焰",
+                "dislikes": "虚伪",
+                "impressions": ["洞悉真相的侦探", "拯救我的“王子”", "改写结局之人"]
+              },
+              "preferrableGifts": [
+                { "id": "21900001", "name": "永生花束", "iconUrl": "https://api.everness.info/sp/gift.webp", "rarity": 5, "amount": 400 }
+              ]
+            }
+          }
+        }
+        """
+
+        let detail = try SilverCodexAPI.decodeCharacterDetailEnvelope(from: Data(json.utf8), gameVersion: "1.0.1.5")
+        XCTAssertEqual(detail.id, "1501")
+        XCTAssertEqual(detail.summary.displayName, "灰姑娘")
+        XCTAssertEqual(detail.summary.identityName, "亡命者")
+        XCTAssertEqual(detail.abilities.count, 1)
+        XCTAssertEqual(detail.abilities[0].nodes.first?.formattedValue, "+1.6%")
+        XCTAssertEqual(detail.bio?.impressions, "洞悉真相的侦探 · 拯救我的“王子” · 改写结局之人")
+        XCTAssertEqual(detail.preferrableGifts.first?.name, "永生花束")
+    }
 }

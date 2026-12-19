@@ -633,6 +633,10 @@ struct SilverCharacterDetailView: View {
                         LabeledContent("厌恶", value: bio.dislikes)
                             .font(.system(size: 12.5))
                     }
+                    if !bio.impressions.isEmpty {
+                        LabeledContent("印象", value: bio.impressions)
+                            .font(.system(size: 12.5))
+                    }
                 }
                 if !detail.preferrableGifts.isEmpty {
                     Text("偏好礼物")

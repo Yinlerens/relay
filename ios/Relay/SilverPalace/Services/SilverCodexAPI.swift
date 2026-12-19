@@ -267,7 +267,25 @@ enum SilverCodexAPI {
         var description: String?
         var likes: String?
         var dislikes: String?
-        var impressions: String?
+        var impressions: [SilverFlexString]?
+
+        private enum CodingKeys: String, CodingKey {
+            case description, likes, dislikes, impressions
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            description = try? c.decodeIfPresent(String.self, forKey: .description)
+            likes = try? c.decodeIfPresent(String.self, forKey: .likes)
+            dislikes = try? c.decodeIfPresent(String.self, forKey: .dislikes)
+            if let arr = try? c.decodeIfPresent([SilverFlexString].self, forKey: .impressions) {
+                impressions = arr
+            } else if let single = try? c.decodeIfPresent(String.self, forKey: .impressions), !single.isEmpty {
+                impressions = [SilverFlexString(single)]
+            } else {
+                impressions = nil
+            }
+        }
     }
 
     private struct RawCharacterSummary: Decodable {
@@ -444,6 +462,17 @@ enum SilverCodexAPI {
         }
     }
 
+    static func decodeCharacterDetailEnvelope(from data: Data, gameVersion: String = "") throws -> SilverCharacterDetail {
+        let envelope = try JSONDecoder().decode(GraphQLResponseEnvelope<CharacterDetailGraphQLData>.self, from: data)
+        if let firstErr = envelope.errors?.first?.message, !firstErr.isEmpty {
+            throw SilverCodexAPIError.graphqlError("资料库接口异常：\(firstErr)")
+        }
+        guard let raw = envelope.data?.character else {
+            throw SilverCodexAPIError.decodeError("资料库返回角色详情为空。")
+        }
+        return decodeCharacterDetail(raw, gameVersion: gameVersion)
+    }
+
     private static func decodeCharacterDetail(_ raw: RawCharacterDetail, gameVersion: String) -> SilverCharacterDetail {
         let cleanTitle = SilverStyle.cleanRichText(raw.title ?? "")
         let displayName = SilverStyle.resolveCharacterDisplayName(
@@ -513,11 +542,15 @@ enum SilverCodexAPI {
         }
 
         let bio: SilverCharacterBio? = raw.bio.map {
-            SilverCharacterBio(
+            let impText = ($0.impressions ?? [])
+                .map { SilverStyle.cleanRichText($0.value) }
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+            return SilverCharacterBio(
                 description: SilverStyle.cleanRichText($0.description ?? ""),
                 likes: SilverStyle.cleanRichText($0.likes ?? ""),
                 dislikes: SilverStyle.cleanRichText($0.dislikes ?? ""),
-                impressions: SilverStyle.cleanRichText($0.impressions ?? "")
+                impressions: impText
             )
         }
 
