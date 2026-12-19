@@ -99,7 +99,7 @@ private final class CoordinatorCallbackOwner {
 
 private final class MockScrubFrameExtractor: RelayScrubFrameExtractor, Sendable {
     private struct State: Sendable {
-        var nextImage: CGImage?
+        var nextImage: UIImage?
         var callCount: Int = 0
         var cancelCount: Int = 0
         var requestedTimes: [Double] = []
@@ -108,12 +108,12 @@ private final class MockScrubFrameExtractor: RelayScrubFrameExtractor, Sendable 
     let cacheIdentifier: String
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
 
-    init(cacheIdentifier: String, initialImage: CGImage? = nil) {
+    init(cacheIdentifier: String, initialImage: UIImage? = nil) {
         self.cacheIdentifier = cacheIdentifier
         self.stateLock.withLock { $0.nextImage = initialImage }
     }
 
-    func setNextImage(_ image: CGImage?) {
+    func setNextImage(_ image: UIImage?) {
         stateLock.withLock { $0.nextImage = image }
     }
 
@@ -131,12 +131,11 @@ private final class MockScrubFrameExtractor: RelayScrubFrameExtractor, Sendable 
 
     func extractFrame(at seconds: Double, duration: Double) async -> UIImage? {
         _ = duration
-        let cg = stateLock.withLock { state -> CGImage? in
+        return stateLock.withLock { state -> UIImage? in
             state.callCount += 1
             state.requestedTimes.append(seconds)
             return state.nextImage
         }
-        return cg.map { UIImage(cgImage: $0) }
     }
 
     func cancelPending() {
@@ -1060,9 +1059,9 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         )
         defer { provider.invalidate() }
 
-        let extractedCG = try XCTUnwrap(makeSolidTestImage(color: .systemOrange).cgImage)
-        let recoveredCG = try XCTUnwrap(makeSolidTestImage(color: .systemPurple).cgImage)
-        let extractor = MockScrubFrameExtractor(cacheIdentifier: "stream-a", initialImage: extractedCG)
+        let extractedImage = makeSolidTestImage(color: .systemOrange)
+        let recoveredImage = makeSolidTestImage(color: .systemPurple)
+        let extractor = MockScrubFrameExtractor(cacheIdentifier: "stream-a", initialImage: extractedImage)
 
         // 1. Tier 2: Custom extractor populates 64-frame LRU and serves cache hits synchronously
         provider.configure(asset: nil, enableFramePreview: true, storyboardProvider: nil, frameExtractor: extractor)
@@ -1097,7 +1096,7 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
 
         // Advance clock past cooldown and restore frame availability -> auto-recovers
         clock.withLock { $0 = 102.0 }
-        extractor.setNextImage(recoveredCG)
+        extractor.setNextImage(recoveredImage)
         provider.requestThumbnail(at: 50.0, duration: 120.0)
         await provider.waitForPendingTask()
         XCTAssertEqual(extractor.callCount, 5)

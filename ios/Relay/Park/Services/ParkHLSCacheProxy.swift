@@ -1748,7 +1748,8 @@ actor ParkHLSCacheProxy {
             guard let self else { return }
             Task { await self.clearMemoryCache() }
         }
-        self.memoryWarningObserverLock.withLock { $0 = ParkHLSObserverTokenBox(token: token) }
+        let tokenBox = ParkHLSObserverTokenBox(token: token)
+        self.memoryWarningObserverLock.withLock { $0 = tokenBox }
     }
 
     deinit {

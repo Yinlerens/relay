@@ -1826,7 +1826,8 @@ final class RelayAetherPlaybackCoordinator {
                 self.evaluateStallWatchdog()
             }
         }
-        remoteStallObserverLock.withLock { $0 = RelayAetherNotificationBox(token: token) }
+        let tokenBox = RelayAetherNotificationBox(token: token)
+        remoteStallObserverLock.withLock { $0 = tokenBox }
     }
 
     private func removeRemoteHLSStallObserver() {
