@@ -8,7 +8,12 @@ import UIKit
 /// (e.g. Telegram and Park video views) can unlock iPhone landscape without cross-module coupling.
 @MainActor
 enum RelayOrientationLock {
-    static var allowLandscape = false
+    private static var activeLeases: [UUID] = []
+
+    /// Derived landscape permission flag backed by active player leases (remains true while any lease is held).
+    static var allowLandscape: Bool {
+        !activeLeases.isEmpty
+    }
 
     static var isLandscape: Bool {
         activeWindowScene()?.effectiveGeometry.interfaceOrientation.isLandscape ?? false
@@ -21,21 +26,37 @@ enum RelayOrientationLock {
         return allowLandscape ? .allButUpsideDown : .portrait
     }
 
-    static func unlockForPlayer() {
-        allowLandscape = true
+    /// Acquires a landscape orientation lease and returns its token (safe to ignore for legacy callers).
+    @discardableResult
+    static func unlockForPlayer() -> UUID {
+        let leaseId = UUID()
+        activeLeases.append(leaseId)
         notifySystemRotation()
+        return leaseId
     }
 
-    static func restorePortrait() {
-        allowLandscape = false
-        requestOrientation(.portrait)
+    /// Releases a specific player lease (or pops the latest lease when `leaseId == nil`).
+    /// Restores portrait only after the final active lease is released, refreshing supported orientations first.
+    static func restorePortrait(leaseId: UUID? = nil) {
+        if let leaseId {
+            activeLeases.removeAll { $0 == leaseId }
+        } else if !activeLeases.isEmpty {
+            activeLeases.removeLast()
+        }
+        guard activeLeases.isEmpty else { return }
         notifySystemRotation()
+        requestOrientation(.portrait)
     }
 
     static func toggleLandscape() {
-        guard let scene = activeWindowScene() else { return }
+        guard allowLandscape, let scene = activeWindowScene() else { return }
         let isCurrentlyLandscape = scene.effectiveGeometry.interfaceOrientation.isLandscape
         requestOrientation(isCurrentlyLandscape ? .portrait : .landscapeRight)
+    }
+
+    /// Test helper to clear all active orientation leases.
+    static func resetAllLeasesForTesting() {
+        activeLeases.removeAll()
     }
 
     static func requestOrientation(_ mask: UIInterfaceOrientationMask) {

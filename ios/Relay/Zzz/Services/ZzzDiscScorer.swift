@@ -142,6 +142,7 @@ enum ZzzDiscScorer {
 
             computedTotalHits += discHits
             let isAllHit = discHits > 0
+                && discUpgrades > 0
                 && !disc.subProperties.isEmpty
                 && invalidUpgrades == 0
                 && (disc.invalidPropertyCnt == 0)
@@ -342,8 +343,15 @@ enum ZzzDiscScorer {
                 let delta = curVal - oldVal
                 if abs(delta) >= 0.05 {
                     let isPct = prop.final.contains("%")
+                    let isDecimalStat = prop.final.contains(".") || oldProp.final.contains(".") || abs(delta) < 1.0
                     let sign = delta > 0 ? "+" : ""
-                    diffText = isPct ? "\(sign)\(String(format: "%.1f", delta))%" : "\(sign)\(Int(delta.rounded()))"
+                    if isPct {
+                        diffText = "\(sign)\(String(format: "%.1f", delta))%"
+                    } else if isDecimalStat {
+                        diffText = "\(sign)\(String(format: "%.2f", delta))"
+                    } else {
+                        diffText = "\(sign)\(Int(delta.rounded()))"
+                    }
                     diffDir = delta > 0 ? "up" : "down"
                 } else {
                     continue
@@ -365,7 +373,10 @@ enum ZzzDiscScorer {
     }
 
     private static func parseNumeric(_ raw: String) -> Double? {
-        let stripped = raw.replacingOccurrences(of: "%", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = raw
+            .replacingOccurrences(of: "%", with: "")
+            .replacingOccurrences(of: ",", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         return Double(stripped)
     }
 

@@ -4,6 +4,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { promisify } from "node:util";
 import type { FastifyInstance } from "fastify";
+import { buildSanitizedChildEnv } from "../acp/client.js";
 import type { AppConfig } from "../config.js";
 
 const execFileAsync = promisify(execFile);
@@ -144,7 +145,7 @@ function buildExecEnv(homeDir: string): NodeJS.ProcessEnv {
   const currentPath = process.env.PATH || "";
   const sep = path.delimiter;
   const nextPath = currentPath.includes(localBin) ? currentPath : `${localBin}${sep}${currentPath}`;
-  return { ...process.env, PATH: nextPath };
+  return buildSanitizedChildEnv({ PATH: nextPath });
 }
 
 function execCliCommand(

@@ -199,10 +199,8 @@ struct TgChatView: View {
 
     @Environment(TgStore.self) private var tg
 
-    @State private var composerText = ""
     @State private var replyingTo: TgMessageSummary? = nil
     @State private var editingTarget: TgMessageSummary? = nil
-    @State private var isSending = false
     @State private var highlightedMsgId: Int? = nil
     @State private var pendingJumpMessageId: Int? = nil
 
@@ -227,9 +225,6 @@ struct TgChatView: View {
     @State private var forwardTargetIds: [Int]? = nil
     @State private var photoPreviewMsg: TgMessageSummary? = nil
     @State private var webSheetURL: TgIdentifiableURL? = nil
-
-    @State private var selectedPhotoItem: PhotosPickerItem? = nil
-    @State private var showFileImporter = false
 
     private var threadKey: String { TgStore.threadKey(chatId: chatId, topicId: topicId) }
     private var dialog: TgDialogSummary? { tg.dialog(for: chatId) }
@@ -256,7 +251,14 @@ struct TgChatView: View {
                     .transition(.move(edge: .top).combined(with: .opacity))
             }
             messageScrollList
-            composerArea
+            TgChatComposerBar(
+                chatId: chatId,
+                topicId: topicId,
+                threadKey: threadKey,
+                isChannel: dialog?.isChannel == true,
+                replyingTo: $replyingTo,
+                editingTarget: $editingTarget
+            )
         }
         .background(AmbientBackground(tint: TgTheme.glow))
         .navigationBarTitleDisplayMode(.inline)
@@ -334,25 +336,7 @@ struct TgChatView: View {
         }
         .task(id: threadKey) {
             tg.setActiveThread(chatId: chatId, topicId: topicId)
-            composerText = tg.draftsByThread[threadKey] ?? ""
             await tg.loadMessages(chatId: chatId, topicId: topicId)
-        }
-        .onChange(of: composerText) { _, val in
-            tg.draftsByThread[threadKey] = val
-        }
-        .onChange(of: selectedPhotoItem) { _, newItem in
-            guard let newItem else { return }
-            selectedPhotoItem = nil
-            Task { await handlePickedPhotoOrVideo(newItem) }
-        }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: false
-        ) { result in
-            if case .success(let urls) = result, let first = urls.first {
-                Task { await handleImportedFile(first) }
-            }
         }
         .sheet(item: $profileMediaSheetConfig) { config in
             TgProfileMediaSheet(
@@ -391,7 +375,9 @@ struct TgChatView: View {
             TgPhotoPreviewSheet(message: msg)
         }
         .sheet(item: $webSheetURL) { item in
-            TgSafariSheet(url: item.url)
+            if TgURLRouter.isHTTPURL(item.url) {
+                TgSafariSheet(url: item.url)
+            }
         }
     }
 
@@ -788,12 +774,12 @@ struct TgChatView: View {
                 isHighlighted: highlightedMsgId == msg.id,
                 onJumpToMessage: { targetId in jumpToMessage(targetId, proxy: scrollProxy, notifyIfMissing: true) },
                 onReply: { replyingTo = $0; editingTarget = nil },
-                onEdit: { editingTarget = $0; replyingTo = nil; composerText = $0.text },
+                onEdit: { editingTarget = $0; replyingTo = nil },
                 onForward: { forwardTargetIds = $0 },
                 onOpenComments: { discussionTarget = $0 },
                 onPreviewPhoto: { photoPreviewMsg = $0 },
                 onPlayVideo: { openVideoPlayer($0) },
-                onOpenURL: { webSheetURL = TgIdentifiableURL(url: $0) }
+                onOpenURL: { handleOpenURLRoute($0) }
             )
 
         case .album(_, let items):
@@ -806,12 +792,12 @@ struct TgChatView: View {
                     isHighlighted: items.contains(where: { $0.id == highlightedMsgId }),
                     onJumpToMessage: { targetId in jumpToMessage(targetId, proxy: scrollProxy, notifyIfMissing: true) },
                     onReply: { replyingTo = $0; editingTarget = nil },
-                    onEdit: { editingTarget = $0; replyingTo = nil; composerText = $0.text },
+                    onEdit: { editingTarget = $0; replyingTo = nil },
                     onForward: { forwardTargetIds = $0 },
                     onOpenComments: { discussionTarget = $0 },
                     onPreviewPhoto: { photoPreviewMsg = $0 },
                     onPlayVideo: { openVideoPlayer($0) },
-                    onOpenURL: { webSheetURL = TgIdentifiableURL(url: $0) }
+                    onOpenURL: { handleOpenURLRoute($0) }
                 )
             }
         }
@@ -847,9 +833,43 @@ struct TgChatView: View {
         )
     }
 
-    // MARK: - Native Composer Bar
+    private func handleOpenURLRoute(_ route: TgURLRoute) {
+        let store = tg
+        TgURLRouter.open(
+            route,
+            presentSafari: { safeURL in
+                webSheetURL = TgIdentifiableURL(url: safeURL)
+            },
+            showBanner: { message, isError in
+                store.onBanner(message, isError)
+            }
+        )
+    }
+}
 
-    private var composerArea: some View {
+// MARK: - Isolated Native Composer Bar (Prevents Full Timeline Re-Sort on Every Keystroke)
+
+private struct TgChatComposerBar: View {
+    let chatId: Int
+    let topicId: Int?
+    let threadKey: String
+    let isChannel: Bool
+    @Binding var replyingTo: TgMessageSummary?
+    @Binding var editingTarget: TgMessageSummary?
+
+    @Environment(TgStore.self) private var tg
+
+    @State private var composerText = ""
+    @State private var isSending = false
+    @State private var selectedPhotoItem: PhotosPickerItem? = nil
+    @State private var showFileImporter = false
+    @FocusState private var isComposerFocused: Bool
+
+    private var canSend: Bool {
+        !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
         VStack(spacing: 0) {
             Divider().overlay(Palette.hairline)
 
@@ -910,7 +930,7 @@ struct TgChatView: View {
                     Spacer(minLength: 8)
                     Button {
                         editingTarget = nil
-                        composerText = ""
+                        composerText = tg.draftsByThread[threadKey] ?? ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 17))
@@ -950,9 +970,10 @@ struct TgChatView: View {
                 .fixedSize()
                 .disabled(isSending)
 
-                TextField(dialog?.isChannel == true ? "在频道发言（需管理员权限）…" : "发送消息…", text: $composerText, axis: .vertical)
+                TextField(isChannel ? "在频道发言（需管理员权限）…" : "发送消息…", text: $composerText, axis: .vertical)
                     .lineLimit(1...5)
                     .font(.system(size: 15.5))
+                    .focused($isComposerFocused)
                     .frame(maxWidth: .infinity)
                     .padding(.horizontal, 13)
                     .padding(.vertical, 8.5)
@@ -987,10 +1008,39 @@ struct TgChatView: View {
             .padding(.bottom, 10)
             .background(Palette.surface)
         }
-    }
-
-    private var canSend: Bool {
-        !composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        .task(id: threadKey) {
+            composerText = editingTarget?.text ?? (tg.draftsByThread[threadKey] ?? "")
+        }
+        .onChange(of: composerText) { _, val in
+            if editingTarget == nil {
+                tg.draftsByThread[threadKey] = val
+            }
+        }
+        .onChange(of: editingTarget?.id) { _, _ in
+            if let edit = editingTarget {
+                composerText = edit.text
+                isComposerFocused = true
+            }
+        }
+        .onChange(of: replyingTo?.id) { _, _ in
+            if replyingTo != nil {
+                isComposerFocused = true
+            }
+        }
+        .onChange(of: selectedPhotoItem) { _, newItem in
+            guard let newItem else { return }
+            selectedPhotoItem = nil
+            Task { await handlePickedPhotoOrVideo(newItem) }
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.item],
+            allowsMultipleSelection: false
+        ) { result in
+            if case .success(let urls) = result, let first = urls.first {
+                Task { await handleImportedFile(first) }
+            }
+        }
     }
 
     private func submitComposer() async {
@@ -1003,6 +1053,7 @@ struct TgChatView: View {
             if let edit = editingTarget {
                 try await tg.editMessage(chatId: chatId, messageId: edit.id, text: text)
                 editingTarget = nil
+                composerText = tg.draftsByThread[threadKey] ?? ""
             } else {
                 _ = try await tg.sendText(
                     chatId: chatId,
@@ -1011,9 +1062,9 @@ struct TgChatView: View {
                     topicId: topicId
                 )
                 replyingTo = nil
+                composerText = ""
+                tg.draftsByThread[threadKey] = ""
             }
-            composerText = ""
-            tg.draftsByThread[threadKey] = ""
             Haptics.selection()
         } catch {
             tg.onBanner(error.localizedDescription, true)
@@ -1043,6 +1094,7 @@ struct TgChatView: View {
                 topicId: topicId
             )
             composerText = ""
+            tg.draftsByThread[threadKey] = ""
             replyingTo = nil
             Haptics.success()
         } catch {
@@ -1070,6 +1122,7 @@ struct TgChatView: View {
                 asDocument: true
             )
             composerText = ""
+            tg.draftsByThread[threadKey] = ""
             replyingTo = nil
             Haptics.success()
         } catch {
@@ -1122,7 +1175,7 @@ struct TgMessageBubbleRow: View {
     var onOpenComments: (TgMessageSummary) -> Void
     var onPreviewPhoto: (TgMessageSummary) -> Void
     var onPlayVideo: (TgMessageSummary) -> Void
-    var onOpenURL: (URL) -> Void
+    var onOpenURL: (TgURLRoute) -> Void
 
     @Environment(TgStore.self) private var tg
 
@@ -1513,7 +1566,7 @@ struct TgMessageBubbleRow: View {
             .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.fieldFill))
         } else if media.kind == "webpage", let wp = media.webpage {
             Button {
-                if let u = URL(string: wp.url) { onOpenURL(u) }
+                onOpenURL(TgURLRouter.route(wp.url))
             } label: {
                 HStack(spacing: 9) {
                     RoundedRectangle(cornerRadius: 1.5)

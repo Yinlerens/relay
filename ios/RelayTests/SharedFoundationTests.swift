@@ -1,3 +1,4 @@
+import os
 import UIKit
 import XCTest
 @testable import Relay
@@ -91,6 +92,67 @@ final class SharedFoundationTests: XCTestCase {
         XCTAssertNil(cache.cachedImage(forKey: "sample-1"))
         let usageAfter = await cache.diskUsageBytes()
         XCTAssertEqual(usageAfter, 0)
+    }
+
+    func testSharedImageDiskCacheSingleCallerCancelPreservesDiskAndL1ForJoinedCaller() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SharedImageDiskCacheCancelTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let cache = SharedImageDiskCache(
+            directoryName: "unused",
+            customDirectory: tmpDir,
+            memoryCountLimit: 16,
+            memoryCostLimit: 8 * 1024 * 1024,
+            diskByteLimit: 2 * 1024 * 1024
+        )
+
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 24, height: 24))
+        let img = renderer.image { ctx in
+            UIColor.systemTeal.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 24, height: 24))
+        }
+        let png = try XCTUnwrap(img.pngData())
+
+        let firstCaller = Task {
+            try await cache.load(cacheKey: "shared-key") {
+                try await Task.sleep(for: .milliseconds(80))
+                return SharedImageDiskCache.LoadedImage(image: img, diskData: png)
+            }
+        }
+        try await Task.sleep(for: .milliseconds(20))
+        let secondCaller = Task {
+            try await cache.load(cacheKey: "shared-key") {
+                XCTFail("Second caller must join single-flight task")
+                return SharedImageDiskCache.LoadedImage(image: img, diskData: png)
+            }
+        }
+        // Cancel first caller while single-flight download is still running
+        firstCaller.cancel()
+
+        let loaded = try await secondCaller.value
+        XCTAssertEqual(loaded.size, img.size)
+        XCTAssertNotNil(cache.cachedImage(forKey: "shared-key"))
+        let diskBytes = await cache.diskUsageBytes()
+        XCTAssertGreaterThan(diskBytes, 0)
+    }
+
+    @MainActor
+    func testSharedCacheCoordinatorAggregatesAndClearsRegisteredCaches() async {
+        let id = "test.coord.\(UUID().uuidString)"
+        let clearedFlag = OSAllocatedUnfairLock(initialState: false)
+        SharedCacheCoordinator.shared.register(
+            id: id,
+            usageBytes: { 4096 },
+            clear: { clearedFlag.withLock { $0 = true } }
+        )
+        defer { SharedCacheCoordinator.shared.unregister(id: id) }
+
+        let total = await SharedCacheCoordinator.shared.totalExternalCacheBytes()
+        XCTAssertGreaterThanOrEqual(total, 4096)
+
+        await SharedCacheCoordinator.shared.clearAllRegisteredCaches()
+        XCTAssertTrue(clearedFlag.withLock { $0 })
     }
 
     // MARK: - RelayDiskCache multi-server & dual-node isolation

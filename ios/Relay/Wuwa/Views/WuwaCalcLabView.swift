@@ -35,7 +35,20 @@ struct WuwaCalcLabView: View {
                         action: onRequestLogin
                     )
                 } else if wuwa.presets.isEmpty {
-                    ProgressView("正在加载计算引擎预设…").padding(.vertical, 40)
+                    if let loadError = wuwa.engineLoadError {
+                        missingPrompt(
+                            title: "计算引擎加载失败",
+                            detail: loadError,
+                            buttonTitle: "重新加载引擎"
+                        ) {
+                            Task {
+                                await wuwa.loadTeamPresetsIfNeeded()
+                                await wuwa.recomputeCalcLab()
+                            }
+                        }
+                    } else {
+                        ProgressView("正在加载计算引擎预设…").padding(.vertical, 40)
+                    }
                 } else {
                     presetSelector
                     conditionBar
@@ -44,6 +57,16 @@ struct WuwaCalcLabView: View {
                         heroDamageCard(result: eval, baseResult: wuwa.evalBundle?.baseResult)
                         labWorkbenchCard(result: eval)
                         rotationStepsCard(result: eval)
+                    } else if let calcErr = wuwa.calcError {
+                        missingPrompt(
+                            title: "伤害计算引擎运行异常",
+                            detail: calcErr,
+                            buttonTitle: "重新计算"
+                        ) {
+                            Task { await wuwa.recomputeCalcLab() }
+                        }
+                    } else if wuwa.isEvaluatingCalc {
+                        ProgressView("正在计算配队伤害…").padding(.vertical, 40)
                     } else if let preset = currentPreset {
                         missingTeamMembersCard(preset: preset)
                     }
@@ -833,6 +856,15 @@ struct WuwaCalcLabView: View {
 
     private func missingTeamMembersCard(preset: WuwaTeamPresetSummary) -> some View {
         let missing = preset.slots.filter { wuwa.detailsByRoleId[$0.roleId] == nil }
+        if missing.isEmpty {
+            return missingPrompt(
+                title: "暂未生成伤害计算结果",
+                detail: "所有队员面板已就绪，请点击下方按钮重新触发本地计算。",
+                buttonTitle: "重新计算"
+            ) {
+                Task { await wuwa.recomputeCalcLab() }
+            }
+        }
         return missingPrompt(
             title: "当前预设尚缺 \(missing.count) 位角色面板",
             detail: "缺失角色：\(missing.map(\.name).joined(separator: "、"))。请选择已持有的配队，或同步角色详情后重算。",

@@ -1,5 +1,22 @@
 import Foundation
 
+enum ZzzStorageError: LocalizedError, Sendable {
+    case corruptedFile(fileName: String, backupName: String)
+    case readFailed(fileName: String, reason: String)
+    case writeFailed(fileName: String, reason: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .corruptedFile(let fileName, let backupName):
+            return "绝区零本地数据文件 \(fileName) 已损坏，已自动备份至 \(backupName) 以防覆写丢失。"
+        case .readFailed(let fileName, let reason):
+            return "读取绝区零本地文件 \(fileName) 失败：\(reason)"
+        case .writeFailed(let fileName, let reason):
+            return "写入绝区零本地文件 \(fileName) 失败：\(reason)"
+        }
+    }
+}
+
 /// Persistent local store in `Application Support/RelayZzz/` for Miyoushe snapshots, plan rules,
 /// agent details, and Drive Disc history timelines (SHA-256 fingerprinted).
 actor ZzzStorage {
@@ -27,16 +44,16 @@ actor ZzzStorage {
 
     // MARK: - Snapshot & Plan Rules
 
-    func loadSnapshot() -> ZzzCommunitySnapshot? {
-        readJSON(ZzzCommunitySnapshot.self, from: rootDir.appendingPathComponent("snapshot.json"))
+    func loadSnapshot() throws -> ZzzCommunitySnapshot? {
+        try readJSONStrict(ZzzCommunitySnapshot.self, from: rootDir.appendingPathComponent("snapshot.json"))
     }
 
-    func saveSnapshot(_ snapshot: ZzzCommunitySnapshot) {
-        writeJSON(snapshot, to: rootDir.appendingPathComponent("snapshot.json"))
+    func saveSnapshot(_ snapshot: ZzzCommunitySnapshot) throws {
+        try writeJSON(snapshot, to: rootDir.appendingPathComponent("snapshot.json"))
     }
 
-    func loadPlanRules() -> [Int: Set<Int>] {
-        guard let raw = readJSON([String: [Int]].self, from: planRulesFile) else { return [:] }
+    func loadPlanRules() throws -> [Int: Set<Int>] {
+        guard let raw = try readJSONStrict([String: [Int]].self, from: planRulesFile) else { return [:] }
         var out: [Int: Set<Int>] = [:]
         for (k, ids) in raw {
             if let agentId = Int(k), !ids.isEmpty {
@@ -47,24 +64,24 @@ actor ZzzStorage {
     }
 
     @discardableResult
-    func savePlanRuleIfOfficial(detail: ZzzAgentDetail) -> [Int: Set<Int>] {
-        var rules = loadPlanRules()
+    func savePlanRuleIfOfficial(detail: ZzzAgentDetail) throws -> [Int: Set<Int>] {
+        var rules = (try? loadPlanRules()) ?? [:]
         if let list = detail.equipPlanInfo?.planEffectivePropertyList, !list.isEmpty {
             let next = Set(list.map(\.id))
             if rules[detail.id] != next {
                 rules[detail.id] = next
-                persistPlanRules(rules)
+                try persistPlanRules(rules)
             }
         }
         return rules
     }
 
-    private func persistPlanRules(_ rules: [Int: Set<Int>]) {
+    private func persistPlanRules(_ rules: [Int: Set<Int>]) throws {
         var raw: [String: [Int]] = [:]
         for (k, v) in rules {
             raw[String(k)] = Array(v).sorted()
         }
-        writeJSON(raw, to: planRulesFile)
+        try writeJSON(raw, to: planRulesFile)
     }
 
     func clearCommunityData() {
@@ -81,15 +98,15 @@ actor ZzzStorage {
         }
         var out: [Int: ZzzAgentDetail] = [:]
         for url in urls where url.pathExtension == "json" {
-            if let detail = readJSON(ZzzAgentDetail.self, from: url) {
+            if let detail = try? readJSONStrict(ZzzAgentDetail.self, from: url) {
                 out[detail.id] = detail
             }
         }
         return out
     }
 
-    func loadDetail(gameRoleId: String, agentId: Int) -> ZzzAgentDetail? {
-        readJSON(ZzzAgentDetail.self, from: detailURL(gameRoleId: gameRoleId, agentId: agentId))
+    func loadDetail(gameRoleId: String, agentId: Int) throws -> ZzzAgentDetail? {
+        try readJSONStrict(ZzzAgentDetail.self, from: detailURL(gameRoleId: gameRoleId, agentId: agentId))
     }
 
     @discardableResult
@@ -97,8 +114,8 @@ actor ZzzStorage {
         gameRoleId: String,
         detail: ZzzAgentDetail,
         recordedAt: String? = nil
-    ) -> [ZzzAgentHistoryEntry] {
-        saveDetailWithDelta(gameRoleId: gameRoleId, detail: detail, recordedAt: recordedAt).history
+    ) throws -> [ZzzAgentHistoryEntry] {
+        try saveDetailWithDelta(gameRoleId: gameRoleId, detail: detail, recordedAt: recordedAt).history
     }
 
     /// Saves the latest agent detail and appends newly changed Drive Disc history snapshot(s),
@@ -107,21 +124,28 @@ actor ZzzStorage {
         gameRoleId: String,
         detail: ZzzAgentDetail,
         recordedAt: String? = nil
-    ) -> (history: [ZzzAgentHistoryEntry], added: [ZzzAgentHistoryEntry]) {
+    ) throws -> (history: [ZzzAgentHistoryEntry], added: [ZzzAgentHistoryEntry]) {
         let agentId = detail.id
         let timestamp = recordedAt ?? SharedDateFormatters.iso8601String()
         let detailFile = detailURL(gameRoleId: gameRoleId, agentId: agentId)
 
-        let rules = savePlanRuleIfOfficial(detail: detail)
+        let rules = try savePlanRuleIfOfficial(detail: detail)
         let scored = ZzzDiscScorer.score(detail: detail, cachedEffectiveIds: rules[agentId])
 
-        var history = loadHistory(gameRoleId: gameRoleId, agentId: agentId)
+        var history = try loadHistory(gameRoleId: gameRoleId, agentId: agentId)
         let newFingerprint = Self.computeFingerprint(for: detail)
         var added: [ZzzAgentHistoryEntry] = []
 
-        if history.isEmpty, let oldDetail = readJSON(ZzzAgentDetail.self, from: detailFile) {
+        if history.isEmpty, let oldDetail = try? readJSONStrict(ZzzAgentDetail.self, from: detailFile) {
             let oldScored = ZzzDiscScorer.score(detail: oldDetail, cachedEffectiveIds: rules[agentId])
             let oldFp = Self.computeFingerprint(for: oldDetail)
+            let baselineTimestamp: String = {
+                if oldFp != newFingerprint,
+                   let parsedDate = SharedDateFormatters.parseISO8601Date(timestamp) {
+                    return SharedDateFormatters.iso8601String(from: parsedDate.addingTimeInterval(-1))
+                }
+                return timestamp
+            }()
             let baselineEntry = makeHistoryEntry(
                 id: nextHistoryId(from: history),
                 gameRoleId: gameRoleId,
@@ -129,7 +153,7 @@ actor ZzzStorage {
                 validHits: oldScored.totalValidHits,
                 grade: oldScored.grade,
                 fingerprint: oldFp,
-                recordedAt: timestamp
+                recordedAt: baselineTimestamp
             )
             history.insert(baselineEntry, at: 0)
             added.append(baselineEntry)
@@ -153,15 +177,15 @@ actor ZzzStorage {
             if history.count > Self.historyLimit {
                 history = Array(history.prefix(Self.historyLimit))
             }
-            writeJSON(history, to: historyURL(gameRoleId: gameRoleId, agentId: agentId))
+            try writeJSON(history, to: historyURL(gameRoleId: gameRoleId, agentId: agentId))
         }
 
-        writeJSON(detail, to: detailFile)
+        try writeJSON(detail, to: detailFile)
         return (history, added)
     }
 
-    func loadHistory(gameRoleId: String, agentId: Int) -> [ZzzAgentHistoryEntry] {
-        readJSON([ZzzAgentHistoryEntry].self, from: historyURL(gameRoleId: gameRoleId, agentId: agentId)) ?? []
+    func loadHistory(gameRoleId: String, agentId: Int) throws -> [ZzzAgentHistoryEntry] {
+        try readJSONStrict([ZzzAgentHistoryEntry].self, from: historyURL(gameRoleId: gameRoleId, agentId: agentId)) ?? []
     }
 
     func loadAllHistories(gameRoleId: String) -> [Int: [ZzzAgentHistoryEntry]] {
@@ -172,7 +196,7 @@ actor ZzzStorage {
         var out: [Int: [ZzzAgentHistoryEntry]] = [:]
         for url in urls where url.pathExtension == "json" {
             if let aid = Int(url.deletingPathExtension().lastPathComponent),
-               let entries = readJSON([ZzzAgentHistoryEntry].self, from: url),
+               let entries = try? readJSONStrict([ZzzAgentHistoryEntry].self, from: url),
                !entries.isEmpty {
                 out[aid] = entries
             }
@@ -192,15 +216,10 @@ actor ZzzStorage {
     func mergeHistories(
         gameRoleId: String,
         incoming: [ZzzAgentHistoryEntry]
-    ) -> (byAgentId: [Int: [ZzzAgentHistoryEntry]], added: Int) {
+    ) throws -> (byAgentId: [Int: [ZzzAgentHistoryEntry]], added: Int) {
         struct TaggedHistoryEntry {
             var entry: ZzzAgentHistoryEntry
             var hadExisting: Bool
-        }
-
-        var existingByAgent = loadAllHistories(gameRoleId: gameRoleId)
-        guard !incoming.isEmpty else {
-            return (existingByAgent, 0)
         }
 
         let cleanRoleId = gameRoleId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -211,9 +230,21 @@ actor ZzzStorage {
             incomingByAgent[item.agentId, default: []].append(copy)
         }
 
+        guard !incomingByAgent.isEmpty else {
+            return (loadAllHistories(gameRoleId: gameRoleId), 0)
+        }
+
+        // Validate/load target agent history files strictly first so corrupted JSON is quarantined
+        // rather than silently overwritten with an empty baseline.
+        var existingTargetHistories: [Int: [ZzzAgentHistoryEntry]] = [:]
+        for agentId in incomingByAgent.keys {
+            existingTargetHistories[agentId] = try loadHistory(gameRoleId: gameRoleId, agentId: agentId)
+        }
+
+        var existingByAgent = loadAllHistories(gameRoleId: gameRoleId)
         var netAdded = 0
         for (agentId, newEntries) in incomingByAgent {
-            let prevList = existingByAgent[agentId] ?? []
+            let prevList = existingTargetHistories[agentId] ?? []
             let taggedExisting = prevList.map { TaggedHistoryEntry(entry: $0, hadExisting: true) }
             let taggedIncoming = newEntries.map { TaggedHistoryEntry(entry: $0, hadExisting: false) }
 
@@ -260,13 +291,13 @@ actor ZzzStorage {
             netAdded += agentAdded
 
             existingByAgent[agentId] = newestFirst
-            writeJSON(newestFirst, to: historyURL(gameRoleId: gameRoleId, agentId: agentId))
+            try writeJSON(newestFirst, to: historyURL(gameRoleId: gameRoleId, agentId: agentId))
 
             let detailFile = detailURL(gameRoleId: gameRoleId, agentId: agentId)
             if !fm.fileExists(atPath: detailFile.path),
                let newestDetail = newestFirst.compactMap(\.detail).first {
-                writeJSON(newestDetail, to: detailFile)
-                _ = savePlanRuleIfOfficial(detail: newestDetail)
+                try writeJSON(newestDetail, to: detailFile)
+                _ = try? savePlanRuleIfOfficial(detail: newestDetail)
             }
         }
 
@@ -356,18 +387,48 @@ actor ZzzStorage {
         SharedHistoryFingerprint.safePathComponent(raw)
     }
 
-    private func readJSON<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? decoder.decode(T.self, from: data)
+    private func quarantineCorruptFile(at url: URL) -> String {
+        let ts = Int(Date().timeIntervalSince1970)
+        let dir = url.deletingLastPathComponent()
+        var candidate = dir.appendingPathComponent("\(url.lastPathComponent).corrupt.\(ts).bak")
+        if fm.fileExists(atPath: candidate.path) {
+            let suffix = String(UUID().uuidString.prefix(6)).lowercased()
+            candidate = dir.appendingPathComponent("\(url.lastPathComponent).corrupt.\(ts).\(suffix).bak")
+        }
+        if (try? fm.moveItem(at: url, to: candidate)) == nil {
+            if (try? fm.copyItem(at: url, to: candidate)) != nil {
+                try? fm.removeItem(at: url)
+            }
+        }
+        return candidate.lastPathComponent
     }
 
-    private func writeJSON<T: Encodable>(_ value: T, to url: URL) {
-        let dir = url.deletingLastPathComponent()
-        if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    private func readJSONStrict<T: Decodable>(_ type: T.Type, from url: URL) throws -> T? {
+        guard fm.fileExists(atPath: url.path) else { return nil }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            throw ZzzStorageError.readFailed(fileName: url.lastPathComponent, reason: error.localizedDescription)
         }
-        if let data = try? encoder.encode(value) {
-            try? data.write(to: url, options: [.atomic])
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            let backupName = quarantineCorruptFile(at: url)
+            throw ZzzStorageError.corruptedFile(fileName: url.lastPathComponent, backupName: backupName)
+        }
+    }
+
+    private func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        do {
+            if !fm.fileExists(atPath: dir.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            let data = try encoder.encode(value)
+            try data.write(to: url, options: [.atomic])
+        } catch {
+            throw ZzzStorageError.writeFailed(fileName: url.lastPathComponent, reason: error.localizedDescription)
         }
     }
 }

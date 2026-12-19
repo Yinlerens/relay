@@ -30,6 +30,7 @@ struct SwarmSheet: View {
     // Board composer
     @State private var boardDraft = ""
     @State private var postingBoard = false
+    @State private var isAtBottom = true
 
     private var swarm: SwarmSummary? { store.swarm(id: swarmId) }
     private var boardMessages: [SwarmBoardMessage] { store.boardMessages(for: swarmId) }
@@ -119,6 +120,7 @@ struct SwarmSheet: View {
                 }
             }
         }
+        .relayBannerOverlay()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .task(id: swarmId) {
@@ -128,8 +130,8 @@ struct SwarmSheet: View {
                 workerModelId = sw.defaultWorkerModelId
             }
         }
-        .task(id: workerAgentId) {
-            guard !workerAgentId.isEmpty, showAddWorker else { return }
+        .task(id: "\(showAddWorker)|\(workerAgentId)") {
+            guard showAddWorker, !workerAgentId.isEmpty else { return }
             await reloadWorkerModels(for: workerAgentId)
         }
     }
@@ -432,7 +434,6 @@ struct SwarmSheet: View {
                         workerAgentId = swarm.defaultWorkerAgentId
                         workerModelId = swarm.defaultWorkerModelId
                     }
-                    Task { await reloadWorkerModels(for: workerAgentId) }
                 }
             } label: {
                 HStack(spacing: 10) {
@@ -589,7 +590,7 @@ struct SwarmSheet: View {
     private func reloadWorkerModels(for agentId: String) async {
         loadingWorkerModels = true
         let res = await store.fetchAgentModels(agentId: agentId)
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled && workerAgentId == agentId else { return }
         workerModels = res?.models ?? []
         loadingWorkerModels = false
     }
@@ -657,13 +658,23 @@ struct SwarmSheet: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollDismissesKeyboard(.interactively)
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                geo.contentSize.height <= geo.containerSize.height + 1
+                    || geo.visibleRect.maxY >= geo.contentSize.height - 90
+            } action: { _, atBottom in
+                if atBottom != isAtBottom {
+                    isAtBottom = atBottom
+                }
+            }
             .refreshable {
                 await store.loadSwarm(swarmId)
             }
             .onAppear {
+                isAtBottom = true
                 proxy.scrollTo("board-bottom", anchor: .bottom)
             }
             .onChange(of: boardMessages.last?.seq) { _, _ in
+                guard isAtBottom else { return }
                 withAnimation(.spring(response: 0.4, dampingFraction: 0.88)) {
                     proxy.scrollTo("board-bottom", anchor: .bottom)
                 }
@@ -757,7 +768,7 @@ struct SwarmSheet: View {
         Task {
             let ok = await store.postSwarmBoard(swarmId: swarmId, text: outgoing)
             postingBoard = false
-            if !ok { boardDraft = outgoing }
+            if !ok && boardDraft.isEmpty { boardDraft = outgoing }
         }
     }
 

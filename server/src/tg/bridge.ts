@@ -63,7 +63,7 @@ const DEFAULT_SMALL_MEDIA_MAX_BYTES = 30 * 1024 * 1024; // 30 MB hard limit even
 const DEFAULT_THUMBS_MAX_BYTES = 256 * 1024 * 1024; // 256 MB LRU quota for thumbs/avatars/small media
 const DEFAULT_TARGET_CACHE_MAX_ENTRIES = 500;
 const DEFAULT_TARGET_CACHE_TTL_MS = 30 * 60_000;
-const TG_RAW_SCOPED_TOKEN_TTL_SEC = 600; // 10 min short-lived per-video token for internal ffmpeg
+const TG_RAW_SCOPED_TOKEN_TTL_SEC = 7200; // 2h short-lived per-video token aligned with remux max lifetime
 const MAX_FILE_MIGRATIONS = 3;
 const MAX_CLUSTER_RECREATES = 2;
 const MAX_SPARSE_FETCH_ATTEMPTS = 8;
@@ -351,9 +351,106 @@ function mapSharedFilter(filter: TgSharedMediaFilter | undefined): tl.TypeMessag
   }
 }
 
+const ASF_HEADER_MAGIC = Buffer.from([
+  0x30, 0x26, 0xb2, 0x75, 0x8e, 0x66, 0xcf, 0x11,
+  0xa6, 0xd9, 0x00, 0xaa, 0x00, 0x62, 0xce, 0x6c,
+]);
+
+const MP4_BOX_TYPES = new Set(["ftyp", "moov", "mdat", "free", "skip", "wide", "pnot"]);
+
+/**
+ * Inspects the initial bytes of a Telegram document and returns the matching
+ * safe FFmpeg demuxer name, or `null` for text playlists (e.g. `#EXTM3U`, `ffconcat`,
+ * DASH XML) and unrecognized/non-video containers.
+ */
+export function detectAllowedVideoContainerFormat(head: Buffer): string | null {
+  if (!head || head.length < 4) return null;
+
+  // Explicitly reject text/playlist formats (with optional UTF-8 BOM / leading whitespace)
+  let textStart = 0;
+  if (head.length >= 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf) {
+    textStart = 3;
+  }
+  while (
+    textStart < head.length &&
+    textStart < 64 &&
+    (head[textStart] === 0x20 ||
+      head[textStart] === 0x09 ||
+      head[textStart] === 0x0a ||
+      head[textStart] === 0x0d)
+  ) {
+    textStart++;
+  }
+  const asciiPrefix = head
+    .subarray(textStart, Math.min(head.length, textStart + 32))
+    .toString("ascii")
+    .toLowerCase();
+  if (
+    asciiPrefix.startsWith("#extm3u") ||
+    asciiPrefix.startsWith("#ext") ||
+    asciiPrefix.startsWith("ffconcat") ||
+    asciiPrefix.startsWith("<?xml") ||
+    asciiPrefix.startsWith("<mpd") ||
+    asciiPrefix.startsWith("<html") ||
+    asciiPrefix.startsWith("<!doctype")
+  ) {
+    return null;
+  }
+
+  // Matroska / WebM (EBML header: 1A 45 DF A3)
+  if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) {
+    return "matroska";
+  }
+
+  // MP4 / MOV / M4V (ISO BMFF box type at offset 4..8)
+  if (head.length >= 8) {
+    const boxType = head.subarray(4, 8).toString("ascii");
+    if (MP4_BOX_TYPES.has(boxType)) {
+      return "mov";
+    }
+  }
+
+  // AVI (RIFF....AVI )
+  if (
+    head.length >= 12 &&
+    head.subarray(0, 4).toString("ascii") === "RIFF" &&
+    head.subarray(8, 12).toString("ascii") === "AVI "
+  ) {
+    return "avi";
+  }
+
+  // FLV (FLV\x01)
+  if (
+    head[0] === 0x46 &&
+    head[1] === 0x4c &&
+    head[2] === 0x56 &&
+    head[3] === 0x01
+  ) {
+    return "flv";
+  }
+
+  // ASF / WMV (16-byte GUID)
+  if (head.length >= 16 && head.subarray(0, 16).equals(ASF_HEADER_MAGIC)) {
+    return "asf";
+  }
+
+  // MPEG-TS (188-byte sync packets starting with 0x47)
+  if (head[0] === 0x47 && (head.length < 189 || head[188] === 0x47)) {
+    return "mpegts";
+  }
+
+  // Blu-ray M2TS (192-byte packets: 4-byte timestamp + 0x47 sync byte)
+  if (head.length >= 197 && head[4] === 0x47 && head[196] === 0x47) {
+    return "mpegts";
+  }
+
+  return null;
+}
+
 export class TgBridge implements TgBridgeLike {
   private readonly tgDir: string;
   private readonly thumbsDir: string;
+  private readonly tmpDir: string;
   private readonly credsPath: string;
   private readonly sessionPath: string;
   private readonly enabled: boolean;
@@ -412,6 +509,7 @@ export class TgBridge implements TgBridgeLike {
   ) {
     this.tgDir = config.tgDir || path.join(config.dataDir, "tg");
     this.thumbsDir = path.join(this.tgDir, "thumbs");
+    this.tmpDir = path.join(this.tgDir, "tmp");
     this.credsPath = path.join(this.tgDir, "credentials.json");
     this.sessionPath = path.join(this.tgDir, "session.sqlite");
     this.enabled = config.tgEnabled !== false;
@@ -426,6 +524,21 @@ export class TgBridge implements TgBridgeLike {
 
     fs.mkdirSync(this.tgDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.thumbsDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.tmpDir, { recursive: true, mode: 0o700 });
+    for (const dir of [this.tgDir, this.thumbsDir, this.tmpDir]) {
+      try {
+        fs.chmodSync(dir, 0o700);
+      } catch {
+        // ignore on platforms without POSIX chmod (e.g. Windows)
+      }
+    }
+    try {
+      for (const stale of fs.readdirSync(this.tmpDir)) {
+        fs.rmSync(path.join(this.tmpDir, stale), { force: true });
+      }
+    } catch {
+      // ignore
+    }
 
     this.sparseCache = new SparseVideoCache({
       cacheDir: this.tgDir,
@@ -1092,6 +1205,11 @@ export class TgBridge implements TgBridgeLike {
   async logout(): Promise<TgStatus> {
     this.clearRestoreRetryTimer();
     this.cancelPendingQr();
+
+    // Terminate active video streams & live ffmpeg remuxes before clearing cached media
+    this.sparseCache.abortAllActiveStreams();
+    await disposeActiveFfmpegProcesses();
+
     if (this.client) {
       const old = this.client;
       this.client = null;
@@ -1115,6 +1233,15 @@ export class TgBridge implements TgBridgeLike {
     for (const suffix of ["", "-shm", "-wal"]) {
       fs.rmSync(`${this.sessionPath}${suffix}`, { force: true });
     }
+    await this.sparseCache.clearAll().catch(() => {});
+    try {
+      for (const f of fs.readdirSync(this.thumbsDir)) {
+        fs.rmSync(path.join(this.thumbsDir, f), { force: true });
+      }
+    } catch {
+      // ignore
+    }
+    this.thumbsCacheBytes = 0;
     this.state = this.creds ? "logged_out" : "unconfigured";
     this.lastError = null;
     this.emitStatus();
@@ -1728,7 +1855,7 @@ export class TgBridge implements TgBridgeLike {
 
         // Convert WebM video stickers seamlessly to MP4 so native iOS renders them without external codecs
         if (outMime === "video/webm" && rawBytes.length <= 2 * 1024 * 1024) {
-          const converted = await convertSmallWebmToMp4(rawBytes);
+          const converted = await convertSmallWebmToMp4(rawBytes, { tmpDir: this.tmpDir });
           if (converted && converted.length > 0) {
             outBytes = Buffer.from(converted);
             outMime = "video/mp4";
@@ -1994,10 +2121,19 @@ export class TgBridge implements TgBridgeLike {
   ): Promise<{ mimeType: string; stream: Readable }> {
     const target = await this.resolveVideoTarget(chatId, msgId);
     const desc = this.buildSparseDescriptor(chatId, msgId, target);
-    // Prewarm head+tail (MKV EBML header + Cues seek index!) before spawning FFmpeg
+
+    // Fetch block 0 first and strictly validate binary video container magic bytes
+    // before spawning FFmpeg (blocks #EXTM3U / HLS / concat / XML playlist SSRF payloads).
+    const headBlock = await this.sparseCache.ensureBlock(desc, 0, signal);
+    const inputFormat = detectAllowedVideoContainerFormat(headBlock);
+    if (!inputFormat) {
+      throw httpError(415, "不支持的视频容器格式（拒绝非二进制视频或播放列表文件）");
+    }
+
+    // Prewarm remaining head+tail blocks (MKV EBML header + Cues seek index) in background
     void this.sparseCache.prewarmHeadAndTail(desc);
 
-    // Issue a short-lived per-video scoped HMAC token instead of exposing the raw global internal secret
+    // Issue a per-video scoped HMAC token (2h TTL aligned with remux max lifetime)
     const scopedRawToken = signScopedToken(
       this.internalMcpToken,
       `tg:raw:${chatId}:${msgId}`,
@@ -2008,6 +2144,7 @@ export class TgBridge implements TgBridgeLike {
       inputUrl: internalRawUrl,
       internalToken: scopedRawToken,
       startSeconds: Math.max(0, startSeconds || 0),
+      inputFormat,
       isHevc: target.isHevc,
       signal,
     });

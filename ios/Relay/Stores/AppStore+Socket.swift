@@ -18,6 +18,10 @@ extension AppStore {
             withAnimation(.spring(response: 0.42, dampingFraction: 0.86)) {
                 upsertSession(s, isLocal: isLocal)
             }
+            let routeId = routingTable.routeSessionId(forRaw: s.id, isLocal: isLocal)
+            if messages[routeId] == nil {
+                messages[routeId] = []
+            }
 
         case .sessionUpdated(let s):
             upsertSession(s, isLocal: isLocal)
@@ -320,15 +324,14 @@ extension AppStore {
 
     func applyFlushedAgentDeltas(_ batch: [String: StreamDeltaBuffer.AgentDelta]) {
         guard !batch.isEmpty else { return }
-        var updated = messages
         var touchedSessions = Set<String>()
         for (messageId, delta) in batch {
-            guard var list = updated[delta.sessionId] else { continue }
-            if let idx = list.lastIndex(where: { $0.id == messageId }) {
-                list[idx].content += delta.text
-                list[idx].thinking += delta.thought
+            guard messages[delta.sessionId] != nil else { continue }
+            if let idx = messages[delta.sessionId]?.lastIndex(where: { $0.id == messageId }) {
+                messages[delta.sessionId]?[idx].content += delta.text
+                messages[delta.sessionId]?[idx].thinking += delta.thought
             } else {
-                list.append(Message(
+                messages[delta.sessionId]?.append(Message(
                     id: messageId,
                     sessionId: delta.sessionId,
                     role: .assistant,
@@ -337,10 +340,8 @@ extension AppStore {
                     status: "streaming"
                 ))
             }
-            updated[delta.sessionId] = list
             touchedSessions.insert(delta.sessionId)
         }
-        messages = updated
         for sid in touchedSessions { setRunning(sid, true) }
     }
 

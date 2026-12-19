@@ -357,79 +357,89 @@ struct SilverGachaView: View {
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 16)
             } else {
-                ForEach(pool.fiveStarEvents) { ev in
-                    let matchedChar = silver.character(matchingName: ev.itemName)
-                    let matchedMotive = silver.motive(matchingName: ev.itemName)
-                    let iconURL = silver.iconURL(forItemName: ev.itemName, typeName: ev.itemTypeName)
-                    let displayedPity = (pool.rule.resetsUpOnly && ev.isUp) ? ev.pitySinceUp : ev.pitySinceAnyFive
-                    let barColor = pityColor(displayedPity, hardPity: pool.rule.hardPity)
+                LazyVStack(spacing: 6) {
+                    ForEach(pool.fiveStarEvents) { ev in
+                        let matchedChar = silver.character(matchingName: ev.itemName)
+                        let matchedMotive = silver.motive(matchingName: ev.itemName)
+                        let iconURL: String = {
+                            if let ch = matchedChar {
+                                return !ch.teamHeadIconUrl.isEmpty ? ch.teamHeadIconUrl : ch.portraitUrl
+                            }
+                            if let mv = matchedMotive {
+                                return !mv.iconUrl.isEmpty ? mv.iconUrl : mv.preferredArtworkUrl
+                            }
+                            return ""
+                        }()
+                        let displayedPity = (pool.rule.resetsUpOnly && ev.isUp) ? ev.pitySinceUp : ev.pitySinceAnyFive
+                        let barColor = pityColor(displayedPity, hardPity: pool.rule.hardPity)
 
-                    Button {
-                        if let ch = matchedChar {
-                            Haptics.tap()
-                            onOpenCharacter(ch.id)
-                        } else if let mv = matchedMotive {
-                            Haptics.tap()
-                            onOpenMotive(mv.id)
-                        }
-                    } label: {
-                        HStack(spacing: 10) {
-                            SilverRemoteImage(
-                                urlString: iconURL,
-                                fallbackText: ev.itemName,
-                                tint: ev.isUp ? SilverStyle.gold : SilverStyle.purple,
-                                contentMode: .fill
-                            )
-                            .frame(width: 40, height: 40)
-                            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                        Button {
+                            if let ch = matchedChar {
+                                Haptics.tap()
+                                onOpenCharacter(ch.id)
+                            } else if let mv = matchedMotive {
+                                Haptics.tap()
+                                onOpenMotive(mv.id)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                SilverRemoteImage(
+                                    urlString: iconURL,
+                                    fallbackText: ev.itemName,
+                                    tint: ev.isUp ? SilverStyle.gold : SilverStyle.purple,
+                                    contentMode: .fill
+                                )
+                                .frame(width: 40, height: 40)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Text(ev.itemName)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(Palette.textPrimary)
-                                    if pool.rule.resetsUpOnly {
-                                        Text(ev.isUp ? "UP" : "常驻 · 不重置")
-                                            .font(.system(size: 10, weight: .bold))
-                                            .foregroundStyle(.white)
-                                            .padding(.horizontal, 6.5)
-                                            .padding(.vertical, 2)
-                                            .background(Capsule().fill(ev.isUp ? SilverStyle.gold : SilverStyle.purple))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(ev.itemName)
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(Palette.textPrimary)
+                                        if pool.rule.resetsUpOnly {
+                                            Text(ev.isUp ? "UP" : "常驻 · 不重置")
+                                                .font(.system(size: 10, weight: .bold))
+                                                .foregroundStyle(.white)
+                                                .padding(.horizontal, 6.5)
+                                                .padding(.vertical, 2)
+                                                .background(Capsule().fill(ev.isUp ? SilverStyle.gold : SilverStyle.purple))
+                                        }
+                                        Spacer()
+                                        Text("\(displayedPity) 抽")
+                                            .font(RelayFont.rounded(14, weight: .bold))
+                                            .monospacedDigit()
+                                            .foregroundStyle(barColor)
                                     }
-                                    Spacer()
-                                    Text("\(displayedPity) 抽")
-                                        .font(RelayFont.rounded(14, weight: .bold))
-                                        .monospacedDigit()
-                                        .foregroundStyle(barColor)
-                                }
 
-                                GeometryReader { geo in
-                                    let frac = min(1.0, max(0.06, Double(displayedPity) / Double(max(1, pool.rule.hardPity))))
-                                    ZStack(alignment: .leading) {
-                                        Capsule().fill(Palette.fieldFill)
-                                        Capsule().fill(barColor.opacity(0.85))
-                                            .frame(width: geo.size.width * frac)
+                                    GeometryReader { geo in
+                                        let frac = min(1.0, max(0.06, Double(displayedPity) / Double(max(1, pool.rule.hardPity))))
+                                        ZStack(alignment: .leading) {
+                                            Capsule().fill(Palette.fieldFill)
+                                            Capsule().fill(barColor.opacity(0.85))
+                                                .frame(width: geo.size.width * frac)
+                                        }
                                     }
-                                }
-                                .frame(height: 5)
+                                    .frame(height: 5)
 
-                                HStack {
-                                    Text(ev.pulledAt)
-                                        .font(.system(size: 11))
-                                        .monospacedDigit()
-                                        .foregroundStyle(Palette.textTertiary)
-                                    Spacer()
-                                    if pool.rule.resetsUpOnly && ev.isUp && ev.pitySinceUp != ev.pitySinceAnyFive {
-                                        Text("距上金 \(ev.pitySinceAnyFive) 抽")
-                                            .font(.system(size: 10.5))
+                                    HStack {
+                                        Text(ev.pulledAt)
+                                            .font(.system(size: 11))
+                                            .monospacedDigit()
                                             .foregroundStyle(Palette.textTertiary)
+                                        Spacer()
+                                        if pool.rule.resetsUpOnly && ev.isUp && ev.pitySinceUp != ev.pitySinceAnyFive {
+                                            Text("距上金 \(ev.pitySinceAnyFive) 抽")
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(Palette.textTertiary)
+                                        }
                                     }
                                 }
                             }
+                            .padding(.vertical, 4)
                         }
-                        .padding(.vertical, 4)
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
@@ -463,26 +473,28 @@ struct SilverGachaView: View {
                 .frame(maxWidth: 180)
             }
 
-            ForEach(shown) { rec in
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(SilverStyle.rarityColor(rec.starRank))
-                        .frame(width: 7, height: 7)
-                    Text(rec.itemName)
-                        .font(.system(size: 13, weight: rec.isFiveStar ? .semibold : .regular))
-                        .foregroundStyle(rec.isFiveStar ? SilverStyle.gold : (rec.isFourStar ? SilverStyle.purple : Palette.textPrimary))
-                    if !rec.itemTypeName.isEmpty {
-                        Text(rec.itemTypeName)
-                            .font(.system(size: 10.5))
+            LazyVStack(alignment: .leading, spacing: 6) {
+                ForEach(shown) { rec in
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(SilverStyle.rarityColor(rec.starRank))
+                            .frame(width: 7, height: 7)
+                        Text(rec.itemName)
+                            .font(.system(size: 13, weight: rec.isFiveStar ? .semibold : .regular))
+                            .foregroundStyle(rec.isFiveStar ? SilverStyle.gold : (rec.isFourStar ? SilverStyle.purple : Palette.textPrimary))
+                        if !rec.itemTypeName.isEmpty {
+                            Text(rec.itemTypeName)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Palette.textTertiary)
+                        }
+                        Spacer()
+                        Text(rec.pulledAt)
+                            .font(.system(size: 11))
+                            .monospacedDigit()
                             .foregroundStyle(Palette.textTertiary)
                     }
-                    Spacer()
-                    Text(rec.pulledAt)
-                        .font(.system(size: 11))
-                        .monospacedDigit()
-                        .foregroundStyle(Palette.textTertiary)
+                    .padding(.vertical, 2)
                 }
-                .padding(.vertical, 2)
             }
 
             if filtered.count > shown.count {

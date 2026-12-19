@@ -164,7 +164,10 @@ export function registerZzzRoutes(app: FastifyInstance, db: RelayDatabase): void
         return reply.code(400).send({ error: validated.error });
       }
       const { added, total } = db.mergeZzzAgentHistory(validated.histories);
-      return { ok: true, added, total };
+      const scopedTotal = parsedRole.value
+        ? db.countZzzAgentHistory(parsedRole.value)
+        : total;
+      return { ok: true, added, total: scopedTotal };
     }
   );
 
@@ -193,10 +196,13 @@ export function registerZzzRoutes(app: FastifyInstance, db: RelayDatabase): void
       const historiesResult = validHistories
         ? db.mergeZzzAgentHistory(validHistories)
         : { added: 0, total: db.countZzzAgentHistory(parsedRole.value) };
+      const historiesTotal = parsedRole.value
+        ? db.countZzzAgentHistory(parsedRole.value)
+        : historiesResult.total;
       return {
         ok: true,
         historiesAdded: historiesResult.added,
-        historiesTotal: historiesResult.total,
+        historiesTotal,
       };
     }
   );

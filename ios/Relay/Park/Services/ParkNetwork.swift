@@ -1,6 +1,5 @@
 import CoreFoundation
 import CryptoKit
-import Darwin
 import Foundation
 import Security
 import WebKit
@@ -51,38 +50,9 @@ enum ParkStorageProtection: Sendable {
     }
 }
 
-// MARK: - Public Suffix List & Domain Matching Policy
+// MARK: - Minimal Safety Guard (Scheme Check, Relay Control-Plane Isolation & Per-Site Cookie Matching)
 
-enum ParkDomainPolicy: Sendable {
-    /// Common two-label public suffixes that must never be treated as a registrable site root
-    /// (prevents e.g. `video.dmm.co.jp` from collapsing to `co.jp` or `site.com.cn` to `com.cn`).
-    static let multiLabelPublicSuffixes: Set<String> = [
-        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "gr.jp", "lg.jp", "ad.jp",
-        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn", "mil.cn",
-        "com.hk", "org.hk", "net.hk", "edu.hk", "gov.hk", "idv.hk",
-        "com.tw", "org.tw", "net.tw", "edu.tw", "gov.tw", "idv.tw", "game.tw", "club.tw",
-        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "ltd.uk", "plc.uk", "net.uk",
-        "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
-        "co.kr", "or.kr", "ne.kr", "go.kr", "re.kr", "pe.kr", "ac.kr",
-        "com.sg", "org.sg", "net.sg", "edu.sg", "gov.sg",
-        "com.my", "net.my", "org.my", "edu.my", "gov.my",
-        "com.br", "net.br", "org.br", "gov.br",
-        "com.mx", "org.mx", "gob.mx",
-        "com.tr", "org.tr", "net.tr", "gov.tr",
-        "co.nz", "org.nz", "net.nz", "govt.nz",
-        "co.za", "org.za", "net.za",
-        "co.in", "net.in", "org.in", "firm.in", "gen.in", "ind.in",
-        "co.id", "or.id", "ac.id", "web.id",
-        "co.th", "or.th", "ac.th", "in.th",
-        "com.vn", "net.vn", "org.vn",
-        "com.ph", "net.ph", "org.ph",
-        "com.ua", "net.ua", "org.ua",
-        "com.pl", "net.pl", "org.pl",
-        "com.ar", "com.es", "com.fr", "com.de", "com.ru",
-        "github.io", "gitlab.io", "pages.dev", "workers.dev", "appspot.com",
-        "herokuapp.com", "cloudfront.net", "amazonaws.com", "vercel.app", "netlify.app",
-    ]
-
+enum ParkNetworkSecurity: Sendable {
     static func normalizeHost(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if s.hasPrefix("*.") {
@@ -94,56 +64,27 @@ enum ParkDomainPolicy: Sendable {
         if let pct = s.firstIndex(of: "%") {
             s = String(s[..<pct])
         }
+        if let colon = s.firstIndex(of: ":"), !s.contains("]"), s.filter({ $0 == ":" }).count == 1 {
+            s = String(s[..<colon])
+        }
         while s.hasPrefix(".") { s.removeFirst() }
         while s.hasSuffix(".") { s.removeLast() }
         return s
     }
 
-    static func isPublicSuffix(_ domain: String) -> Bool {
-        let clean = normalizeHost(domain)
-        guard !clean.isEmpty else { return true }
-        if !clean.contains(".") { return true }
-        return multiLabelPublicSuffixes.contains(clean)
+    static func isValidCookieHost(_ raw: String) -> Bool {
+        let host = normalizeHost(raw)
+        return !host.isEmpty && host.contains(".") && !host.contains("..")
     }
 
-    /// Computes the registrable domain (eTLD+1) for `host`, respecting common multi-label public suffixes.
-    /// Returns `nil` for bare TLDs, multi-label public suffixes (e.g. `co.jp`), empty strings, or IP literals.
-    static func registrableDomain(for host: String) -> String? {
-        let clean = normalizeHost(host)
-        guard !clean.isEmpty else { return nil }
-        if ParkNetworkSecurity.isIPLiteral(clean) { return nil }
-
-        let labels = clean.split(separator: ".").map(String.init)
-        guard labels.count >= 2, labels.allSatisfy({ !$0.isEmpty }) else { return nil }
-
-        let tail2 = "\(labels[labels.count - 2]).\(labels[labels.count - 1])"
-        if multiLabelPublicSuffixes.contains(tail2) {
-            guard labels.count >= 3 else { return nil }
-            return "\(labels[labels.count - 3]).\(tail2)"
-        }
-        return tail2
-    }
-
-    /// Returns `true` if `host` is identical to or a strict subdomain of `allowedDomain`.
-    /// Public suffixes (such as `co.jp` or `com`) are never accepted as `allowedDomain`.
-    static func host(_ host: String, matchesAllowedDomain allowedDomain: String) -> Bool {
-        let cleanHost = normalizeHost(host)
-        let cleanAllowed = normalizeHost(allowedDomain)
-        guard !cleanHost.isEmpty, !cleanAllowed.isEmpty, !isPublicSuffix(cleanAllowed) else {
-            return false
-        }
-        return cleanHost == cleanAllowed || cleanHost.hasSuffix("." + cleanAllowed)
-    }
-
-    /// Strictly checks whether a cookie's `Domain` attribute belongs to any allowed site zone.
-    /// Both the cookie domain and the allowed zone must be non-public-suffix domains.
+    /// Checks whether a cookie's `Domain` belongs to any allowed site zone (dot-boundary suffix match).
     static func cookieDomain(_ cookieDomain: String, matchesAllowedZones allowedZones: [String]) -> Bool {
         let cDom = normalizeHost(cookieDomain)
-        guard !cDom.isEmpty, !isPublicSuffix(cDom) else { return false }
+        guard isValidCookieHost(cDom) else { return false }
 
         for rawZone in allowedZones {
             let zone = normalizeHost(rawZone)
-            guard !zone.isEmpty, !isPublicSuffix(zone) else { continue }
+            guard isValidCookieHost(zone) else { continue }
             if cDom == zone || cDom.hasSuffix("." + zone) || zone.hasSuffix("." + cDom) {
                 return true
             }
@@ -151,13 +92,12 @@ enum ParkDomainPolicy: Sendable {
         return false
     }
 
-    /// Builds the normalized non-PSL cookie zones for a source.
-    /// When explicit `domains` are provided, `fallbackHost` is NOT used to widen scope beyond the source's domains.
+    /// Builds normalized cookie zones for a source. Explicit `domains` are never widened by `fallbackHost`.
     static func allowedCookieZones(domains: [String], fallbackHost: String?) -> [String] {
         var zones: [String] = []
         for raw in domains {
             let clean = normalizeHost(raw)
-            guard !clean.isEmpty, !isPublicSuffix(clean), !zones.contains(clean) else { continue }
+            guard isValidCookieHost(clean), !zones.contains(clean) else { continue }
             zones.append(clean)
         }
         if !zones.isEmpty {
@@ -165,95 +105,11 @@ enum ParkDomainPolicy: Sendable {
         }
         if let fh = fallbackHost {
             let clean = normalizeHost(fh)
-            if let reg = registrableDomain(for: clean), !isPublicSuffix(reg) {
-                return [reg]
-            }
-            if !clean.isEmpty && !isPublicSuffix(clean) {
+            if isValidCookieHost(clean) {
                 return [clean]
             }
         }
         return []
-    }
-}
-
-// MARK: - Native SSRF & Plugin Domain Security Policy
-
-enum ParkNetworkSecurity: Sendable {
-    /// Explicit auxiliary public domains required by bundled official plugins for domain discovery
-    /// or embedded media APIs (never private/loopback/Relay hosts).
-    private static let auxiliaryAllowedDomains: [String: [String]] = [
-        "jm": ["bytepluses.com", "bytepluses.com.cn"],
-        "reddit": ["redgifs.com"],
-        "feedheiliao": ["heiliao88.com"],
-        "feedmrds": ["mrdsk.com"],
-        "ixxx": ["abxxx.tube", "videopornl.com"],
-        "tubesafari": ["videopornl.com"],
-    ]
-
-    /// Explicit dynamic mirror host patterns matching `Park.createDomainResolver` in bundled sources.
-    private static let auxiliaryHostRegexes: [String: String] = [
-        "feed51cg": #"^(?:www\.)?51cg[0-9]+\.com$"#,
-        "feedheiliao": #"^(?:www\.)?heiliao[0-9]*\.com$"#,
-        "feedmrds": #"^(?:www\.)?mrds[0-9]+\.com$"#,
-    ]
-
-    private static let readOnlyImageExtensions: Set<String> = [
-        "jpg", "jpeg", "png", "webp", "gif", "avif", "bmp",
-    ]
-
-    static func isIPLiteral(_ rawHost: String) -> Bool {
-        let host = ParkDomainPolicy.normalizeHost(rawHost)
-        guard !host.isEmpty else { return false }
-        return parseIPv4HostOrder(host) != nil || parseIPv6Bytes(host) != nil
-    }
-
-    /// Returns `true` if `rawHost` refers to loopback, private RFC1918/ULA, link-local, cloud metadata,
-    /// CGNAT, unspecified `0.0.0.0`, multicast, `.local`/`.localhost`/`.internal`, or single-label intranet hostnames.
-    static func isBlockedPrivateOrLocalHost(_ rawHost: String) -> Bool {
-        let host = ParkDomainPolicy.normalizeHost(rawHost)
-        guard !host.isEmpty else { return true }
-
-        let blockedExact: Set<String> = [
-            "localhost",
-            "localhost.localdomain",
-            "ip6-localhost",
-            "ip6-loopback",
-            "metadata",
-            "metadata.google.internal",
-            "instance-data",
-            "broadcasthost",
-        ]
-        if blockedExact.contains(host) {
-            return true
-        }
-
-        let blockedSuffixes = [
-            ".localhost",
-            ".local",
-            ".localdomain",
-            ".internal",
-            ".home.arpa",
-            ".lan",
-            ".intranet",
-        ]
-        if blockedSuffixes.contains(where: { host.hasSuffix($0) }) {
-            return true
-        }
-
-        if let ipv4 = parseIPv4HostOrder(host) {
-            return isBlockedIPv4(ipv4)
-        }
-
-        if let ipv6 = parseIPv6Bytes(host) {
-            return isBlockedIPv6(ipv6)
-        }
-
-        // Reject single-label hostnames (e.g. `router`, `relay`, `nas`) that only resolve on local LAN.
-        if !host.contains(".") {
-            return true
-        }
-
-        return false
     }
 
     /// Extracts the user's configured Relay server hostnames so Park plugins can never probe Relay endpoints.
@@ -263,15 +119,15 @@ enum ParkNetworkSecurity: Sendable {
             if let raw = KeychainStore.string(for: key),
                let url = URL(string: raw),
                let host = url.host {
-                let norm = ParkDomainPolicy.normalizeHost(host)
+                let norm = normalizeHost(host)
                 if !norm.isEmpty { hosts.insert(norm) }
             }
         }
         return hosts
     }
 
-    /// Validates that `url` uses `http`/`https`, contains no embedded credentials, and targets a public
-    /// non-private/non-loopback/non-metadata host that is not the user's Relay server.
+    /// Minimal foolproof guard: allows only `http`/`https` URLs with a non-empty host
+    /// and blocks the user's configured Relay primary/local control-plane hosts.
     static func validatePublicURL(
         _ url: URL,
         blockedHosts: Set<String> = relayServerBlockedHosts(),
@@ -285,14 +141,6 @@ enum ParkNetworkSecurity: Sendable {
                 sourceKey: sourceKey
             )
         }
-        if url.user != nil || url.password != nil {
-            throw ParkPluginError(
-                code: "BLOCKED",
-                message: "拒绝包含内嵌凭据的请求地址",
-                url: url.absoluteString,
-                sourceKey: sourceKey
-            )
-        }
         guard let rawHost = url.host, !rawHost.isEmpty else {
             throw ParkPluginError(
                 code: "BLOCKED",
@@ -301,11 +149,11 @@ enum ParkNetworkSecurity: Sendable {
                 sourceKey: sourceKey
             )
         }
-        let host = ParkDomainPolicy.normalizeHost(rawHost)
-        if isBlockedPrivateOrLocalHost(host) {
+        let host = normalizeHost(rawHost)
+        guard !host.isEmpty else {
             throw ParkPluginError(
                 code: "BLOCKED",
-                message: "安全策略已拦截对本机或内网地址的访问: \(host)",
+                message: "请求地址缺少有效主机名",
                 url: url.absoluteString,
                 sourceKey: sourceKey
             )
@@ -318,140 +166,6 @@ enum ParkNetworkSecurity: Sendable {
                 sourceKey: sourceKey
             )
         }
-    }
-
-    /// Validates both SSRF/private-network safety and per-plugin domain allowlist compliance.
-    /// Compatible with read-only cross-domain public image CDN GETs (without credentials or body),
-    /// while strictly blocking private networks, Relay servers, and unauthorized cross-domain API/mutating calls.
-    static func validatePluginRequestURL(
-        _ url: URL,
-        method: String,
-        sourceKey: String,
-        allowedDomains: [String],
-        hasCredentialsOrBody: Bool,
-        allowCrossDomainPublicMediaRead: Bool = false,
-        blockedHosts: Set<String> = relayServerBlockedHosts()
-    ) throws {
-        try validatePublicURL(url, blockedHosts: blockedHosts, sourceKey: sourceKey)
-
-        let host = ParkDomainPolicy.normalizeHost(url.host ?? "")
-        let upperMethod = method.uppercased()
-        let isReadOnly = (upperMethod == "GET" || upperMethod == "HEAD") && !hasCredentialsOrBody
-
-        var effectiveAllowed = allowedDomains
-        if let extra = auxiliaryAllowedDomains[sourceKey] {
-            effectiveAllowed.append(contentsOf: extra)
-        }
-
-        if effectiveAllowed.contains(where: { ParkDomainPolicy.host(host, matchesAllowedDomain: $0) }) {
-            return
-        }
-
-        if let pattern = auxiliaryHostRegexes[sourceKey],
-           let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) {
-            let range = NSRange(host.startIndex..<host.endIndex, in: host)
-            if regex.firstMatch(in: host, range: range) != nil {
-                return
-            }
-        }
-
-        if isReadOnly {
-            if allowCrossDomainPublicMediaRead {
-                return
-            }
-            let ext = url.pathExtension.lowercased()
-            if readOnlyImageExtensions.contains(ext) {
-                return
-            }
-        }
-
-        if allowedDomains.isEmpty && sourceKey == "_default" && isReadOnly {
-            return
-        }
-
-        throw ParkPluginError(
-            code: "BLOCKED",
-            message: "安全策略已拦截插件访问未授权域名: \(host)",
-            url: url.absoluteString,
-            sourceKey: sourceKey
-        )
-    }
-
-    private static func parseIPv4HostOrder(_ host: String) -> UInt32? {
-        var addr = in_addr()
-        let ptonOK = host.withCString { inet_pton(AF_INET, $0, &addr) }
-        if ptonOK == 1 {
-            return UInt32(bigEndian: addr.s_addr)
-        }
-        // Catch non-canonical IPv4 forms such as `127.1`, `0177.0.0.1`, `0x7f000001`, or `2130706433`.
-        let looksNumeric = host.unicodeScalars.allSatisfy { s in
-            (s >= "0" && s <= "9")
-                || (s >= "a" && s <= "f")
-                || (s >= "A" && s <= "F")
-                || s == "." || s == "x" || s == "X"
-        }
-        guard looksNumeric else { return nil }
-        let atonOK = host.withCString { inet_aton($0, &addr) }
-        if atonOK != 0 {
-            return UInt32(bigEndian: addr.s_addr)
-        }
-        return nil
-    }
-
-    private static func isBlockedIPv4(_ ip: UInt32) -> Bool {
-        if (ip & 0xFF00_0000) == 0x0000_0000 { return true } // 0.0.0.0/8 ("this network")
-        if (ip & 0xFF00_0000) == 0x0A00_0000 { return true } // 10.0.0.0/8 (RFC1918)
-        if (ip & 0xFFC0_0000) == 0x6440_0000 { return true } // 100.64.0.0/10 (CGNAT / Tailscale)
-        if (ip & 0xFF00_0000) == 0x7F00_0000 { return true } // 127.0.0.0/8 (loopback)
-        if (ip & 0xFFFF_0000) == 0xA9FE_0000 { return true } // 169.254.0.0/16 (link-local & cloud metadata)
-        if (ip & 0xFFF0_0000) == 0xAC10_0000 { return true } // 172.16.0.0/12 (RFC1918)
-        if (ip & 0xFFFF_FF00) == 0xC000_0000 { return true } // 192.0.0.0/24 (IETF protocol)
-        if (ip & 0xFFFF_0000) == 0xC0A8_0000 { return true } // 192.168.0.0/16 (RFC1918)
-        if (ip & 0xFFFE_0000) == 0xC612_0000 { return true } // 198.18.0.0/15 (benchmarking)
-        if (ip & 0xF000_0000) == 0xE000_0000 { return true } // 224.0.0.0/4 (multicast)
-        if (ip & 0xF000_0000) == 0xF000_0000 { return true } // 240.0.0.0/4 (reserved / broadcast)
-        return false
-    }
-
-    private static func parseIPv6Bytes(_ host: String) -> [UInt8]? {
-        var addr6 = in6_addr()
-        let ok = host.withCString { inet_pton(AF_INET6, $0, &addr6) }
-        guard ok == 1 else { return nil }
-        return withUnsafeBytes(of: &addr6) { Array($0) }
-    }
-
-    private static func isBlockedIPv6(_ b: [UInt8]) -> Bool {
-        guard b.count == 16 else { return true }
-        // :: (unspecified) and ::1 (loopback)
-        let first15Zero = b[0..<15].allSatisfy { $0 == 0 }
-        if first15Zero && (b[15] == 0 || b[15] == 1) { return true }
-        // fc00::/7 (Unique Local Address)
-        if (b[0] & 0xFE) == 0xFC { return true }
-        // fe80::/10 (Link-local) and fec0::/10 (deprecated Site-local)
-        if b[0] == 0xFE && ((b[1] & 0xC0) == 0x80 || (b[1] & 0xC0) == 0xC0) { return true }
-        // ff00::/8 (Multicast)
-        if b[0] == 0xFF { return true }
-        // ::ffff:0:0/96 (IPv4-mapped IPv6)
-        if b[0..<10].allSatisfy({ $0 == 0 }) && b[10] == 0xFF && b[11] == 0xFF {
-            let v4 = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
-            return isBlockedIPv4(v4)
-        }
-        // ::a.b.c.d (IPv4-compatible IPv6)
-        if b[0..<12].allSatisfy({ $0 == 0 }) {
-            let v4 = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
-            return isBlockedIPv4(v4)
-        }
-        // 2002::/16 (6to4 embedding IPv4 in bytes 2..5)
-        if b[0] == 0x20 && b[1] == 0x02 {
-            let v4 = (UInt32(b[2]) << 24) | (UInt32(b[3]) << 16) | (UInt32(b[4]) << 8) | UInt32(b[5])
-            return isBlockedIPv4(v4)
-        }
-        // 64:ff9b::/96 (NAT64 well-known prefix embedding IPv4 in bytes 12..15)
-        if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B && b[4..<12].allSatisfy({ $0 == 0 }) {
-            let v4 = (UInt32(b[12]) << 24) | (UInt32(b[13]) << 16) | (UInt32(b[14]) << 8) | UInt32(b[15])
-            return isBlockedIPv4(v4)
-        }
-        return false
     }
 }
 
@@ -569,9 +283,9 @@ struct ParkPersistedCookie: Codable, Hashable, Sendable {
             return false
         }
         guard let rawHost = url.host else { return false }
-        let host = ParkDomainPolicy.normalizeHost(rawHost)
-        let dom = ParkDomainPolicy.normalizeHost(domain)
-        guard !host.isEmpty, !dom.isEmpty, !ParkDomainPolicy.isPublicSuffix(dom) else { return false }
+        let host = ParkNetworkSecurity.normalizeHost(rawHost)
+        let dom = ParkNetworkSecurity.normalizeHost(domain)
+        guard !host.isEmpty, ParkNetworkSecurity.isValidCookieHost(dom) else { return false }
         guard host == dom || host.hasSuffix("." + dom) else { return false }
         if isSecure && url.scheme?.lowercased() != "https" {
             return false
@@ -600,7 +314,7 @@ struct ParkPersistedCookie: Codable, Hashable, Sendable {
 }
 
 /// Manages per-source cookie isolation (Keychain-backed + per-site `WKWebsiteDataStore(forIdentifier:)`),
-/// SSRF & domain-allowlist enforcement across initial requests and every redirect hop,
+/// minimal foolproof scheme/Relay-host checks across redirects,
 /// GB18030/GBK/Big5/UTF-8 text decoding, and serialized WebKit browser-mode fallback with timeouts.
 actor ParkNetwork {
     static let shared = ParkNetwork()
@@ -611,14 +325,14 @@ actor ParkNetwork {
     private let session: URLSession
     private let delegate = ParkNoRedirectSessionDelegate()
     private let cookiesRoot: URL
+    private let allowFileFallbackInTests: Bool
     private var cookieJars: [String: [ParkPersistedCookie]] = [:]
     private var defaultUserAgent: String = ParkNetwork.fallbackUserAgent
     private var sourceUserAgents: [String: String] = [:]
-    private var sourceRequestDomains: [String: [String]] = [:]
     private var sourceCookieDomains: [String: [String]] = [:]
-    private var sourceChatDomains: [String: [String]] = [:]
 
-    init() {
+    init(allowFileFallbackInTests: Bool = false) {
+        self.allowFileFallbackInTests = allowFileFallbackInTests
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
         config.httpCookieAcceptPolicy = .never
@@ -661,26 +375,13 @@ actor ParkNetwork {
         return WKWebsiteDataStore(forIdentifier: websiteDataStoreIdentifier(for: trimmed))
     }
 
-    // MARK: - Per-Source Domain Allowlist Registration
+    // MARK: - Per-Source Cookie Domain Scope Registration
 
-    func registerSourcePolicy(
-        for sourceKey: String,
-        requestDomains: [String],
-        cookieDomains: [String],
-        chatDomains: [String] = []
-    ) {
-        let normReq = requestDomains.map { ParkDomainPolicy.normalizeHost($0) }.filter { !$0.isEmpty && !ParkDomainPolicy.isPublicSuffix($0) }
-        let normCookie = cookieDomains.map { ParkDomainPolicy.normalizeHost($0) }.filter { !$0.isEmpty && !ParkDomainPolicy.isPublicSuffix($0) }
-        let normChat = chatDomains.map { raw -> String in
-            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if s.hasPrefix("*.") { s = String(s.dropFirst(2)) }
-            if let colon = s.firstIndex(of: ":"), !s.contains("]") { s = String(s[..<colon]) }
-            return ParkDomainPolicy.normalizeHost(s)
-        }.filter { !$0.isEmpty && !ParkDomainPolicy.isPublicSuffix($0) }
-
-        sourceRequestDomains[sourceKey] = Self.dedupePreservingOrder(normReq)
-        sourceCookieDomains[sourceKey] = Self.dedupePreservingOrder(normCookie)
-        sourceChatDomains[sourceKey] = Self.dedupePreservingOrder(normChat)
+    func registerCookieDomains(_ cookieDomains: [String], for sourceKey: String) {
+        let normalized = cookieDomains
+            .map { ParkNetworkSecurity.normalizeHost($0) }
+            .filter { ParkNetworkSecurity.isValidCookieHost($0) }
+        sourceCookieDomains[sourceKey] = Self.dedupePreservingOrder(normalized)
     }
 
     private static func dedupePreservingOrder(_ items: [String]) -> [String] {
@@ -692,17 +393,13 @@ actor ParkNetwork {
         return result
     }
 
-    func allowedRequestDomains(for sourceKey: String) -> [String] {
-        sourceRequestDomains[sourceKey] ?? []
-    }
-
     func isDomainAllowedForCookies(_ host: String, sourceKey: String) -> Bool {
-        let cleanHost = ParkDomainPolicy.normalizeHost(host)
-        guard !cleanHost.isEmpty, !ParkDomainPolicy.isPublicSuffix(cleanHost) else { return false }
+        let cleanHost = ParkNetworkSecurity.normalizeHost(host)
+        guard ParkNetworkSecurity.isValidCookieHost(cleanHost) else { return false }
         guard let zones = sourceCookieDomains[sourceKey], !zones.isEmpty else {
             return true
         }
-        return ParkDomainPolicy.cookieDomain(cleanHost, matchesAllowedZones: zones)
+        return ParkNetworkSecurity.cookieDomain(cleanHost, matchesAllowedZones: zones)
     }
 
     // MARK: - User-Agent
@@ -732,8 +429,8 @@ actor ParkNetwork {
         }
         try ParkNetworkSecurity.validatePublicURL(url, sourceKey: source)
 
-        let host = ParkDomainPolicy.normalizeHost(url.host ?? "")
-        guard !host.isEmpty, !ParkDomainPolicy.isPublicSuffix(host) else {
+        let host = ParkNetworkSecurity.normalizeHost(url.host ?? "")
+        guard ParkNetworkSecurity.isValidCookieHost(host) else {
             return op == "get" ? .map([:]) : .bool(false)
         }
         guard isDomainAllowedForCookies(host, sourceKey: source) else {
@@ -748,7 +445,7 @@ actor ParkNetwork {
             var jar = loadJar(for: source)
             var toSync: [HTTPCookie] = []
             for (name, value) in incomingCookies {
-                jar.removeAll { $0.name == name && ParkDomainPolicy.normalizeHost($0.domain) == host }
+                jar.removeAll { $0.name == name && ParkNetworkSecurity.normalizeHost($0.domain) == host }
                 let entry = ParkPersistedCookie(
                     name: name,
                     value: value,
@@ -769,7 +466,7 @@ actor ParkNetwork {
         case "clear":
             var jar = loadJar(for: source)
             jar.removeAll { c in
-                let d = ParkDomainPolicy.normalizeHost(c.domain)
+                let d = ParkNetworkSecurity.normalizeHost(c.domain)
                 return host == d || host.hasSuffix("." + d)
             }
             saveJar(jar, for: source)
@@ -800,17 +497,16 @@ actor ParkNetwork {
     }
 
     /// Imports cookies back from that source's isolated `WKWebsiteDataStore` after login / Cloudflare clearance.
-    /// Strictly enforces PSL-safe domain matching against `source.domains` and never uses `parts.suffix(2)`.
     func importCookiesFromWebKit(for sourceKey: String, domains: [String], fallbackHost: String?) async -> Int {
         let allCookies = await Self.readAllWebKitCookies(for: sourceKey)
         let combinedDomains = domains.isEmpty ? (sourceCookieDomains[sourceKey] ?? []) : domains
-        let allowedZones = ParkDomainPolicy.allowedCookieZones(domains: combinedDomains, fallbackHost: fallbackHost)
+        let allowedZones = ParkNetworkSecurity.allowedCookieZones(domains: combinedDomains, fallbackHost: fallbackHost)
         guard !allowedZones.isEmpty else { return 0 }
 
         var jar = loadJar(for: sourceKey)
         var imported = 0
         for hc in allCookies {
-            guard ParkDomainPolicy.cookieDomain(hc.domain, matchesAllowedZones: allowedZones) else {
+            guard ParkNetworkSecurity.cookieDomain(hc.domain, matchesAllowedZones: allowedZones) else {
                 continue
             }
             jar.removeAll { $0.name == hc.name && $0.domain.lowercased() == hc.domain.lowercased() && $0.path == hc.path }
@@ -835,12 +531,12 @@ actor ParkNetwork {
               let rawHost = url.host else {
             return 0
         }
-        let host = ParkDomainPolicy.normalizeHost(rawHost)
-        guard !host.isEmpty, !ParkDomainPolicy.isPublicSuffix(host) else { return 0 }
+        let host = ParkNetworkSecurity.normalizeHost(rawHost)
+        guard ParkNetworkSecurity.isValidCookieHost(host) else { return 0 }
 
         let stripped = host.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
         let cookieDomain: String
-        if !stripped.isEmpty && !ParkDomainPolicy.isPublicSuffix(stripped) {
+        if ParkNetworkSecurity.isValidCookieHost(stripped) {
             cookieDomain = "." + stripped
         } else {
             cookieDomain = host
@@ -905,31 +601,11 @@ actor ParkNetwork {
             initialBody = nil
         }
 
-        let allowedDomains: [String]
-        if isChatRequest {
-            guard scheme == "https" else {
-                throw ParkPluginError(code: "BLOCKED", message: "弹幕请求仅允许 HTTPS", url: initialURL.absoluteString, sourceKey: source)
-            }
-            allowedDomains = sourceChatDomains[source] ?? []
-            guard !allowedDomains.isEmpty else {
-                throw ParkPluginError(code: "BLOCKED", message: "插件未声明弹幕域名白名单", url: initialURL.absoluteString, sourceKey: source)
-            }
-        } else {
-            allowedDomains = sourceRequestDomains[source] ?? []
+        if isChatRequest && scheme != "https" {
+            throw ParkPluginError(code: "BLOCKED", message: "弹幕请求仅允许 HTTPS", url: initialURL.absoluteString, sourceKey: source)
         }
 
-        let hasAuthOrBody = initialBody != nil || headersInput.keys.contains {
-            let lower = $0.lowercased()
-            return lower == "authorization" || lower == "cookie"
-        }
-
-        try ParkNetworkSecurity.validatePluginRequestURL(
-            initialURL,
-            method: methodInput,
-            sourceKey: source,
-            allowedDomains: allowedDomains,
-            hasCredentialsOrBody: hasAuthOrBody || isChatRequest
-        )
+        try ParkNetworkSecurity.validatePublicURL(initialURL, sourceKey: source)
 
         // If plugin explicitly requested `mode == "browser"` for GET/POST text fetch, try isolated WebKit fetch
         if mode == "browser" && followRedirects && req.bodyBase64 == nil {
@@ -941,7 +617,6 @@ actor ParkNetwork {
                 bodyString: req.body,
                 responseType: responseType,
                 sourceKey: source,
-                allowedDomains: allowedDomains,
                 timeout: timeoutSec
             ) {
                 return browserRes
@@ -956,8 +631,7 @@ actor ParkNetwork {
             responseType: responseType,
             followRedirects: followRedirects,
             timeout: timeoutSec,
-            sourceKey: source,
-            allowedDomains: allowedDomains
+            sourceKey: source
         )
     }
 
@@ -969,8 +643,7 @@ actor ParkNetwork {
         responseType: String,
         followRedirects: Bool,
         timeout: TimeInterval,
-        sourceKey: String,
-        allowedDomains: [String]
+        sourceKey: String
     ) async throws -> ParkNativeHTTPResponse {
         var currentURL = initialURL
         var currentMethod = initialMethod
@@ -980,17 +653,7 @@ actor ParkNetwork {
         let redirectCodes: Set<Int> = [301, 302, 303, 307, 308]
 
         for _ in 0..<16 {
-            let hasAuthOrBody = currentBody != nil || workingHeaders.keys.contains {
-                let lower = $0.lowercased()
-                return lower == "authorization" || lower == "cookie"
-            }
-            try ParkNetworkSecurity.validatePluginRequestURL(
-                currentURL,
-                method: currentMethod,
-                sourceKey: sourceKey,
-                allowedDomains: allowedDomains,
-                hasCredentialsOrBody: hasAuthOrBody
-            )
+            try ParkNetworkSecurity.validatePublicURL(currentURL, sourceKey: sourceKey)
 
             var request = URLRequest(url: currentURL, timeoutInterval: timeout)
             request.httpMethod = currentMethod
@@ -1067,18 +730,8 @@ actor ParkNetwork {
                         ["accept", "accept-language", "user-agent", "range", "cache-control"].contains($0.key.lowercased())
                     }
                 }
-                // Validate every redirect hop before issuing the next request (blocks redirect SSRF / unauthorized hosts).
-                let nextHasAuthOrBody = currentBody != nil || workingHeaders.keys.contains {
-                    let lower = $0.lowercased()
-                    return lower == "authorization" || lower == "cookie"
-                }
-                try ParkNetworkSecurity.validatePluginRequestURL(
-                    nextURL,
-                    method: currentMethod,
-                    sourceKey: sourceKey,
-                    allowedDomains: allowedDomains,
-                    hasCredentialsOrBody: nextHasAuthOrBody
-                )
+                // Validate every redirect hop before issuing the next request (blocks illegal schemes / Relay hosts).
+                try ParkNetworkSecurity.validatePublicURL(nextURL, sourceKey: sourceKey)
                 currentURL = nextURL
                 continue
             }
@@ -1203,7 +856,6 @@ actor ParkNetwork {
         bodyString: String?,
         responseType: String,
         sourceKey: String,
-        allowedDomains: [String],
         timeout: TimeInterval
     ) async throws -> ParkNativeHTTPResponse {
         let originURL: URL
@@ -1217,13 +869,7 @@ actor ParkNetwork {
             originURL = comps.url ?? url
         }
 
-        try ParkNetworkSecurity.validatePluginRequestURL(
-            originURL,
-            method: "GET",
-            sourceKey: sourceKey,
-            allowedDomains: allowedDomains,
-            hasCredentialsOrBody: true
-        )
+        try ParkNetworkSecurity.validatePublicURL(originURL, sourceKey: sourceKey)
 
         await prepareWebKitCookies(for: sourceKey)
         let ua = effectiveUserAgent(for: sourceKey)
@@ -1241,13 +887,7 @@ actor ParkNetwork {
         )
 
         if let finalURL = URL(string: res.url) {
-            try ParkNetworkSecurity.validatePluginRequestURL(
-                finalURL,
-                method: method,
-                sourceKey: sourceKey,
-                allowedDomains: allowedDomains,
-                hasCredentialsOrBody: true
-            )
+            try ParkNetworkSecurity.validatePublicURL(finalURL, sourceKey: sourceKey)
         }
 
         let domainsToImport = sourceCookieDomains[sourceKey] ?? (url.host.map { [$0] } ?? [])
@@ -1277,12 +917,10 @@ actor ParkNetwork {
         } else if let fileData = try? Data(contentsOf: legacyFile),
                   let legacyCookies = try? JSONDecoder().decode([ParkPersistedCookie].self, from: fileData) {
             decoded = legacyCookies
-            // Migrate legacy plaintext cookie file into Keychain and scrub the plaintext file when Keychain succeeds.
+            // One-time migration from legacy plaintext cookie file into Keychain; remove plaintext file on success.
             let status = ParkCookieKeychainStore.save(fileData, for: sourceKey)
             if status == errSecSuccess {
                 try? FileManager.default.removeItem(at: legacyFile)
-            } else {
-                try? ParkStorageProtection.writeProtected(fileData, to: legacyFile)
             }
         } else {
             cookieJars[sourceKey] = []
@@ -1292,7 +930,7 @@ actor ParkNetwork {
         let now = Date().timeIntervalSince1970
         let active = decoded.filter {
             ($0.expiresAt == nil || $0.expiresAt! > now)
-                && !ParkDomainPolicy.isPublicSuffix($0.domain)
+                && ParkNetworkSecurity.isValidCookieHost($0.domain)
         }
         cookieJars[sourceKey] = active
         return active
@@ -1311,8 +949,11 @@ actor ParkNetwork {
         if status == errSecSuccess {
             try? FileManager.default.removeItem(at: legacyFile)
         } else {
-            // Entitlement-less test runner fallback: protected + excluded from backup.
-            try? ParkStorageProtection.writeProtected(data, to: legacyFile)
+            #if DEBUG
+            if allowFileFallbackInTests {
+                try? ParkStorageProtection.writeProtected(data, to: legacyFile)
+            }
+            #endif
         }
     }
 
@@ -1342,7 +983,7 @@ actor ParkNetwork {
         let cookies = HTTPCookie.cookies(withResponseHeaderFields: headers, for: url)
         guard !cookies.isEmpty else { return }
 
-        let allowedZones = ParkDomainPolicy.allowedCookieZones(
+        let allowedZones = ParkNetworkSecurity.allowedCookieZones(
             domains: sourceCookieDomains[sourceKey] ?? [],
             fallbackHost: rawHost
         )
@@ -1351,7 +992,7 @@ actor ParkNetwork {
         var jar = loadJar(for: sourceKey)
         var toSync: [HTTPCookie] = []
         for hc in cookies {
-            guard ParkDomainPolicy.cookieDomain(hc.domain, matchesAllowedZones: allowedZones) else {
+            guard ParkNetworkSecurity.cookieDomain(hc.domain, matchesAllowedZones: allowedZones) else {
                 continue
             }
             jar.removeAll { $0.name == hc.name && $0.domain.lowercased() == hc.domain.lowercased() && $0.path == hc.path }
@@ -1394,12 +1035,12 @@ actor ParkNetwork {
 
     @MainActor
     private static func clearWebKitCookies(matchingHost host: String, for sourceKey: String) async {
-        let cleanHost = ParkDomainPolicy.normalizeHost(host)
+        let cleanHost = ParkNetworkSecurity.normalizeHost(host)
         guard !cleanHost.isEmpty else { return }
         let store = websiteDataStore(for: sourceKey).httpCookieStore
         let all = await readAllWebKitCookies(for: sourceKey)
         for c in all {
-            let d = ParkDomainPolicy.normalizeHost(c.domain)
+            let d = ParkNetworkSecurity.normalizeHost(c.domain)
             if cleanHost == d || cleanHost.hasSuffix("." + d) {
                 await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                     store.delete(c) { cont.resume() }

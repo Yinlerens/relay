@@ -32,6 +32,9 @@ import { cleanupOrphanUploads } from "./utils/uploads-cleanup.js";
 
 const DEFAULT_WS_HEARTBEAT_MS = 30_000;
 const DEFAULT_WS_MAX_BUFFERED_BYTES = 4 * 1024 * 1024;
+const DEFAULT_WS_MAX_PAYLOAD_BYTES = 64 * 1024;
+const DEFAULT_WS_CLOSE_GRACE_MS = 500;
+const DEFAULT_APP_CLOSE_TIMEOUT_MS = 3_000;
 
 export interface RelayServerInstance {
   app: FastifyInstance;
@@ -56,6 +59,9 @@ export interface CreateRelayServerOptions {
   logger?: boolean | { level?: string };
   wsHeartbeatIntervalMs?: number;
   wsMaxBufferedBytes?: number;
+  closeTimeoutMs?: number;
+  swarmMaxAutoWorkerTurns?: number;
+  swarmMaxAutoSwarmTurns?: number;
   allowLegacyTgInternalToken?: boolean;
   cancelGraceMs?: number;
   onPermissionAudit?: (entry: AcpPermissionAuditEntry) => void;
@@ -138,6 +144,11 @@ export async function createRelayServer(
     eventBus,
     cancelGraceMs: options?.cancelGraceMs,
     onPermissionAudit,
+    onError: (err, context) => {
+      if (loggingEnabled) {
+        app.log.warn({ err, ...context }, "acp manager error");
+      }
+    },
   });
 
   let boundPort = config.port;
@@ -162,14 +173,19 @@ export async function createRelayServer(
     return `http://${targetHost}:${boundPort}`;
   };
 
-  const swarmManager = new SwarmManager(config, db, manager, internalSecret, getBaseUrl);
+  const swarmManager = new SwarmManager(config, db, manager, internalSecret, getBaseUrl, {
+    maxAutoWorkerTurns: options?.swarmMaxAutoWorkerTurns,
+    maxAutoSwarmTurns: options?.swarmMaxAutoSwarmTurns,
+  });
   const tavernBridge: TavernBridgeLike =
     options?.tavernBridge ?? new TavernBridge(config, db, manager);
   const tgBridge: TgBridgeLike =
     options?.tgBridge ?? new TgBridge(config, manager, internalSecret, getBaseUrl);
 
   let uploadCleanupTimer: NodeJS.Timeout | null = null;
+  let initialUploadCleanup: NodeJS.Immediate | null = null;
   let wsHeartbeatTimer: NodeJS.Timeout | null = null;
+  let isClosing = false;
   let closePromise: Promise<void> | null = null;
 
   await app.register(multipart, {
@@ -178,7 +194,11 @@ export async function createRelayServer(
       files: 1,
     },
   });
-  await app.register(websocket);
+  await app.register(websocket, {
+    options: {
+      maxPayload: DEFAULT_WS_MAX_PAYLOAD_BYTES,
+    },
+  });
 
   app.addHook(
     "onRequest",
@@ -246,6 +266,34 @@ export async function createRelayServer(
       ? options.wsHeartbeatIntervalMs
       : DEFAULT_WS_HEARTBEAT_MS;
 
+  const closeSocketGracefully = (
+    sock: TrackedWsClient["socket"],
+    code: number,
+    reason: string,
+    graceMs = DEFAULT_WS_CLOSE_GRACE_MS
+  ) => {
+    try {
+      sock.close(code, reason);
+    } catch {
+      try {
+        sock.terminate();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        if (sock.readyState !== 3) {
+          sock.terminate();
+        }
+      } catch {
+        // ignore
+      }
+    }, graceMs);
+    timer.unref();
+  };
+
   const unsubscribeBroadcast = eventBus.subscribe((ev) => {
     if (wsClients.size === 0) return;
     const encoded = JSON.stringify(ev);
@@ -254,16 +302,7 @@ export async function createRelayServer(
       if (sock.readyState !== 1) continue;
       if (sock.bufferedAmount > wsMaxBufferedBytes) {
         wsClients.delete(client);
-        try {
-          sock.close(1008, "Backpressure limit exceeded");
-        } catch {
-          // ignore
-        }
-        try {
-          sock.terminate();
-        } catch {
-          // ignore
-        }
+        closeSocketGracefully(sock, 4008, "Backpressure limit exceeded");
         continue;
       }
       sock.send(encoded, (err) => {
@@ -356,6 +395,7 @@ export async function createRelayServer(
   });
 
   const runUploadCleanup = () => {
+    if (isClosing) return;
     try {
       const result = cleanupOrphanUploads(db, config.uploadsDir);
       if (loggingEnabled && (result.removedRecords > 0 || result.removedStrayFiles > 0)) {
@@ -380,7 +420,10 @@ export async function createRelayServer(
     if (tgBridge instanceof TgBridge && config.tgEnabled !== false) {
       tgBridge.warmup();
     }
-    setImmediate(runUploadCleanup);
+    initialUploadCleanup = setImmediate(() => {
+      initialUploadCleanup = null;
+      runUploadCleanup();
+    });
     if (!uploadCleanupTimer) {
       uploadCleanupTimer = setInterval(runUploadCleanup, 6 * 60 * 60 * 1000);
       uploadCleanupTimer.unref();
@@ -392,9 +435,19 @@ export async function createRelayServer(
     };
   };
 
+  const appCloseTimeoutMs =
+    typeof options?.closeTimeoutMs === "number" && options.closeTimeoutMs > 0
+      ? options.closeTimeoutMs
+      : DEFAULT_APP_CLOSE_TIMEOUT_MS;
+
   const close = (): Promise<void> => {
     if (closePromise) return closePromise;
+    isClosing = true;
     closePromise = (async () => {
+      if (initialUploadCleanup) {
+        clearImmediate(initialUploadCleanup);
+        initialUploadCleanup = null;
+      }
       if (uploadCleanupTimer) {
         clearInterval(uploadCleanupTimer);
         uploadCleanupTimer = null;
@@ -405,26 +458,50 @@ export async function createRelayServer(
       }
       unsubscribeBroadcast();
 
-      // Terminate open WS sockets before app.close() so HTTP server drains promptly
+      // Abort all active swarm_wait long-polls BEFORE app.close() so HTTP drain never deadlocks
+      try {
+        swarmManager.disposeAll();
+      } catch (err) {
+        if (loggingEnabled) app.log.warn({ err }, "swarmManager.disposeAll failed during shutdown");
+      }
+
+      // Close open WS sockets with graceful Close frame + delayed terminate fallback
       for (const client of Array.from(wsClients)) {
-        try {
-          client.socket.close(1001, "Server shutting down");
-        } catch {
-          // ignore
-        }
-        try {
-          client.socket.terminate();
-        } catch {
-          // ignore
-        }
+        closeSocketGracefully(client.socket, 1001, "Server shutting down");
       }
       wsClients.clear();
 
-      // 1. Stop accepting new HTTP/WS traffic first
-      try {
-        await app.close();
-      } catch (err) {
+      // 1. Stop accepting new HTTP/WS traffic with bounded timeout + force-close fallback
+      let closeTimer: NodeJS.Timeout | null = null;
+      const appClosePromise = app.close().catch((err) => {
         if (loggingEnabled) app.log.warn({ err }, "app.close failed during shutdown");
+      });
+      try {
+        await Promise.race([
+          appClosePromise,
+          new Promise<void>((resolve) => {
+            closeTimer = setTimeout(() => {
+              if (loggingEnabled) {
+                app.log.warn(
+                  { timeoutMs: appCloseTimeoutMs },
+                  "app.close timed out; forcing remaining HTTP connections closed"
+                );
+              }
+              try {
+                app.server.closeAllConnections?.();
+              } catch {
+                // ignore
+              }
+              resolve();
+            }, appCloseTimeoutMs);
+            closeTimer.unref();
+          }),
+        ]);
+      } finally {
+        if (closeTimer) {
+          clearTimeout(closeTimer);
+          closeTimer = null;
+        }
       }
 
       // 2. Dispose subsystems safely

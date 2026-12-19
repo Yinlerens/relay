@@ -508,6 +508,11 @@ describe("Tavern Bridge Utilities & Routes", () => {
         res.end("<html><script>alert(1)</script></html>");
         return;
       }
+      if (req.url?.includes("redirect-login")) {
+        res.writeHead(302, { Location: "/login" });
+        res.end();
+        return;
+      }
       if (req.url?.includes("huge.bin")) {
         res.writeHead(200, {
           "Content-Type": "application/octet-stream",
@@ -627,6 +632,14 @@ describe("Tavern Bridge Utilities & Routes", () => {
     );
     assert.equal(htmlRes.status, 200);
     assert.ok(String(htmlRes.headers.get("content-disposition")).startsWith("attachment;"));
+
+    // Upstream 3xx login redirect returns 401 with x-relay-upstream-error: tavern-auth
+    const loginRedirRes = await fetch(
+      `${baseUrl}/api/tavern/asset?path=${encodeURIComponent("/img/redirect-login.png")}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    assert.equal(loginRedirRes.status, 401);
+    assert.equal(loginRedirRes.headers.get("x-relay-upstream-error"), "tavern-auth");
 
     // Oversized upstream asset rejected with 413
     const hugeRes = await fetch(
@@ -2157,6 +2170,12 @@ describe("Tavern Bridge Utilities & Routes", () => {
         (err: unknown) => (err as { statusCode?: number }).statusCode === 409
       );
 
+      // 1b. deleteMessage on an actively generating tab MUST also be rejected with 409
+      await assert.rejects(
+        () => bridge.deleteMessage(0, 1),
+        (err: unknown) => (err as { statusCode?: number }).statusCode === 409
+      );
+
       // 2. Concurrent deleteMessage on Char 0 + selectCharacter(Char 2) with maxPages=2:
       // Tab 0 is claimed for Char 0 inside poolQueue -> Char 2 MUST get 429 and CANNOT evict Tab 0 mid-delete!
       tabs[0]!.delayDeleteMs = 100;
@@ -2474,6 +2493,134 @@ describe("Tavern Bridge Utilities & Routes", () => {
       );
     } finally {
       await bridgeC.dispose();
+    }
+  });
+
+  it("recovers cleanly from page renderer crash, closes old context before closed-context retry, and returns 503 on asset when disabled", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-tavern-crash-"));
+    const fakeDb = { getSetting: () => null } as unknown as RelayDatabase;
+    const fakeSessionManager = { emitExternal: () => {} } as unknown as SessionManager;
+    const cfg: AppConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      relayToken: "crash-token",
+      dataDir: tmpDir,
+      uploadsDir: path.join(tmpDir, "uploads"),
+      dbPath: path.join(tmpDir, "relay.db"),
+      agentsConfigPath: path.join(tmpDir, "agents.json"),
+      defaultCwd: tmpDir,
+      homeDir: tmpDir,
+      stUrl: "http://127.0.0.1:8000",
+      stPublicUrl: "https://st.example.com",
+      tavernProfileDir: path.join(tmpDir, "profile"),
+      tavernAuthPath: path.join(tmpDir, "auth.enc.json"),
+      tavernEnabled: true,
+    };
+
+    let pageCreations = 0;
+    let crashedPageCloseCalls = 0;
+    const crashHandlers: Array<() => void> = [];
+    const createdPages: Array<{ closed: boolean; page: PwPage }> = [];
+
+    const makePage = (): PwPage => {
+      pageCreations += 1;
+      const idx = pageCreations;
+      const state = { closed: false };
+      const p: PwPage = {
+        url: () => "http://127.0.0.1:8000/",
+        goto: async () => undefined,
+        reload: async () => undefined,
+        isClosed: () => state.closed,
+        close: async () => {
+          state.closed = true;
+          if (idx === 1) crashedPageCloseCalls += 1;
+        },
+        on: (ev, fn) => {
+          if (ev === "crash" && idx === 1) {
+            crashHandlers.push(() => fn());
+          }
+        },
+        exposeFunction: async () => undefined,
+        evaluate: async (fn: unknown) => {
+          if (typeof fn === "string") {
+            if (fn.includes("preloaderVisible")) {
+              return { isLogin: false, hasContext: true, charCount: 1, preloaderVisible: false } as never;
+            }
+            if (fn.includes("characterAvatar") && fn.includes("isLiveGenerating")) {
+              return {
+                characterId: 0,
+                characterName: "Seraphina",
+                characterAvatar: "s.png",
+                chatFile: "chat.jsonl",
+                isLiveGenerating: false,
+              } as never;
+            }
+          }
+          return undefined as never;
+        },
+      };
+      createdPages.push({ closed: false, page: p });
+      return p;
+    };
+
+    const ctx: PwBrowserContext = {
+      pages: () => createdPages.map((x) => x.page).filter((p) => !p.isClosed()),
+      newPage: async () => makePage(),
+      cookies: async () => [],
+      on: () => undefined,
+      close: async () => undefined,
+    };
+
+    const bridge = new TavernBridge(cfg, fakeDb, fakeSessionManager, {
+      playwrightLoader: async () => ({
+        chromium: { launchPersistentContext: async () => ctx },
+      }),
+    });
+
+    try {
+      const s1 = await bridge.getStatus();
+      assert.equal(s1.status.ready, true);
+      assert.equal(pageCreations, 1);
+      assert.equal(crashHandlers.length, 1, "crash handler must be attached");
+
+      // Simulate renderer crash where page.isClosed() is still false prior to crash handler
+      crashHandlers[0]!();
+      assert.equal(crashedPageCloseCalls, 1, "crashed page must be closed");
+
+      // Next getStatus must automatically recreate a fresh healthy page
+      const s2 = await bridge.getStatus();
+      assert.equal(s2.status.ready, true);
+      assert.equal(pageCreations, 2, "must recreate page after renderer crash");
+    } finally {
+      await bridge.dispose();
+    }
+
+    // Also verify /api/tavern/asset returns 503 when tavernEnabled is false
+    const disabledDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-tavern-off-"));
+    try {
+      const disabledCfg: AppConfig = {
+        ...cfg,
+        dataDir: disabledDir,
+        uploadsDir: path.join(disabledDir, "uploads"),
+        dbPath: path.join(disabledDir, "relay.db"),
+        tavernEnabled: false,
+      };
+      fs.mkdirSync(disabledCfg.uploadsDir, { recursive: true });
+      const offSrv = await createRelayServer(disabledCfg, [], {
+        tavernBridge: createMockTavernBridge(),
+      });
+      try {
+        const res = await offSrv.app.inject({
+          method: "GET",
+          url: `/api/tavern/asset?path=${encodeURIComponent("/img/test.png")}`,
+          headers: { authorization: `Bearer ${disabledCfg.relayToken}` },
+        });
+        assert.equal(res.statusCode, 503);
+      } finally {
+        await offSrv.close();
+      }
+    } finally {
+      fs.rmSync(disabledDir, { recursive: true, force: true });
     }
   });
 });

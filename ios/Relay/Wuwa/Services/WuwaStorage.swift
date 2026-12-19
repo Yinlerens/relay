@@ -1,5 +1,22 @@
 import Foundation
 
+enum WuwaStorageError: LocalizedError, Sendable {
+    case corruptedFile(fileName: String, backupName: String)
+    case readFailed(fileName: String, reason: String)
+    case writeFailed(fileName: String, reason: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .corruptedFile(let fileName, let backupName):
+            return "鸣潮本地数据文件 \(fileName) 已损坏，已自动备份至 \(backupName) 以防覆写丢失。"
+        case .readFailed(let fileName, let reason):
+            return "读取鸣潮本地文件 \(fileName) 失败：\(reason)"
+        case .writeFailed(let fileName, let reason):
+            return "写入鸣潮本地文件 \(fileName) 失败：\(reason)"
+        }
+    }
+}
+
 /// Persistent local store in `Application Support/RelayWuwa/` for snapshots, resonator details,
 /// echo history timelines (SHA-256 fingerprinted), and Convene pull history + backup JSON compatibility.
 actor WuwaStorage {
@@ -26,12 +43,12 @@ actor WuwaStorage {
 
     // MARK: - Community Snapshot & Details
 
-    func loadSnapshot() -> WuwaCommunitySnapshot? {
-        readJSON(WuwaCommunitySnapshot.self, from: rootDir.appendingPathComponent("snapshot.json"))
+    func loadSnapshot() throws -> WuwaCommunitySnapshot? {
+        try readJSONStrict(WuwaCommunitySnapshot.self, from: rootDir.appendingPathComponent("snapshot.json"))
     }
 
-    func saveSnapshot(_ snapshot: WuwaCommunitySnapshot) {
-        writeJSON(snapshot, to: rootDir.appendingPathComponent("snapshot.json"))
+    func saveSnapshot(_ snapshot: WuwaCommunitySnapshot) throws {
+        try writeJSON(snapshot, to: rootDir.appendingPathComponent("snapshot.json"))
     }
 
     func clearCommunityData() {
@@ -46,16 +63,16 @@ actor WuwaStorage {
         }
         var out: [Int: WuwaResonatorDetail] = [:]
         for url in urls where url.pathExtension == "json" {
-            if let detail = readJSON(WuwaResonatorDetail.self, from: url) {
+            if let detail = try? readJSONStrict(WuwaResonatorDetail.self, from: url) {
                 out[detail.role.roleId] = detail
             }
         }
         return out
     }
 
-    func loadDetail(gameRoleId: String, resonatorId: Int) -> WuwaResonatorDetail? {
+    func loadDetail(gameRoleId: String, resonatorId: Int) throws -> WuwaResonatorDetail? {
         let file = detailURL(gameRoleId: gameRoleId, resonatorId: resonatorId)
-        return readJSON(WuwaResonatorDetail.self, from: file)
+        return try readJSONStrict(WuwaResonatorDetail.self, from: file)
     }
 
     @discardableResult
@@ -63,8 +80,8 @@ actor WuwaStorage {
         gameRoleId: String,
         detail: WuwaResonatorDetail,
         recordedAt: String? = nil
-    ) -> [WuwaResonatorHistoryEntry] {
-        saveDetailWithDelta(gameRoleId: gameRoleId, detail: detail, recordedAt: recordedAt).history
+    ) throws -> [WuwaResonatorHistoryEntry] {
+        try saveDetailWithDelta(gameRoleId: gameRoleId, detail: detail, recordedAt: recordedAt).history
     }
 
     /// Saves the latest resonator detail and appends newly changed echo history snapshot(s),
@@ -73,23 +90,30 @@ actor WuwaStorage {
         gameRoleId: String,
         detail: WuwaResonatorDetail,
         recordedAt: String? = nil
-    ) -> (history: [WuwaResonatorHistoryEntry], added: [WuwaResonatorHistoryEntry]) {
+    ) throws -> (history: [WuwaResonatorHistoryEntry], added: [WuwaResonatorHistoryEntry]) {
         let resonatorId = detail.role.roleId
         let timestamp = recordedAt ?? SharedDateFormatters.iso8601String()
         let detailFile = detailURL(gameRoleId: gameRoleId, resonatorId: resonatorId)
 
-        var history = loadHistory(gameRoleId: gameRoleId, resonatorId: resonatorId)
+        var history = try loadHistory(gameRoleId: gameRoleId, resonatorId: resonatorId)
         let newFingerprint = Self.computeFingerprint(for: detail)
         var added: [WuwaResonatorHistoryEntry] = []
 
-        if history.isEmpty, let oldDetail = readJSON(WuwaResonatorDetail.self, from: detailFile) {
+        if history.isEmpty, let oldDetail = try? readJSONStrict(WuwaResonatorDetail.self, from: detailFile) {
             let oldFp = Self.computeFingerprint(for: oldDetail)
+            let baselineTimestamp: String = {
+                if oldFp != newFingerprint,
+                   let parsedDate = SharedDateFormatters.parseISO8601Date(timestamp) {
+                    return SharedDateFormatters.iso8601String(from: parsedDate.addingTimeInterval(-1))
+                }
+                return timestamp
+            }()
             let baselineEntry = makeHistoryEntry(
                 id: nextHistoryId(from: history),
                 gameRoleId: gameRoleId,
                 detail: oldDetail,
                 fingerprint: oldFp,
-                recordedAt: timestamp
+                recordedAt: baselineTimestamp
             )
             history.insert(baselineEntry, at: 0)
             added.append(baselineEntry)
@@ -111,18 +135,18 @@ actor WuwaStorage {
             if history.count > Self.historyLimit {
                 history = Array(history.prefix(Self.historyLimit))
             }
-            writeJSON(history, to: historyURL(gameRoleId: gameRoleId, resonatorId: resonatorId))
+            try writeJSON(history, to: historyURL(gameRoleId: gameRoleId, resonatorId: resonatorId))
         }
 
-        writeJSON(detail, to: detailFile)
+        try writeJSON(detail, to: detailFile)
         return (history, added)
     }
 
     // MARK: - Echo History
 
-    func loadHistory(gameRoleId: String, resonatorId: Int) -> [WuwaResonatorHistoryEntry] {
+    func loadHistory(gameRoleId: String, resonatorId: Int) throws -> [WuwaResonatorHistoryEntry] {
         let file = historyURL(gameRoleId: gameRoleId, resonatorId: resonatorId)
-        return readJSON([WuwaResonatorHistoryEntry].self, from: file) ?? []
+        return try readJSONStrict([WuwaResonatorHistoryEntry].self, from: file) ?? []
     }
 
     func loadAllHistories(gameRoleId: String) -> [Int: [WuwaResonatorHistoryEntry]] {
@@ -133,7 +157,7 @@ actor WuwaStorage {
         var out: [Int: [WuwaResonatorHistoryEntry]] = [:]
         for url in urls where url.pathExtension == "json" {
             if let rid = Int(url.deletingPathExtension().lastPathComponent),
-               let entries = readJSON([WuwaResonatorHistoryEntry].self, from: url),
+               let entries = try? readJSONStrict([WuwaResonatorHistoryEntry].self, from: url),
                !entries.isEmpty {
                 out[rid] = entries
             }
@@ -153,15 +177,10 @@ actor WuwaStorage {
     func mergeHistories(
         gameRoleId: String,
         incoming: [WuwaResonatorHistoryEntry]
-    ) -> (byRoleId: [Int: [WuwaResonatorHistoryEntry]], added: Int) {
+    ) throws -> (byRoleId: [Int: [WuwaResonatorHistoryEntry]], added: Int) {
         struct TaggedHistoryEntry {
             var entry: WuwaResonatorHistoryEntry
             var hadExisting: Bool
-        }
-
-        var existingByRole = loadAllHistories(gameRoleId: gameRoleId)
-        guard !incoming.isEmpty else {
-            return (existingByRole, 0)
         }
 
         let cleanRoleId = gameRoleId.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -172,9 +191,21 @@ actor WuwaStorage {
             incomingByRole[item.resonatorId, default: []].append(copy)
         }
 
+        guard !incomingByRole.isEmpty else {
+            return (loadAllHistories(gameRoleId: gameRoleId), 0)
+        }
+
+        // Validate/load target resonator history files strictly first so corrupt files are quarantined
+        // and never silently overwritten with an empty baseline.
+        var existingTargetHistories: [Int: [WuwaResonatorHistoryEntry]] = [:]
+        for resonatorId in incomingByRole.keys {
+            existingTargetHistories[resonatorId] = try loadHistory(gameRoleId: gameRoleId, resonatorId: resonatorId)
+        }
+
+        var existingByRole = loadAllHistories(gameRoleId: gameRoleId)
         var netAdded = 0
         for (resonatorId, newEntries) in incomingByRole {
-            let prevList = existingByRole[resonatorId] ?? []
+            let prevList = existingTargetHistories[resonatorId] ?? []
             let taggedExisting = prevList.map { TaggedHistoryEntry(entry: $0, hadExisting: true) }
             let taggedIncoming = newEntries.map { TaggedHistoryEntry(entry: $0, hadExisting: false) }
 
@@ -215,12 +246,12 @@ actor WuwaStorage {
             netAdded += roleAdded
 
             existingByRole[resonatorId] = newestFirst
-            writeJSON(newestFirst, to: historyURL(gameRoleId: gameRoleId, resonatorId: resonatorId))
+            try writeJSON(newestFirst, to: historyURL(gameRoleId: gameRoleId, resonatorId: resonatorId))
 
             let detailFile = detailURL(gameRoleId: gameRoleId, resonatorId: resonatorId)
             if !fm.fileExists(atPath: detailFile.path),
                let newestDetail = newestFirst.compactMap(\.detail).first {
-                writeJSON(newestDetail, to: detailFile)
+                try writeJSON(newestDetail, to: detailFile)
             }
         }
 
@@ -281,27 +312,39 @@ actor WuwaStorage {
 
     // MARK: - Pulls & Backup Import/Export
 
-    func loadPulls() -> [WuwaPullRecord] {
-        readJSON([WuwaPullRecord].self, from: rootDir.appendingPathComponent("pulls.json")) ?? []
+    func loadPulls() throws -> [WuwaPullRecord] {
+        try readJSONStrict([WuwaPullRecord].self, from: rootDir.appendingPathComponent("pulls.json")) ?? []
     }
 
     @discardableResult
-    func mergePulls(_ incoming: [WuwaPullRecord]) -> (all: [WuwaPullRecord], added: Int) {
+    func mergePulls(_ incoming: [WuwaPullRecord]) throws -> (all: [WuwaPullRecord], added: Int) {
+        let existingPulls = try loadPulls()
         var byId: [String: WuwaPullRecord] = [:]
-        for existing in loadPulls() {
+        for existing in existingPulls {
             byId[existing.id] = existing
         }
         var added = 0
-        for rec in incoming where byId[rec.id] == nil {
-            byId[rec.id] = rec
-            added += 1
+        for rec in incoming {
+            if var prev = byId[rec.id] {
+                // Enrich legacy records missing intra-second `seq` without counting as newly added.
+                if prev.seq == nil, let seq = rec.seq {
+                    prev.seq = seq
+                    byId[rec.id] = prev
+                }
+            } else {
+                byId[rec.id] = rec
+                added += 1
+            }
         }
-        let sorted = byId.values.sorted {
-            if $0.pulledAt != $1.pulledAt { return $0.pulledAt > $1.pulledAt }
-            if $0.occurrence != $1.occurrence { return $0.occurrence > $1.occurrence }
-            return $0.id > $1.id
+        let sorted = byId.values.sorted { lhs, rhs in
+            if lhs.pulledAt != rhs.pulledAt { return lhs.pulledAt > rhs.pulledAt }
+            let lSeq = lhs.seq ?? 0
+            let rSeq = rhs.seq ?? 0
+            if lSeq != rSeq { return lSeq > rSeq }
+            if lhs.occurrence != rhs.occurrence { return lhs.occurrence > rhs.occurrence }
+            return lhs.id > rhs.id
         }
-        writeJSON(sorted, to: rootDir.appendingPathComponent("pulls.json"))
+        try writeJSON(sorted, to: rootDir.appendingPathComponent("pulls.json"))
         return (sorted, added)
     }
 
@@ -310,7 +353,7 @@ actor WuwaStorage {
         let bundle = WuwaBackupBundle(
             schemaVersion: 1,
             exportedAt: SharedDateFormatters.iso8601String(),
-            pulls: loadPulls(),
+            pulls: try loadPulls(),
             settings: [:],
             catalogStates: [],
             resonatorHistories: histories?.isEmpty == false ? histories : nil
@@ -323,7 +366,7 @@ actor WuwaStorage {
         gameRoleId: String? = nil
     ) throws -> (all: [WuwaPullRecord], added: Int, historiesAdded: Int) {
         if let bundle = try? decoder.decode(WuwaBackupBundle.self, from: data) {
-            let pullResult = mergePulls(bundle.pulls)
+            let pullResult = try mergePulls(bundle.pulls)
             var historiesAdded = 0
             if let entries = bundle.resonatorHistories, !entries.isEmpty {
                 let grouped = Dictionary(grouping: entries) { entry -> String in
@@ -331,14 +374,14 @@ actor WuwaStorage {
                     return raw.isEmpty ? (gameRoleId ?? "default") : raw
                 }
                 for (gid, items) in grouped {
-                    let res = mergeHistories(gameRoleId: gid, incoming: items)
+                    let res = try mergeHistories(gameRoleId: gid, incoming: items)
                     historiesAdded += res.added
                 }
             }
             return (pullResult.all, pullResult.added, historiesAdded)
         }
         if let rawPulls = try? decoder.decode([WuwaPullRecord].self, from: data) {
-            let pullResult = mergePulls(rawPulls)
+            let pullResult = try mergePulls(rawPulls)
             return (pullResult.all, pullResult.added, 0)
         }
         throw WuwaAPIError.decodeError("备份文件不是有效的 WaveShelf 唤取 JSON 格式。")
@@ -362,18 +405,48 @@ actor WuwaStorage {
         SharedHistoryFingerprint.safePathComponent(raw)
     }
 
-    private func readJSON<T: Decodable>(_ type: T.Type, from url: URL) -> T? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? decoder.decode(T.self, from: data)
+    private func quarantineCorruptFile(at url: URL) -> String {
+        let ts = Int(Date().timeIntervalSince1970)
+        let dir = url.deletingLastPathComponent()
+        var candidate = dir.appendingPathComponent("\(url.lastPathComponent).corrupt.\(ts).bak")
+        if fm.fileExists(atPath: candidate.path) {
+            let suffix = String(UUID().uuidString.prefix(6)).lowercased()
+            candidate = dir.appendingPathComponent("\(url.lastPathComponent).corrupt.\(ts).\(suffix).bak")
+        }
+        if (try? fm.moveItem(at: url, to: candidate)) == nil {
+            if (try? fm.copyItem(at: url, to: candidate)) != nil {
+                try? fm.removeItem(at: url)
+            }
+        }
+        return candidate.lastPathComponent
     }
 
-    private func writeJSON<T: Encodable>(_ value: T, to url: URL) {
-        let dir = url.deletingLastPathComponent()
-        if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    private func readJSONStrict<T: Decodable>(_ type: T.Type, from url: URL) throws -> T? {
+        guard fm.fileExists(atPath: url.path) else { return nil }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            throw WuwaStorageError.readFailed(fileName: url.lastPathComponent, reason: error.localizedDescription)
         }
-        if let data = try? encoder.encode(value) {
-            try? data.write(to: url, options: [.atomic])
+        do {
+            return try decoder.decode(T.self, from: data)
+        } catch {
+            let backupName = quarantineCorruptFile(at: url)
+            throw WuwaStorageError.corruptedFile(fileName: url.lastPathComponent, backupName: backupName)
+        }
+    }
+
+    private func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        do {
+            if !fm.fileExists(atPath: dir.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+            let data = try encoder.encode(value)
+            try data.write(to: url, options: [.atomic])
+        } catch {
+            throw WuwaStorageError.writeFailed(fileName: url.lastPathComponent, reason: error.localizedDescription)
         }
     }
 }

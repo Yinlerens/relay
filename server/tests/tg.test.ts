@@ -15,7 +15,7 @@ import { createRelayServer } from "../src/app.js";
 import { verifyScopedToken } from "../src/auth.js";
 import type { AppConfig } from "../src/config.js";
 import { registerTgRoutes } from "../src/routes/tg.js";
-import { TgBridge } from "../src/tg/bridge.js";
+import { detectAllowedVideoContainerFormat, TgBridge } from "../src/tg/bridge.js";
 import {
   convertSmallWebmToMp4,
   disposeActiveFfmpegProcesses,
@@ -648,6 +648,8 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
       let activePeerLookups = 0;
       let maxConcurrentPeerLookups = 0;
       let capturedRemuxToken = "";
+      let capturedRemuxFormat: string | undefined;
+      let remuxSpawnCalls = 0;
       let smallMediaDownloadCalls = 0;
 
       const makeFakeClient = (): TelegramClient => {
@@ -732,6 +734,29 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
                 },
               ];
             }
+            if (msgId === 503) {
+              // Malicious #EXTM3U HLS playlist disguised as .mkv
+              return [
+                {
+                  id: 503,
+                  media: {
+                    type: "document",
+                    fileName: "evil.mkv",
+                    mimeType: "video/x-matroska",
+                    fileSize: 64,
+                    thumbnails: [],
+                    raw: {
+                      _: "document",
+                      id: 503n,
+                      accessHash: 1n,
+                      fileReference: new Uint8Array([1, 2]),
+                      dcId: 2,
+                      size: 64,
+                    },
+                  },
+                },
+              ];
+            }
             // Video message for remux & FILE_MIGRATE tests
             return [
               {
@@ -768,7 +793,7 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
             await new Promise((r) => setTimeout(r, 25));
             yield Buffer.from("png-bytes");
           },
-          call: async (req: { _: string }) => {
+          call: async (req: { _: string; location?: { id?: bigint } }) => {
             if (req._ === "contacts.search") {
               return {
                 users: Array.from({ length: 12 }, (_, i) => ({ _: "user", id: i + 1 })),
@@ -776,6 +801,23 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
               };
             }
             if (req._ === "upload.getFile") {
+              if (req.location?.id === 88n) {
+                const ebml = Buffer.alloc(SPARSE_BLOCK_SIZE, 0);
+                ebml[0] = 0x1a;
+                ebml[1] = 0x45;
+                ebml[2] = 0xdf;
+                ebml[3] = 0xa3;
+                return { _: "upload.file", bytes: ebml };
+              }
+              if (req.location?.id === 503n) {
+                const playlist = Buffer.from(
+                  "#EXTM3U\n#EXTINF:1,\nhttp://169.254.169.254/latest/meta-data/\n",
+                  "utf8"
+                );
+                const padded = Buffer.alloc(64, 0x0a);
+                playlist.copy(padded, 0, 0, Math.min(playlist.length, 64));
+                return { _: "upload.file", bytes: padded };
+              }
               uploadGetFileCalls += 1;
               const migErr = new tl.RpcError(303, "FILE_MIGRATE_4");
               throw migErr;
@@ -790,7 +832,9 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
         smallMediaMaxBytes: 4096, // 4KB cap for fast OOM test
         restoreRetryBaseMs: 60_000, // avoid firing timer during test
         remuxSpawner: (params) => {
+          remuxSpawnCalls += 1;
           capturedRemuxToken = params.internalToken;
+          capturedRemuxFormat = params.inputFormat;
           return Readable.from([Buffer.from("mock-fmp4")]);
         },
       });
@@ -840,9 +884,10 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
         assert.equal(m1?.bytes.toString("utf8"), "png-bytes");
         assert.equal(m2?.bytes.toString("utf8"), "png-bytes");
 
-        // 8. openRemuxStream signs short-lived tg:raw:<chatId>:<msgId> scoped token (NOT raw internalSecret!)
+        // 8. openRemuxStream validates EBML magic bytes, passes explicit inputFormat, and signs scoped token
         const remuxRes = await bridge.openRemuxStream(-100999, 88, 0);
         await readAllStream(remuxRes.stream);
+        assert.equal(capturedRemuxFormat, "matroska");
         assert.notEqual(capturedRemuxToken, internalSecret);
         assert.equal(
           verifyScopedToken(internalSecret, capturedRemuxToken, "tg:raw:-100999:88"),
@@ -853,11 +898,62 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
           false
         );
 
+        // 8b. Disguised #EXTM3U HLS playlist MUST be rejected with 415 BEFORE spawning FFmpeg
+        const spawnsBeforeEvil = remuxSpawnCalls;
+        await assert.rejects(
+          () => bridge.openRemuxStream(-100999, 503, 0),
+          (err: unknown) => (err as { statusCode?: number }).statusCode === 415
+        );
+        assert.equal(remuxSpawnCalls, spawnsBeforeEvil, "malicious #EXTM3U must never spawn ffmpeg");
+        assert.equal(detectAllowedVideoContainerFormat(Buffer.from("#EXTM3U\nhttp://127.0.0.1/\n")), null);
+        assert.equal(detectAllowedVideoContainerFormat(Buffer.from([0x1a, 0x45, 0xdf, 0xa3])), "matroska");
+        assert.equal(detectAllowedVideoContainerFormat(Buffer.from("0000ftypisom")), "mov");
+
+        // 8c. spawnLiveFmp4Remux rejects non-loopback inputUrl, CRLF token, and disallowed inputFormat
+        assert.throws(
+          () =>
+            spawnLiveFmp4Remux({
+              inputUrl: "http://169.254.169.254/latest/meta-data/",
+              internalToken: "tok",
+              startSeconds: 0,
+              ffmpegBin: process.execPath,
+            }),
+          (err: unknown) => (err as { statusCode?: number }).statusCode === 400
+        );
+        assert.throws(
+          () =>
+            spawnLiveFmp4Remux({
+              inputUrl: "http://127.0.0.1:9999/internal/tg/raw/1/1",
+              internalToken: "tok\r\nX-Injected: 1",
+              startSeconds: 0,
+              ffmpegBin: process.execPath,
+            }),
+          (err: unknown) => (err as { statusCode?: number }).statusCode === 400
+        );
+        assert.throws(
+          () =>
+            spawnLiveFmp4Remux({
+              inputUrl: "http://127.0.0.1:9999/internal/tg/raw/1/1",
+              internalToken: "tok",
+              inputFormat: "hls",
+              startSeconds: 0,
+              ffmpegBin: process.execPath,
+            }),
+          (err: unknown) => (err as { statusCode?: number }).statusCode === 415
+        );
+
         // 9. FILE_MIGRATE loop is strictly capped instead of infinite looping
         uploadGetFileCalls = 0;
         const rangeHandle = await bridge.openRangeStream(-100999, 77, "bytes=0-100");
         await assert.rejects(() => readAllStream(rangeHandle.stream), /FILE_MIGRATE/);
         assert.ok(uploadGetFileCalls <= 6, `expected bounded FILE_MIGRATE attempts, got ${uploadGetFileCalls}`);
+
+        // 10. logout() aborts active streams and clears cached media files from disk
+        const thumbFile = path.join(cfg.tgDir!, "thumbs", "media_-1001_502.bin");
+        assert.equal(fs.existsSync(thumbFile), true, "small media should be cached before logout");
+        await bridge.logout();
+        assert.equal(fs.existsSync(thumbFile), false, "logout must purge thumbs cache");
+        assert.equal(bridge.getStatus().cacheBytesUsed, 0);
       } finally {
         await bridge.close();
       }
@@ -2024,7 +2120,69 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
         assert.deepEqual(persisted, fullSource.subarray(0, SPARSE_BLOCK_SIZE));
         await reloaded.close();
       }
+
+      // 5. Same cacheKey with changed fileSize cleanly evicts previous entry (closes FD) and stores new size
+      {
+        const resizeDir = path.join(tmpDir, "filesize_change");
+        const cache = new SparseVideoCache({ cacheDir: resizeDir });
+        const bufSmall = Buffer.alloc(SPARSE_BLOCK_SIZE, 0x11);
+        const bufLarge = Buffer.alloc(2 * SPARSE_BLOCK_SIZE, 0x22);
+        const descSmall: SparseFileDescriptor = {
+          cacheKey: "doc_resized",
+          fileSize: bufSmall.length,
+          mimeType: "video/mp4",
+          fileName: "a.mp4",
+          fetcher: async (_idx, offset, limit) =>
+            bufSmall.subarray(offset, Math.min(bufSmall.length, offset + limit)),
+        };
+        const descLarge: SparseFileDescriptor = {
+          cacheKey: "doc_resized",
+          fileSize: bufLarge.length,
+          mimeType: "video/mp4",
+          fileName: "a.mp4",
+          fetcher: async (_idx, offset, limit) =>
+            bufLarge.subarray(offset, Math.min(bufLarge.length, offset + limit)),
+        };
+
+        const gotSmall = await cache.ensureBlock(descSmall, 0);
+        assert.deepEqual(gotSmall, bufSmall);
+        const gotLarge1 = await cache.ensureBlock(descLarge, 1);
+        assert.deepEqual(gotLarge1, bufLarge.subarray(SPARSE_BLOCK_SIZE, 2 * SPARSE_BLOCK_SIZE));
+        const gotLarge0 = await cache.ensureBlock(descLarge, 0);
+        assert.deepEqual(gotLarge0, bufLarge.subarray(0, SPARSE_BLOCK_SIZE));
+        await cache.close();
+      }
     } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("routes/tg.ts waitForFirstChunk handles immediate post-first-byte stream error without crashing Node", async () => {
+    const tmpDir = makeTempDir("relay-tg-remux-window-");
+    const sparse = new SparseVideoCache({ cacheDir: tmpDir });
+    const mockBridge = createMockTgBridge(sparse, Buffer.alloc(1024), {
+      openRemuxStream: async () => {
+        const pt = new Readable({ read() {} });
+        process.nextTick(() => {
+          pt.push(Buffer.from("ftyp"));
+          // Emit immediate error right after first chunk (simulates ffmpeg non-zero exit in microtask handoff window)
+          pt.destroy(new Error("ffmpeg remux exited (code=1, signal=none)"));
+        });
+        return { mimeType: "video/mp4", stream: pt };
+      },
+    });
+
+    const cfg = makeBaseConfig(tmpDir);
+    const srv = await createRelayServer(cfg, [], { tgBridge: mockBridge });
+    try {
+      const res = await srv.app.inject({
+        method: "GET",
+        url: "/api/tg/remux/-100123456/77",
+        headers: { authorization: "Bearer secret-relay-token" },
+      });
+      assert.equal(res.statusCode, 502);
+    } finally {
+      await srv.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

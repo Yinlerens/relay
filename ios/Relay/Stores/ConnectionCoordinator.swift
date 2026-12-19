@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Deep-link or manual pairing request awaiting explicit user confirmation.
@@ -70,26 +71,48 @@ enum ConnectionCoordinator: Sendable {
         if host == "localhost" || host.hasSuffix(".local") || host.hasSuffix(".lan") || host.hasSuffix(".internal") {
             return true
         }
-        if host == "::1" || host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd") {
-            return true
+        // Strip IPv6 zone identifier (e.g. fe80::1%en0) before parsing numeric IPv6.
+        let ipv6Candidate = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        if ipv6Candidate.contains(":") {
+            var addr6 = in6_addr()
+            if inet_pton(AF_INET6, ipv6Candidate, &addr6) == 1 {
+                let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+                guard bytes.count == 16 else { return false }
+                // ::1 loopback
+                let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+                // fc00::/7 Unique Local Addresses (fc00..fdff)
+                let isULA = (bytes[0] & 0xFE) == 0xFC
+                // fe80::/10 Link-local
+                let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+                // ::ffff:0:0/96 IPv4-mapped IPv6
+                let isIPv4Mapped = bytes.prefix(10).allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
+                if isIPv4Mapped {
+                    return isPrivateIPv4(a: Int(bytes[12]), b: Int(bytes[13]))
+                }
+                return isLoopback || isULA || isLinkLocal
+            }
+            return false
         }
         let octets = host.split(separator: ".").compactMap { Int($0) }
         if octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) {
-            let a = octets[0], b = octets[1]
-            if a == 127 || a == 10 { return true }
-            if a == 192 && b == 168 { return true }
-            if a == 172 && (16...31).contains(b) { return true }
-            if a == 169 && b == 254 { return true }
-            if a == 100 && (64...127).contains(b) { return true } // Tailscale / CGNAT
-            return false
+            return isPrivateIPv4(a: octets[0], b: octets[1])
         }
+        return false
+    }
+
+    private static func isPrivateIPv4(a: Int, b: Int) -> Bool {
+        if a == 127 || a == 10 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 169 && b == 254 { return true }
+        if a == 100 && (64...127).contains(b) { return true } // Tailscale / CGNAT
         return false
     }
 }
 
 /// Deterministic merge & namespace routing table for dual-node (primary + local LAN) agents and sessions.
-/// Primary IDs always keep their raw IDs and priority; colliding local IDs are automatically namespaced
-/// with `"local::"` so local nodes can never hijack or overwrite primary agents/sessions.
+/// Primary IDs always keep their raw IDs; local node agents and sessions ALWAYS carry the fixed `"local::"`
+/// namespace prefix so route IDs stay stable across primary/local connect order and never collide or drift.
 struct DualNodeRoutingTable: Sendable {
     var mergedAgents: [AgentInfo] = []
     var mergedSessions: [SessionSummary] = []
@@ -102,6 +125,13 @@ struct DualNodeRoutingTable: Sendable {
     var rawSessionIdByRoute: [String: String] = [:]
     var localSessionRouteByRawId: [String: String] = [:]
 
+    static func localRouteId(forRaw rawId: String) -> String {
+        if rawId.hasPrefix(ConnectionCoordinator.localNamespacePrefix) {
+            return rawId
+        }
+        return "\(ConnectionCoordinator.localNamespacePrefix)\(rawId)"
+    }
+
     static func build(
         primaryAgents: [AgentInfo],
         localAgents: [AgentInfo],
@@ -110,7 +140,7 @@ struct DualNodeRoutingTable: Sendable {
     ) -> DualNodeRoutingTable {
         var table = DualNodeRoutingTable()
 
-        // 1. Merge agents: primary keeps raw IDs; colliding local agent IDs get `local::` namespace.
+        // 1. Merge agents: primary keeps raw IDs; local agents always use fixed `local::` namespace.
         var primaryAgentIds = Set<String>()
         for agent in primaryAgents where primaryAgentIds.insert(agent.id).inserted {
             table.mergedAgents.append(agent)
@@ -120,9 +150,7 @@ struct DualNodeRoutingTable: Sendable {
         var seenLocalAgentRawIds = Set<String>()
         for agent in localAgents where seenLocalAgentRawIds.insert(agent.id).inserted {
             let rawId = agent.id
-            let routeId = primaryAgentIds.contains(rawId)
-                ? "\(ConnectionCoordinator.localNamespacePrefix)\(rawId)"
-                : rawId
+            let routeId = Self.localRouteId(forRaw: rawId)
             var routed = agent
             routed.id = routeId
             table.mergedAgents.append(routed)
@@ -131,7 +159,7 @@ struct DualNodeRoutingTable: Sendable {
             table.localAgentRouteByRawId[rawId] = routeId
         }
 
-        // 2. Merge sessions: primary ALWAYS wins raw IDs; colliding local session IDs get `local::` namespace.
+        // 2. Merge sessions: primary keeps raw IDs; local sessions always use fixed `local::` namespace.
         var primarySessionIds = Set<String>()
         var combinedSessions: [SessionSummary] = []
         combinedSessions.reserveCapacity(primarySessions.count + localSessions.count)
@@ -144,14 +172,14 @@ struct DualNodeRoutingTable: Sendable {
         var seenLocalSessionRawIds = Set<String>()
         for sess in localSessions where seenLocalSessionRawIds.insert(sess.id).inserted {
             let rawId = sess.id
-            let routeId = primarySessionIds.contains(rawId)
-                ? "\(ConnectionCoordinator.localNamespacePrefix)\(rawId)"
-                : rawId
+            let routeId = Self.localRouteId(forRaw: rawId)
             var routed = sess
             routed.id = routeId
-            if let mappedAgent = table.localAgentRouteByRawId[sess.agentId] {
-                routed.agentId = mappedAgent
-            }
+            routed.agentId = table.localAgentRouteByRawId[sess.agentId] ?? Self.localRouteId(forRaw: sess.agentId)
+            // Local PC nodes are Agent-only and must never attach to primary swarms.
+            routed.swarmId = nil
+            routed.swarmRole = nil
+            routed.swarmMemberName = nil
             combinedSessions.append(routed)
             table.localSessionRouteIds.insert(routeId)
             table.rawSessionIdByRoute[routeId] = rawId
@@ -165,11 +193,11 @@ struct DualNodeRoutingTable: Sendable {
     }
 
     func isLocalAgent(_ routeId: String) -> Bool {
-        localAgentRouteIds.contains(routeId)
+        localAgentRouteIds.contains(routeId) || routeId.hasPrefix(ConnectionCoordinator.localNamespacePrefix)
     }
 
     func isLocalSession(_ routeId: String) -> Bool {
-        localSessionRouteIds.contains(routeId)
+        localSessionRouteIds.contains(routeId) || routeId.hasPrefix(ConnectionCoordinator.localNamespacePrefix)
     }
 
     func rawAgentId(for routeId: String) -> String {
@@ -191,7 +219,7 @@ struct DualNodeRoutingTable: Sendable {
     /// Maps an incoming raw WebSocket `sessionId` + node origin to the active client route ID.
     func routeSessionId(forRaw rawId: String, isLocal: Bool) -> String {
         if isLocal {
-            return localSessionRouteByRawId[rawId] ?? rawId
+            return localSessionRouteByRawId[rawId] ?? Self.localRouteId(forRaw: rawId)
         }
         return rawId
     }

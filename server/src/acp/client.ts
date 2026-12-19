@@ -45,6 +45,41 @@ export interface AcpClientCallbacks {
 
 const DEFAULT_MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024;
 
+/**
+ * Builds a sanitized child process environment based on `process.env`,
+ * stripping `RELAY_TOKEN` (case-insensitively) so spawned agents/CLIs/git hooks
+ * cannot read the Relay master token.
+ */
+export function buildSanitizedChildEnv(
+  overrides?: Record<string, string | undefined>
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toUpperCase() === "RELAY_TOKEN") continue;
+    if (value !== undefined) {
+      env[key] = value;
+    }
+  }
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (process.platform === "win32") {
+        const upper = key.toUpperCase();
+        for (const existing of Object.keys(env)) {
+          if (existing !== key && existing.toUpperCase() === upper) {
+            delete env[existing];
+          }
+        }
+      }
+      if (value === undefined) {
+        delete env[key];
+      } else {
+        env[key] = value;
+      }
+    }
+  }
+  return env;
+}
+
 function isRejectLikeOption(opt: AcpPermissionOption): boolean {
   const kind = (opt.kind || "").toLowerCase();
   const id = (opt.optionId || "").toLowerCase();
@@ -145,6 +180,7 @@ export class AcpClient {
       this.proc !== null &&
       !this.closed &&
       this.proc.exitCode === null &&
+      this.proc.signalCode === null &&
       !this.proc.stdin.destroyed &&
       this.proc.stdin.writable
     );
@@ -198,11 +234,10 @@ export class AcpClient {
       cwd: cwd || os.homedir(),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
-      env: {
-        ...process.env,
+      env: buildSanitizedChildEnv({
         PATH: mergedPath,
         ...this.extraEnv,
-      },
+      }),
     });
 
     this.proc.stdin.on("error", (err: Error) => {
@@ -297,6 +332,7 @@ export class AcpClient {
       !this.proc ||
       this.closed ||
       this.proc.exitCode !== null ||
+      this.proc.signalCode !== null ||
       !this.proc.stdin ||
       this.proc.stdin.destroyed ||
       !this.proc.stdin.writable
@@ -602,7 +638,7 @@ export class AcpClient {
     this.rejectAllPending(new Error("ACP worker disposed"));
 
     this.disposePromise = new Promise<void>((resolve) => {
-      if (proc.exitCode !== null) {
+      if (proc.exitCode !== null || proc.signalCode !== null || proc.pid === undefined) {
         resolve();
         return;
       }
@@ -624,7 +660,7 @@ export class AcpClient {
       }
       const forceTimer = setTimeout(() => {
         try {
-          if (proc.exitCode === null) proc.kill("SIGKILL");
+          if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
         } catch {
           // ignore
         }

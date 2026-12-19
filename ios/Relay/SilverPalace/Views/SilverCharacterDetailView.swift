@@ -475,7 +475,7 @@ struct SilverCharacterDetailView: View {
             if let stage = ability.materials.first(where: { $0.level == String(currentSkillLv) }) ?? ability.materials.first {
                 Divider().overlay(Palette.hairline)
                 VStack(alignment: .leading, spacing: 7) {
-                    Text("升级材料（Lv.\(stage.level)）")
+                    Text(stage.level.allSatisfy(\.isNumber) ? "升级材料（Lv.\(stage.level)）" : "升级材料（\(stage.level)）")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(Palette.textSecondary)
                     materialStrip(items: stage.items)

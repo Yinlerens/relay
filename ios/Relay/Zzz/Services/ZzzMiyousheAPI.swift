@@ -400,30 +400,49 @@ enum ZzzMiyousheAPI {
         deviceFp: String,
         urlSession: URLSession = isolatedSession
     ) async throws -> (roles: [ZzzGameRole], resolvedOverseas: Bool) {
-        let primaryURL = isOverseas ? osBindURL : cnBindURL
-        let primaryRoles = try await requestRoles(
-            urlString: primaryURL,
-            cookie: cookie,
-            isOverseas: isOverseas,
-            deviceId: deviceId,
-            deviceFp: deviceFp,
-            urlSession: urlSession
-        )
-        if !primaryRoles.isEmpty {
-            return (primaryRoles, isOverseas)
-        }
-        if !isOverseas {
-            let fallbackRoles = (try? await requestRoles(
+        if isOverseas {
+            let roles = try await requestRoles(
                 urlString: osBindURL,
                 cookie: cookie,
                 isOverseas: true,
                 deviceId: deviceId,
                 deviceFp: deviceFp,
                 urlSession: urlSession
-            )) ?? []
-            if !fallbackRoles.isEmpty {
-                return (fallbackRoles, true)
+            )
+            guard !roles.isEmpty else { throw ZzzAPIError.noBoundRole }
+            return (roles, true)
+        }
+
+        var primaryError: Error? = nil
+        do {
+            let primaryRoles = try await requestRoles(
+                urlString: cnBindURL,
+                cookie: cookie,
+                isOverseas: false,
+                deviceId: deviceId,
+                deviceFp: deviceFp,
+                urlSession: urlSession
+            )
+            if !primaryRoles.isEmpty {
+                return (primaryRoles, false)
             }
+        } catch let err as ZzzAPIError where err == .cookieExpired {
+            primaryError = err
+        }
+
+        if let fallbackRoles = try? await requestRoles(
+            urlString: osBindURL,
+            cookie: cookie,
+            isOverseas: true,
+            deviceId: deviceId,
+            deviceFp: deviceFp,
+            urlSession: urlSession
+        ), !fallbackRoles.isEmpty {
+            return (fallbackRoles, true)
+        }
+
+        if let primaryError {
+            throw primaryError
         }
         throw ZzzAPIError.noBoundRole
     }
@@ -437,17 +456,35 @@ enum ZzzMiyousheAPI {
         urlSession: URLSession
     ) async throws -> [ZzzGameRole] {
         guard let url = URL(string: urlString) else { throw ZzzAPIError.invalidResponse }
-        let decoded: MysResponseEnvelope<MysRoleListData> = try await sendMysGET(
-            url: url,
-            sortedQueryForDS: isOverseas ? "" : "game_biz=nap_cn",
-            cookie: cookie,
-            isOverseas: isOverseas,
-            deviceId: deviceId,
-            deviceFp: deviceFp,
-            attachDS: false,
-            urlSession: urlSession
-        )
-        return decoded.data?.list ?? []
+        let dsQuery = isOverseas ? "" : "game_biz=nap_cn"
+        do {
+            let decoded: MysResponseEnvelope<MysRoleListData> = try await sendMysGET(
+                url: url,
+                sortedQueryForDS: dsQuery,
+                cookie: cookie,
+                isOverseas: isOverseas,
+                deviceId: deviceId,
+                deviceFp: deviceFp,
+                attachDS: false,
+                urlSession: urlSession
+            )
+            return decoded.data?.list ?? []
+        } catch let err as ZzzAPIError {
+            if case .upstream(let code, _) = err, code == -10001 || code == 10001 {
+                let decoded: MysResponseEnvelope<MysRoleListData> = try await sendMysGET(
+                    url: url,
+                    sortedQueryForDS: dsQuery,
+                    cookie: cookie,
+                    isOverseas: isOverseas,
+                    deviceId: deviceId,
+                    deviceFp: deviceFp,
+                    attachDS: true,
+                    urlSession: urlSession
+                )
+                return decoded.data?.list ?? []
+            }
+            throw err
+        }
     }
 
     static func fetchAvatarBasic(

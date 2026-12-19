@@ -17,7 +17,7 @@ struct WuwaCalcLabEvaluator: Sendable {
         Int,
         WuwaCalcOptions,
         [String: WuwaSlotSandboxOverride]
-    ) async throws -> WuwaMultiGoldBundle
+    ) async throws -> WuwaMultiGoldBundle?
     var evaluateSandboxLadders: @Sendable (
         String,
         [String: WuwaResonatorDetail],
@@ -178,9 +178,15 @@ final class WuwaStore {
     var teamHistory: WuwaTeamDamageHistorySummary? = nil
     var isEvaluatingCalc = false
     var isEvaluatingLabExtras = false
+    var engineLoadError: String? = nil
+    var calcError: String? = nil
 
     @ObservationIgnored private var calcTask: Task<Void, Never>? = nil
     @ObservationIgnored private(set) var calcGeneration: UInt64 = 0
+    @ObservationIgnored private var plannerTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var plannerGeneration: UInt64 = 0
+    @ObservationIgnored private var syncTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var authGeneration: UInt64 = 0
 
     init(
         storage: WuwaStorage = .shared,
@@ -212,8 +218,12 @@ final class WuwaStore {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
 
-        if let saved = await storage.loadSnapshot() {
-            snapshot = saved
+        do {
+            if let saved = try await storage.loadSnapshot() {
+                snapshot = saved
+            }
+        } catch {
+            onBanner?(error.localizedDescription, true)
         }
         snapshot.loggedIn = (session != nil)
 
@@ -223,16 +233,33 @@ final class WuwaStore {
             await recomputeAllScoresAndTimelines()
         }
 
-        pulls = await storage.loadPulls()
+        do {
+            pulls = try await storage.loadPulls()
+        } catch {
+            pulls = []
+            onBanner?(error.localizedDescription, true)
+        }
         await recomputeGachaPools()
         await recomputeGachaPlan()
 
-        if let loadedPresets = try? await WuwaJSEngine.shared.listTeamPresets(), !loadedPresets.isEmpty {
-            presets = loadedPresets
-            pickBestInitialPreset()
-        }
+        await loadTeamPresetsIfNeeded()
         await recomputeCalcLab()
         await syncFromRelayServer(showToast: false)
+    }
+
+    func loadTeamPresetsIfNeeded() async {
+        engineLoadError = nil
+        do {
+            let loadedPresets = try await WuwaJSEngine.shared.listTeamPresets()
+            guard !loadedPresets.isEmpty else {
+                engineLoadError = "伤害计算引擎未返回任何配队预设。"
+                return
+            }
+            presets = loadedPresets
+            pickBestInitialPresetIfUnset()
+        } catch {
+            engineLoadError = error.localizedDescription
+        }
     }
 
     func resonatorIconURL(for roleId: Int) -> String {
@@ -247,7 +274,7 @@ final class WuwaStore {
 
     func gachaItemIconURL(for record: WuwaPullRecord) -> String {
         let isWeapon = record.resourceType.contains("武器")
-            || record.resourceId >= 21_000_000
+            || (21_000_000..<22_000_000).contains(record.resourceId)
             || [2, 4, 9, 11, 13].contains(record.poolType)
         if isWeapon {
             for detail in detailsByRoleId.values {
@@ -281,7 +308,7 @@ final class WuwaStore {
             let remote = try await api.fetchWuwaSync(gameRoleId: nil)
 
             let prevPullsCount = pulls.count
-            let pullMerge = await storage.mergePulls(remote.pulls)
+            let pullMerge = try await storage.mergePulls(remote.pulls)
             pulls = pullMerge.all
             await recomputeGachaPools()
             if prevPullsCount == 0 || pullMerge.added > 0 {
@@ -296,7 +323,7 @@ final class WuwaStore {
             }
             var totalHistAdded = 0
             for (gid, items) in grouped {
-                let histMerge = await storage.mergeHistories(gameRoleId: gid, incoming: items)
+                let histMerge = try await storage.mergeHistories(gameRoleId: gid, incoming: items)
                 totalHistAdded += histMerge.added
             }
 
@@ -328,22 +355,29 @@ final class WuwaStore {
                     }
                 }
             }
+            var pushError: String? = nil
             if !missingPulls.isEmpty || !missingHistories.isEmpty {
-                _ = try? await api.pushWuwaSync(
-                    pulls: missingPulls.isEmpty ? nil : missingPulls,
-                    histories: missingHistories.isEmpty ? nil : missingHistories
-                )
+                do {
+                    _ = try await api.pushWuwaSync(
+                        pulls: missingPulls.isEmpty ? nil : missingPulls,
+                        histories: missingHistories.isEmpty ? nil : missingHistories
+                    )
+                } catch {
+                    pushError = error.localizedDescription
+                }
             }
 
             lastCloudSyncText = "抽卡 \(pulls.count) · 声骸 \(historyByRoleId.values.reduce(0) { $0 + $1.count })"
-            if showToast {
+            if let pushError {
+                onBanner?("已拉取 Relay 记录，但本地数据回推失败：\(pushError)", true)
+            } else if showToast {
                 onBanner?(
                     "已从 Relay 同步（抽卡 \(pulls.count) 条，声骸快照 \(remote.histories.count) 条，新增 \(totalHistAdded) 条）",
                     false
                 )
             }
         } catch {
-            if showToast {
+            if showToast || error is WuwaStorageError {
                 onBanner?("Relay 历史同步失败：\(error.localizedDescription)", true)
             }
         }
@@ -356,7 +390,11 @@ final class WuwaStore {
             return
         }
         guard let api = relayAPIProvider?() else { return }
-        _ = try? await api.pushWuwaSync(pulls: nil, histories: entries)
+        do {
+            _ = try await api.pushWuwaSync(pulls: nil, histories: entries)
+        } catch {
+            onBanner?("声骸历史回推至 Relay 失败：\(error.localizedDescription)", true)
+        }
     }
 
     private func pushLocalHistoriesToRelay(gameRoleId: String) async {
@@ -366,7 +404,11 @@ final class WuwaStore {
 
     private func pushPullsToRelay(_ records: [WuwaPullRecord]) async {
         guard let api = relayAPIProvider?(), !records.isEmpty else { return }
-        _ = try? await api.pushWuwaSync(pulls: records, histories: nil)
+        do {
+            _ = try await api.pushWuwaSync(pulls: records, histories: nil)
+        } catch {
+            onBanner?("唤取记录回推至 Relay 失败：\(error.localizedDescription)", true)
+        }
     }
 
     // MARK: - Auth
@@ -381,11 +423,12 @@ final class WuwaStore {
         session = decoded
     }
 
-    private func saveKeychainSession(_ newSession: WuwaSecureSession) {
-        if let data = try? JSONEncoder().encode(newSession),
-           let raw = String(data: data, encoding: .utf8) {
-            KeychainStore.set(raw, for: .kuroSession)
+    private func saveKeychainSession(_ newSession: WuwaSecureSession) throws {
+        let data = try JSONEncoder().encode(newSession)
+        guard let raw = String(data: data, encoding: .utf8) else {
+            throw WuwaAPIError.decodeError("无法编码库街区会话。")
         }
+        try KeychainStore.save(raw, for: .kuroSession)
         session = newSession
     }
 
@@ -394,7 +437,7 @@ final class WuwaStore {
             return existing
         }
         let fresh = UUID().uuidString.lowercased()
-        KeychainStore.set(fresh, for: .kuroDeviceId)
+        try? KeychainStore.save(fresh, for: .kuroDeviceId)
         return fresh
     }
 
@@ -414,10 +457,22 @@ final class WuwaStore {
     func loginWithSms(mobile: String, code: String) async -> Bool {
         authBusy = "login"
         defer { authBusy = nil }
+        let devId = getOrCreateDeviceId()
         do {
-            let newSession = try await WuwaKuroAPI.loginWithSms(mobile: mobile, code: code, deviceId: getOrCreateDeviceId())
-            saveKeychainSession(newSession)
-            await refreshCommunity(forceDetails: true)
+            let newSession = try await WuwaKuroAPI.loginWithSms(mobile: mobile, code: code, deviceId: devId)
+            let fetched = try await WuwaKuroAPI.fetchSnapshot(session: newSession)
+            try KeychainStore.save(devId, for: .kuroDeviceId)
+            try saveKeychainSession(fetched.resolvedSession)
+            authGeneration &+= 1
+            snapshot = fetched.snapshot
+            try await storage.saveSnapshot(fetched.snapshot)
+            if let gid = activeGameRole?.roleId {
+                detailsByRoleId = await storage.loadAllDetails(gameRoleId: gid)
+                historyByRoleId = await storage.loadAllHistories(gameRoleId: gid)
+            }
+            await hydrateAllResonatorDetails()
+            await syncFromRelayServer(showToast: false)
+            onBanner?("已登录并同步鸣潮角色面板", false)
             return true
         } catch {
             onBanner?(error.localizedDescription, true)
@@ -431,10 +486,8 @@ final class WuwaStore {
             onBanner?("请输入有效的库街区 Token", true)
             return false
         }
-        let devId = customDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            ? customDeviceId!.trimmingCharacters(in: .whitespacesAndNewlines)
-            : getOrCreateDeviceId()
-        KeychainStore.set(devId, for: .kuroDeviceId)
+        let trimmedCustom = customDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let devId = trimmedCustom.isEmpty ? getOrCreateDeviceId() : trimmedCustom
 
         authBusy = "login"
         defer { authBusy = nil }
@@ -448,9 +501,15 @@ final class WuwaStore {
         )
         do {
             let fetched = try await WuwaKuroAPI.fetchSnapshot(session: candidate)
-            saveKeychainSession(fetched.resolvedSession)
+            try KeychainStore.save(devId, for: .kuroDeviceId)
+            try saveKeychainSession(fetched.resolvedSession)
+            authGeneration &+= 1
             snapshot = fetched.snapshot
-            await storage.saveSnapshot(fetched.snapshot)
+            try await storage.saveSnapshot(fetched.snapshot)
+            if let gid = activeGameRole?.roleId {
+                detailsByRoleId = await storage.loadAllDetails(gameRoleId: gid)
+                historyByRoleId = await storage.loadAllHistories(gameRoleId: gid)
+            }
             await hydrateAllResonatorDetails()
             await syncFromRelayServer(showToast: false)
             onBanner?("已绑定库街区账号", false)
@@ -462,11 +521,19 @@ final class WuwaStore {
     }
 
     func logout() async {
+        authGeneration &+= 1
+        syncTask?.cancel()
+        syncTask = nil
         calcTask?.cancel()
         calcTask = nil
         calcGeneration &+= 1
+        plannerTask?.cancel()
+        plannerTask = nil
+        plannerGeneration &+= 1
+        isSyncing = false
         isEvaluatingCalc = false
         isEvaluatingLabExtras = false
+        calcError = nil
 
         KeychainStore.delete(.kuroSession)
         session = nil
@@ -476,6 +543,10 @@ final class WuwaStore {
         historyByRoleId = [:]
         timelineByRoleId = [:]
         weightTablesByRoleId = [:]
+        loadingDetailIds = []
+        detailErrors = [:]
+        sandboxOverrides = [:]
+        lastCloudSyncText = nil
         evalBundle = nil
         multiGoldBundle = nil
         sandboxLadders = nil
@@ -490,40 +561,67 @@ final class WuwaStore {
     // MARK: - Sync & Details
 
     func refreshCommunity(roleId: String? = nil, forceDetails: Bool = true) async {
-        guard let session else { return }
+        guard let currentSession = session else { return }
+        guard !isSyncing else { return }
+
+        let capturedGen = authGeneration
+        let requestedRole = roleId ?? snapshot.selectedRoleId
+
         isSyncing = true
-        defer { isSyncing = false }
-        do {
-            let fetched = try await WuwaKuroAPI.fetchSnapshot(session: session, requestedRoleId: roleId ?? snapshot.selectedRoleId)
-            saveKeychainSession(fetched.resolvedSession)
-            snapshot = fetched.snapshot
-            await storage.saveSnapshot(fetched.snapshot)
-            if let gid = activeGameRole?.roleId {
-                detailsByRoleId = await storage.loadAllDetails(gameRoleId: gid)
-                historyByRoleId = await storage.loadAllHistories(gameRoleId: gid)
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.authGeneration == capturedGen {
+                    self.isSyncing = false
+                }
             }
-            if forceDetails {
-                await hydrateAllResonatorDetails()
-            } else {
-                await recomputeAllScoresAndTimelines()
-                await recomputeCalcLab()
+            do {
+                let fetched = try await WuwaKuroAPI.fetchSnapshot(session: currentSession, requestedRoleId: requestedRole)
+                guard !Task.isCancelled, self.authGeneration == capturedGen, self.session != nil else { return }
+                try self.saveKeychainSession(fetched.resolvedSession)
+                self.snapshot = fetched.snapshot
+                try await self.storage.saveSnapshot(fetched.snapshot)
+                guard !Task.isCancelled, self.authGeneration == capturedGen else { return }
+                if let gid = self.activeGameRole?.roleId {
+                    self.detailsByRoleId = await self.storage.loadAllDetails(gameRoleId: gid)
+                    self.historyByRoleId = await self.storage.loadAllHistories(gameRoleId: gid)
+                }
+                if forceDetails {
+                    await self.hydrateAllResonatorDetails(expectedAuthGeneration: capturedGen)
+                } else {
+                    await self.recomputeAllScoresAndTimelines()
+                    await self.recomputeCalcLab()
+                }
+                guard !Task.isCancelled, self.authGeneration == capturedGen else { return }
+                await self.syncFromRelayServer(showToast: false)
+                self.onBanner?("已同步鸣潮角色面板", false)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.authGeneration == capturedGen else { return }
+                self.onBanner?(error.localizedDescription, true)
             }
-            await syncFromRelayServer(showToast: false)
-            onBanner?("已同步鸣潮角色面板", false)
-        } catch {
-            onBanner?(error.localizedDescription, true)
+        }
+        syncTask = task
+        await task.value
+        if syncTask == task {
+            syncTask = nil
         }
     }
 
-    func hydrateAllResonatorDetails() async {
-        guard let session, let role = activeGameRole, !snapshot.resonators.isEmpty else { return }
+    func hydrateAllResonatorDetails(expectedAuthGeneration: UInt64? = nil) async {
+        let capturedGen = expectedAuthGeneration ?? authGeneration
+        guard let currentSession = session, let role = activeGameRole, !snapshot.resonators.isEmpty else { return }
         let ids = snapshot.resonators.map(\.roleId)
         do {
-            let details = try await WuwaKuroAPI.fetchResonatorDetails(session: session, role: role, resonatorIds: ids)
+            let details = try await WuwaKuroAPI.fetchResonatorDetails(session: currentSession, role: role, resonatorIds: ids)
+            guard !Task.isCancelled, authGeneration == capturedGen, session != nil else { return }
             var addedEntries: [WuwaResonatorHistoryEntry] = []
             for detail in details {
+                guard !Task.isCancelled, authGeneration == capturedGen else { return }
                 detailsByRoleId[detail.role.roleId] = detail
-                let saved = await storage.saveDetailWithDelta(gameRoleId: role.roleId, detail: detail)
+                let saved = try await storage.saveDetailWithDelta(gameRoleId: role.roleId, detail: detail)
+                guard !Task.isCancelled, authGeneration == capturedGen else { return }
                 historyByRoleId[detail.role.roleId] = saved.history
                 if !saved.added.isEmpty {
                     addedEntries.append(contentsOf: saved.added)
@@ -532,10 +630,17 @@ final class WuwaStore {
             await recomputeAllScoresAndTimelines()
             pickBestInitialPresetIfUnset()
             await recomputeCalcLab()
+            guard !Task.isCancelled, authGeneration == capturedGen else { return }
             if !addedEntries.isEmpty {
                 await pushHistoriesToRelay(addedEntries)
             }
+        } catch is CancellationError {
+            return
         } catch {
+            guard authGeneration == capturedGen else { return }
+            if error is WuwaStorageError {
+                onBanner?(error.localizedDescription, true)
+            }
             if let gid = activeGameRole?.roleId {
                 detailsByRoleId = await storage.loadAllDetails(gameRoleId: gid)
                 historyByRoleId = await storage.loadAllHistories(gameRoleId: gid)
@@ -552,28 +657,37 @@ final class WuwaStore {
             }
             return
         }
-        guard let session, let role = activeGameRole else {
+        guard let currentSession = session, let role = activeGameRole else {
             detailErrors[resonatorId] = "请先登录库街区账号。"
             return
         }
+        let capturedGen = authGeneration
         loadingDetailIds.insert(resonatorId)
         detailErrors[resonatorId] = nil
         defer { loadingDetailIds.remove(resonatorId) }
 
         do {
-            let detail = try await fetchResonatorDetail(session, role, resonatorId)
+            let detail = try await fetchResonatorDetail(currentSession, role, resonatorId)
+            guard !Task.isCancelled, authGeneration == capturedGen, session != nil else { return }
             detailsByRoleId[resonatorId] = detail
-            let saved = await storage.saveDetailWithDelta(gameRoleId: role.roleId, detail: detail)
+            let saved = try await storage.saveDetailWithDelta(gameRoleId: role.roleId, detail: detail)
+            guard !Task.isCancelled, authGeneration == capturedGen else { return }
             historyByRoleId[resonatorId] = saved.history
             await computeScoreAndTimeline(for: resonatorId)
             await recomputeCalcLab()
             if !saved.added.isEmpty {
                 await pushHistoriesToRelay(saved.added)
             }
+        } catch is CancellationError {
+            return
         } catch {
-            if let cached = await storage.loadDetail(gameRoleId: role.roleId, resonatorId: resonatorId) {
+            guard authGeneration == capturedGen else { return }
+            if error is WuwaStorageError {
+                onBanner?(error.localizedDescription, true)
+            }
+            if let cached = try? await storage.loadDetail(gameRoleId: role.roleId, resonatorId: resonatorId) {
                 detailsByRoleId[resonatorId] = cached
-                historyByRoleId[resonatorId] = await storage.loadHistory(gameRoleId: role.roleId, resonatorId: resonatorId)
+                historyByRoleId[resonatorId] = (try? await storage.loadHistory(gameRoleId: role.roleId, resonatorId: resonatorId)) ?? []
                 await computeScoreAndTimeline(for: resonatorId)
             } else {
                 detailErrors[resonatorId] = error.localizedDescription
@@ -604,16 +718,21 @@ final class WuwaStore {
     // MARK: - Gacha
 
     func importConveneURL(_ rawURL: String) async -> Bool {
+        guard !isImportingGacha else { return false }
         isImportingGacha = true
         defer { isImportingGacha = false }
         do {
             let res = try await WuwaKuroAPI.fetchConvenePulls(from: rawURL)
-            let merged = await storage.mergePulls(res.records)
+            let merged = try await storage.mergePulls(res.records)
             pulls = merged.all
             await recomputeGachaPools()
             syncPlannerFromCurrentPools()
             await pushPullsToRelay(res.records)
-            onBanner?("已读取 \(res.records.count) 条记录，新增 \(merged.added) 条", false)
+            if res.warnings.isEmpty {
+                onBanner?("已读取 \(res.records.count) 条记录，新增 \(merged.added) 条", false)
+            } else {
+                onBanner?("已读取 \(res.records.count) 条（新增 \(merged.added) 条），部分卡池提示：\(res.warnings[0])", false)
+            }
             return true
         } catch {
             onBanner?(error.localizedDescription, true)
@@ -622,6 +741,7 @@ final class WuwaStore {
     }
 
     func importBackupJSON(_ data: Data) async -> Bool {
+        guard !isImportingGacha else { return false }
         isImportingGacha = true
         defer { isImportingGacha = false }
         do {
@@ -671,11 +791,42 @@ final class WuwaStore {
         if let weapPool = pools.first(where: { $0.poolType == 2 }) {
             plannerInput.weaponPity = min(79, max(0, weapPool.currentPity))
         }
-        Task { await recomputeGachaPlan() }
+        scheduleGachaPlanRecompute()
     }
 
-    func recomputeGachaPlan() async {
-        if let res = try? await WuwaJSEngine.shared.calculateGachaPlan(input: plannerInput) {
+    func scheduleGachaPlanRecompute() {
+        plannerTask?.cancel()
+        plannerGeneration &+= 1
+        let scheduledGen = plannerGeneration
+        let debounce = calcDebounce
+        plannerTask = Task { [weak self] in
+            if debounce > .zero {
+                do {
+                    try await Task.sleep(for: debounce)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await self?.recomputeGachaPlan(expectedGeneration: scheduledGen)
+        }
+    }
+
+    func recomputeGachaPlan(expectedGeneration: UInt64? = nil) async {
+        let gen: UInt64
+        if let expectedGeneration {
+            guard !Task.isCancelled, plannerGeneration == expectedGeneration else { return }
+            gen = expectedGeneration
+        } else {
+            plannerTask?.cancel()
+            plannerTask = nil
+            plannerGeneration &+= 1
+            gen = plannerGeneration
+        }
+        let inputSnapshot = plannerInput
+        if let res = try? await WuwaJSEngine.shared.calculateGachaPlan(input: inputSnapshot),
+           !Task.isCancelled,
+           plannerGeneration == gen {
             plannerResult = res
         }
     }
@@ -783,6 +934,7 @@ final class WuwaStore {
         guard let preset = presets.first(where: { $0.id == selectedPresetId }) else {
             if isCurrentCalcGeneration(gen) {
                 evalBundle = nil
+                calcError = nil
             }
             return
         }
@@ -792,6 +944,7 @@ final class WuwaStore {
             guard let detail = detailsByRoleId[slot.roleId] else {
                 if isCurrentCalcGeneration(gen) {
                     evalBundle = nil
+                    calcError = nil
                     multiGoldBundle = nil
                     sandboxLadders = nil
                     sensitivityBundle = nil
@@ -817,6 +970,7 @@ final class WuwaStore {
             }
         }
 
+        calcError = nil
         isEvaluatingCalc = true
         defer {
             if calcGeneration == gen {
@@ -829,11 +983,15 @@ final class WuwaStore {
             let bundle = try await calcEvaluator.evaluateTeam(pid, stringDetails, opts, overrides)
             guard isCurrentCalcGeneration(gen) else { return }
             evalBundle = bundle
+            if bundle.result == nil {
+                calcError = "伤害计算引擎未返回当前配队的计算结果。"
+            }
         } catch is CancellationError {
             return
         } catch {
             guard isCurrentCalcGeneration(gen) else { return }
             evalBundle = nil
+            calcError = error.localizedDescription
             return
         }
 
@@ -858,7 +1016,7 @@ final class WuwaStore {
         // Run secondary panels sequentially against the single-context JS actor with generation +
         // cancellation checks between each stage so rapid slider/chain edits preempt immediately
         // instead of queuing 6 un-cancellable child tasks and overwriting newer UI state.
-        let goldRes = try? await calcEvaluator.evaluateMultiGold(pid, stringDetails, budget, opts, overrides)
+        let goldRes = (try? await calcEvaluator.evaluateMultiGold(pid, stringDetails, budget, opts, overrides)) ?? nil
         guard isCurrentCalcGeneration(gen) else { return }
         multiGoldBundle = goldRes
 

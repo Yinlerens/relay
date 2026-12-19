@@ -174,13 +174,13 @@ final class WuwaEngineTests: XCTestCase {
         let c6 = try XCTUnwrap(c6Bundle.result)
         XCTAssertGreaterThan(c6.totalDpr, result.totalDpr)
 
-        let multi = try await WuwaJSEngine.shared.evaluateMultiGold(
+        let multi = try XCTUnwrap(try await WuwaJSEngine.shared.evaluateMultiGold(
             presetId: "aimisi-daniya-moning",
             detailsByRoleId: details,
             budgetGold: 2,
             options: WuwaCalcOptions(),
             overrides: [:]
-        )
+        ))
         XCTAssertNotNil(multi.multi?.bestPlan)
         XCTAssertGreaterThan(multi.multi?.bestPlan?.gainPct ?? 0, 0)
 
@@ -264,16 +264,16 @@ final class WuwaEngineTests: XCTestCase {
         let details = makeAimisiTeamDetails()
         var aimisi = try XCTUnwrap(details["1210"])
 
-        let h1 = await storage.saveDetail(gameRoleId: "104829316", detail: aimisi, recordedAt: "2026-11-20T10:00:00Z")
+        let h1 = try await storage.saveDetail(gameRoleId: "104829316", detail: aimisi, recordedAt: "2026-11-20T10:00:00Z")
         XCTAssertEqual(h1.count, 1)
 
         // Saving identical echoes + stats must not create duplicate history entry
-        let h2 = await storage.saveDetail(gameRoleId: "104829316", detail: aimisi, recordedAt: "2026-11-21T10:00:00Z")
+        let h2 = try await storage.saveDetail(gameRoleId: "104829316", detail: aimisi, recordedAt: "2026-11-21T10:00:00Z")
         XCTAssertEqual(h2.count, 1)
 
         // Changing echo substat creates a second snapshot cleanly
         aimisi.echoes[0].subProps.append(prop("暴击伤害", "12.6%"))
-        let h3 = await storage.saveDetail(gameRoleId: "104829316", detail: aimisi, recordedAt: "2026-11-22T10:00:00Z")
+        let h3 = try await storage.saveDetail(gameRoleId: "104829316", detail: aimisi, recordedAt: "2026-11-22T10:00:00Z")
         XCTAssertEqual(h3.count, 2)
         XCTAssertEqual(h3[0].recordedAt, "2026-11-22T10:00:00Z")
     }
@@ -293,7 +293,7 @@ final class WuwaEngineTests: XCTestCase {
         XCTAssertNotEqual(fpA, fpB)
 
         // Seed an iOS snapshot matching fpB at a later ISO timestamp
-        _ = await storage.saveDetail(gameRoleId: "100385406", detail: upgradedAimisi, recordedAt: "2026-11-26T09:00:00Z")
+        _ = try await storage.saveDetail(gameRoleId: "100385406", detail: upgradedAimisi, recordedAt: "2026-11-26T09:00:00Z")
 
         // Verify 9-digit Rust Chrono timestamp parses cleanly
         XCTAssertNotNil(WuwaStorage.parseISO8601Timestamp("2026-11-13T20:00:26.978519300+00:00"))
@@ -347,7 +347,7 @@ final class WuwaEngineTests: XCTestCase {
             ),
         ]
 
-        let merged = await storage.mergeHistories(gameRoleId: "100385406", incoming: pcEntries)
+        let merged = try await storage.mergeHistories(gameRoleId: "100385406", incoming: pcEntries)
         let list = try XCTUnwrap(merged.byRoleId[1210])
         // fpB from PC (11-22) and local fpB (11-26) fold into 1 entry keeping earlier timestamp (11-22); A->B->A retains 3 entries
         XCTAssertEqual(list.count, 3)
@@ -390,7 +390,7 @@ final class WuwaEngineTests: XCTestCase {
                 detail: nil
             )
         }
-        let seeded = await storage.mergeHistories(gameRoleId: "100385406", incoming: seedEntries)
+        let seeded = try await storage.mergeHistories(gameRoleId: "100385406", incoming: seedEntries)
         XCTAssertEqual(seeded.byRoleId[1210]?.count, 50)
         XCTAssertEqual(seeded.added, 50)
 
@@ -422,13 +422,13 @@ final class WuwaEngineTests: XCTestCase {
             ),
         ]
 
-        let merged = await storage.mergeHistories(gameRoleId: "100385406", incoming: incoming)
+        let merged = try await storage.mergeHistories(gameRoleId: "100385406", incoming: incoming)
         XCTAssertEqual(merged.byRoleId[1210]?.count, 50)
         XCTAssertEqual(merged.added, 3)
         XCTAssertEqual(merged.byRoleId[1210]?.first?.fingerprint, "wuwa-fp-53")
 
         // Duplicate merge of the newest fingerprint must report netAdded == 0.
-        let dupMerged = await storage.mergeHistories(gameRoleId: "100385406", incoming: [incoming[3]])
+        let dupMerged = try await storage.mergeHistories(gameRoleId: "100385406", incoming: [incoming[3]])
         XCTAssertEqual(dupMerged.byRoleId[1210]?.count, 50)
         XCTAssertEqual(dupMerged.added, 0)
     }
@@ -561,8 +561,8 @@ final class WuwaEngineTests: XCTestCase {
         upgradedAimisi.echoes[0].subProps.append(prop("暴击伤害", "15.0%"))
 
         // Pre-seed history for another resonator (1209) and baseline for 1210
-        _ = await storage.saveDetail(gameRoleId: "100385406", detail: moning, recordedAt: "2026-11-20T08:00:00Z")
-        _ = await storage.saveDetail(gameRoleId: "100385406", detail: baseAimisi, recordedAt: "2026-11-20T09:00:00Z")
+        _ = try await storage.saveDetail(gameRoleId: "100385406", detail: moning, recordedAt: "2026-11-20T08:00:00Z")
+        _ = try await storage.saveDetail(gameRoleId: "100385406", detail: baseAimisi, recordedAt: "2026-11-20T09:00:00Z")
 
         let responseBox = WuwaDetailResponseBox(detail: baseAimisi)
         let store = WuwaStore(
@@ -624,6 +624,152 @@ final class WuwaEngineTests: XCTestCase {
         XCTAssertEqual(pushedBatches[0].count, 1)
         XCTAssertEqual(pushedBatches[0][0].resonatorId, 1210)
         XCTAssertEqual(pushedBatches[0][0].fingerprint, WuwaStorage.computeFingerprint(for: upgradedAimisi))
+    }
+
+    func testSyntheticResourceIdPoolTypesAndStripMarkup() {
+        XCTAssertTrue(WuwaKuroAPI.cnPoolTypes.contains(12))
+        XCTAssertTrue(WuwaKuroAPI.cnPoolTypes.contains(13))
+        XCTAssertEqual(WuwaKuroAPI.cnPoolTypes, Array(1...13))
+
+        let maxSafeJSInt = 9_007_199_254_740_991
+        let names = ["爱弥斯", "莫宁", "达妮娅", "永远的启明星", "未知条目", ""]
+        var seen: Set<Int> = []
+        for name in names {
+            let id1 = WuwaKuroAPI.syntheticResourceId(name: name)
+            let id2 = WuwaKuroAPI.syntheticResourceId(name: name)
+            XCTAssertEqual(id1, id2)
+            XCTAssertGreaterThan(id1, 0)
+            XCTAssertLessThanOrEqual(id1, maxSafeJSInt)
+            seen.insert(id1)
+        }
+        XCTAssertEqual(seen.count, names.count)
+
+        let raw = "生命值 < 50% 时<color=#FF0000><b>暴击提升</b></color><br/>防御 > 1000 &amp; 攻击+10%"
+        XCTAssertEqual(
+            WuwaKuroAPI.stripMarkup(raw),
+            "生命值 < 50% 时暴击提升\n防御 > 1000 & 攻击+10%"
+        )
+    }
+
+    func testTenPullSeqOrderingPreventsDoubleGoldInversionAndLegacyDecode() async throws {
+        // Legacy persisted JSON without `seq` must still decode cleanly.
+        let legacyJSON = """
+        {
+          "id": "legacy_1",
+          "playerId": "100385406",
+          "poolType": 1,
+          "resourceId": 1210,
+          "qualityLevel": 5,
+          "resourceType": "角色",
+          "name": "爱弥斯",
+          "count": 1,
+          "pulledAt": "2026-11-19 10:00:00",
+          "languageCode": "zh-Hans",
+          "occurrence": 1,
+          "importedAt": "2026-11-19T10:00:00Z"
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(WuwaPullRecord.self, from: Data(legacyJSON.utf8))
+        XCTAssertNil(decodedLegacy.seq)
+        XCTAssertEqual(decodedLegacy.id, "legacy_1")
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wuwa-seq-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let storage = WuwaStorage(directory: tmpDir)
+
+        // Same-second double 5-star in a 10-pull:
+        // seq=1 is off-banner 凌阳 with lexicographically larger ID ("fff_off");
+        // seq=2 is guaranteed UP 爱弥斯 with lexicographically smaller ID ("111_up").
+        let offPull = WuwaPullRecord(
+            id: "fff_off",
+            playerId: "100385406",
+            poolType: 1,
+            resourceId: 1104,
+            qualityLevel: 5,
+            resourceType: "角色",
+            name: "凌阳",
+            count: 1,
+            pulledAt: "2026-11-20 20:00:00",
+            languageCode: "zh-Hans",
+            occurrence: 1,
+            importedAt: "2026-11-20T20:00:00Z",
+            seq: 1
+        )
+        let upPull = WuwaPullRecord(
+            id: "111_up",
+            playerId: "100385406",
+            poolType: 1,
+            resourceId: 1210,
+            qualityLevel: 5,
+            resourceType: "角色",
+            name: "爱弥斯",
+            count: 1,
+            pulledAt: "2026-11-20 20:00:00",
+            languageCode: "zh-Hans",
+            occurrence: 1,
+            importedAt: "2026-11-20T20:00:00Z",
+            seq: 2
+        )
+
+        let merged = try await storage.mergePulls([offPull, upPull])
+        XCTAssertEqual(merged.added, 2)
+        XCTAssertEqual(merged.all.map(\.id), ["111_up", "fff_off"])
+
+        let pools = try await WuwaJSEngine.shared.buildAllPools(pulls: merged.all)
+        let pool1 = try XCTUnwrap(pools.first(where: { $0.poolType == 1 }))
+        XCTAssertEqual(pool1.guaranteed, false)
+        XCTAssertEqual(pool1.fiveStars.count, 2)
+        XCTAssertEqual(pool1.fiveStars[0].record.id, "111_up")
+        XCTAssertEqual(pool1.fiveStars[0].outcome, "up-guaranteed")
+        XCTAssertEqual(pool1.fiveStars[1].record.id, "fff_off")
+        XCTAssertEqual(pool1.fiveStars[1].outcome, "off")
+    }
+
+    func testStorageCorruptPullsQuarantinedWithoutOverwrite() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wuwa-corrupt-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let pullsFile = tmpDir.appendingPathComponent("pulls.json")
+        let corruptPayload = "{broken-pulls-json"
+        try Data(corruptPayload.utf8).write(to: pullsFile)
+
+        let storage = WuwaStorage(directory: tmpDir)
+        let incoming = WuwaPullRecord(
+            id: "new_1",
+            playerId: "100385406",
+            poolType: 1,
+            resourceId: 1210,
+            qualityLevel: 5,
+            resourceType: "角色",
+            name: "爱弥斯",
+            count: 1,
+            pulledAt: "2026-11-20 20:00:00",
+            languageCode: "zh-Hans",
+            occurrence: 1,
+            importedAt: "2026-11-20T20:00:00Z",
+            seq: 1
+        )
+
+        do {
+            _ = try await storage.mergePulls([incoming])
+            XCTFail("Expected mergePulls to throw WuwaStorageError.corruptedFile")
+        } catch let err as WuwaStorageError {
+            guard case .corruptedFile(let fileName, let backupName) = err else {
+                XCTFail("Unexpected WuwaStorageError: \(err)")
+                return
+            }
+            XCTAssertEqual(fileName, "pulls.json")
+            XCTAssertTrue(backupName.hasPrefix("pulls.json.corrupt."))
+            XCTAssertTrue(backupName.hasSuffix(".bak"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: pullsFile.path))
+
+            let backupURL = tmpDir.appendingPathComponent(backupName)
+            let backupText = try String(contentsOf: backupURL, encoding: .utf8)
+            XCTAssertEqual(backupText, corruptPayload)
+        }
     }
 }
 

@@ -123,6 +123,7 @@ struct TavernChatHistorySheet: View {
                 }
             }
         }
+        .relayBannerOverlay()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .task(id: characterId) {
@@ -133,12 +134,15 @@ struct TavernChatHistorySheet: View {
     }
 
     private func switchTo(chatFile: String?, createNew: Bool) {
+        guard !switching else { return }
         switching = true
         Haptics.selection()
         Task {
-            await store.selectTavernCharacter(id: characterId, chatFile: chatFile, createNew: createNew)
+            let ok = await store.selectTavernCharacter(id: characterId, chatFile: chatFile, createNew: createNew)
             switching = false
-            dismiss()
+            if ok {
+                dismiss()
+            }
         }
     }
 }
@@ -195,6 +199,7 @@ struct TavernEditMessageSheet: View {
                 }
             }
         }
+        .relayBannerOverlay()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .onAppear {

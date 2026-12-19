@@ -532,6 +532,16 @@ final class RelayVideoThumbnailProvider {
         await task?.value
     }
 
+    /// Cancels any debounced or in-flight frame extraction on scrub end while preserving
+    /// the warm 32-frame LRU cache and `generatorDriver` for subsequent drags on the same video.
+    func cancelPendingGeneration() {
+        requestGeneration &+= 1
+        cancelPendingTaskOnly()
+        generatorDriver?.cancelAll()
+        isGenerating = false
+        activeBucket = nil
+    }
+
     /// Cancels all pending generation tasks and clears cached thumbnails to ensure zero memory/task leaks.
     func invalidate() {
         requestGeneration &+= 1
@@ -1254,7 +1264,7 @@ struct RelayMediaScrubBar: View {
             }
             scrubLockedDuration = 0
             emitSnapshot(visible: false)
-            thumbnailProvider.invalidate()
+            thumbnailProvider.cancelPendingGeneration()
             onScrubStateChanged(false)
         }
     }
@@ -1264,7 +1274,7 @@ struct RelayMediaScrubBar: View {
         isScrubbing = false
         scrubLockedDuration = 0
         emitSnapshot(visible: false)
-        thumbnailProvider.invalidate()
+        thumbnailProvider.cancelPendingGeneration()
         onScrubStateChanged(false)
     }
 

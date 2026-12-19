@@ -3,6 +3,10 @@ import QuickLook
 import UIKit
 
 struct ChatView: View {
+    private struct SwarmSheetTarget: Identifiable, Equatable {
+        let id: String
+    }
+
     let sessionId: String
 
     @Environment(AppStore.self) private var store
@@ -10,12 +14,13 @@ struct ChatView: View {
     @State private var showConfig = false
     @State private var showContextInfo = false
     @State private var showQuota = false
-    @State private var showSwarm = false
+    @State private var activeSwarmSheetId: SwarmSheetTarget? = nil
     @State private var isAtBottom = true
     @State private var visibleMessageLimit = 60
     @State private var lightbox: Attachment?
     @State private var previewFileURL: URL? = nil
     @State private var loadingFileId: String? = nil
+    @State private var filePreviewTask: Task<Void, Never>? = nil
     @State private var focusComposerTrigger = 0
     @Namespace private var imageZoomNamespace
 
@@ -165,7 +170,7 @@ struct ChatView: View {
                         swarm: swarm,
                         currentSession: session,
                         onOpenOverview: {
-                            showSwarm = true
+                            activeSwarmSheetId = SwarmSheetTarget(id: swarm.id)
                         },
                         onSelectSession: { targetId in
                             store.requestOpenSession(targetId)
@@ -216,7 +221,7 @@ struct ChatView: View {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if let swarm {
                     Button {
-                        showSwarm = true
+                        activeSwarmSheetId = SwarmSheetTarget(id: swarm.id)
                         Haptics.tap()
                     } label: {
                         Image(systemName: SwarmTheme.style.symbol)
@@ -264,12 +269,13 @@ struct ChatView: View {
         .sheet(isPresented: $showQuota) {
             QuotaSheet(focusAgent: session?.agentId)
         }
-        .sheet(isPresented: $showSwarm) {
-            if let sw = store.swarm(forSessionId: sessionId) {
-                SwarmSheet(swarmId: sw.id, currentSessionId: sessionId)
-            }
+        .sheet(item: $activeSwarmSheetId) { target in
+            SwarmSheet(swarmId: target.id, currentSessionId: sessionId)
         }
         .task(id: sessionId) {
+            filePreviewTask?.cancel()
+            filePreviewTask = nil
+            loadingFileId = nil
             visibleMessageLimit = 60
             isAtBottom = true
             store.activeSessionId = sessionId
@@ -281,12 +287,15 @@ struct ChatView: View {
             }
         }
         .onDisappear {
+            filePreviewTask?.cancel()
+            filePreviewTask = nil
+            loadingFileId = nil
             if store.activeSessionId == sessionId {
                 store.activeSessionId = nil
             }
         }
         .onChange(of: session == nil) { _, missing in
-            if missing && store.hasBootstrapped && !store.loadingSessions.contains(sessionId) {
+            if missing && (store.hasBootstrapped || store.isLocalNodeConfigured) && !store.loadingSessions.contains(sessionId) {
                 dismiss()
             }
         }
@@ -325,15 +334,48 @@ struct ChatView: View {
     }
 
     private func openFilePreview(_ attachment: Attachment) {
-        guard let api = store.api(forSession: sessionId), loadingFileId != attachment.id else { return }
-        loadingFileId = attachment.id
-        Task {
+        guard loadingFileId != attachment.id else { return }
+        guard let api = store.api(forSession: sessionId) else {
+            Haptics.error()
+            store.showBanner("当前节点未连接，无法预览附件")
+            return
+        }
+        filePreviewTask?.cancel()
+        let targetSessionId = sessionId
+        let targetAttachmentId = attachment.id
+        loadingFileId = targetAttachmentId
+        filePreviewTask = Task {
             do {
                 let url = try await AttachmentFileCache.shared.localPreviewURL(for: attachment, api: api)
+                guard !Task.isCancelled, sessionId == targetSessionId, loadingFileId == targetAttachmentId else { return }
                 loadingFileId = nil
+                filePreviewTask = nil
                 previewFileURL = url
+            } catch is CancellationError {
+                if loadingFileId == targetAttachmentId {
+                    loadingFileId = nil
+                    filePreviewTask = nil
+                }
             } catch {
-                loadingFileId = nil
+                if Task.isCancelled {
+                    if loadingFileId == targetAttachmentId {
+                        loadingFileId = nil
+                        filePreviewTask = nil
+                    }
+                    return
+                }
+                if let urlError = error as? URLError, urlError.code == .cancelled {
+                    if loadingFileId == targetAttachmentId {
+                        loadingFileId = nil
+                        filePreviewTask = nil
+                    }
+                    return
+                }
+                guard sessionId == targetSessionId else { return }
+                if loadingFileId == targetAttachmentId {
+                    loadingFileId = nil
+                    filePreviewTask = nil
+                }
                 Haptics.error()
                 store.showBanner("打开附件失败：\(error.localizedDescription)")
             }

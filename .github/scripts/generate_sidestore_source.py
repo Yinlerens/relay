@@ -3,6 +3,8 @@ import datetime
 import json
 import os
 import subprocess
+import tempfile
+import urllib.parse
 from typing import Any
 
 
@@ -40,20 +42,37 @@ def parse_args() -> argparse.Namespace:
 
 
 def load_previous_versions(path: str | None) -> list[dict[str, Any]]:
-    if not path or not os.path.isfile(path):
+    if not path:
         return []
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        apps = data.get("apps")
-        if not isinstance(apps, list) or not apps:
-            return []
-        versions = apps[0].get("versions")
-        if not isinstance(versions, list):
-            return []
-        return [v for v in versions if isinstance(v, dict) and v.get("version")]
-    except (OSError, ValueError, TypeError):
-        return []
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"Previous source file not found: {path}")
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid previous source JSON in {path}: top-level must be an object")
+    apps = data.get("apps")
+    if not isinstance(apps, list) or not apps or not isinstance(apps[0], dict):
+        raise ValueError(f"Invalid previous source JSON in {path}: missing non-empty 'apps' list")
+    versions = apps[0].get("versions")
+    if not isinstance(versions, list):
+        raise ValueError(f"Invalid previous source JSON in {path}: 'apps[0].versions' must be a list")
+    parsed: list[dict[str, Any]] = []
+    for idx, entry in enumerate(versions):
+        if not isinstance(entry, dict) or not entry.get("version"):
+            raise ValueError(f"Invalid version entry at index {idx} in {path}")
+        parsed.append(entry)
+    return parsed
+
+
+def _parse_build_number(entry: dict[str, Any]) -> int | None:
+    raw_build = entry.get("buildVersion")
+    if raw_build is not None and str(raw_build).strip().isdigit():
+        return int(str(raw_build).strip())
+    raw_ver = str(entry.get("version", "")).strip()
+    parts = raw_ver.split(".")
+    if len(parts) == 3 and parts[2].isdigit():
+        return int(parts[2])
+    return None
 
 
 def resolve_commit_message() -> str:
@@ -78,16 +97,29 @@ def build_source_payload(
     previous_versions: list[dict[str, Any]],
     max_versions: int,
 ) -> dict[str, Any]:
-    version = f"1.0.{run_num}"
+    run_num_str = str(run_num).strip()
+    if not run_num_str.isdigit():
+        raise ValueError(f"Invalid GITHUB_RUN_NUMBER: {run_num!r}")
+    current_build = int(run_num_str)
+    prev_builds = [b for b in (_parse_build_number(v) for v in previous_versions) if b is not None]
+    if prev_builds:
+        max_prev_build = max(prev_builds)
+        if current_build < max_prev_build:
+            raise ValueError(
+                f"Refusing to downgrade SideStore source from build {max_prev_build} to {current_build}"
+            )
+
+    version = f"1.0.{run_num_str}"
     clean_server = server_url.rstrip("/")
     base = f"{clean_server}/{repo}/releases/download/latest"
-    ipa_url = f"{base}/{ipa_filename}"
+    quoted_ipa_filename = urllib.parse.quote(ipa_filename, safe="")
+    ipa_url = f"{base}/{quoted_ipa_filename}"
     icon_url = f"{base}/icon.png"
     desc = f"{commit_msg} ({short_sha})"
 
     current_entry: dict[str, Any] = {
         "version": version,
-        "buildVersion": run_num,
+        "buildVersion": run_num_str,
         "date": build_date,
         "localizedDescription": desc,
         "downloadURL": ipa_url,
@@ -96,7 +128,7 @@ def build_source_payload(
     }
 
     retained: list[dict[str, Any]] = [current_entry]
-    seen_keys = {(version, run_num)}
+    seen_keys = {(version, run_num_str)}
     limit = max(1, max_versions)
     for prev in previous_versions:
         key = (str(prev.get("version", "")), str(prev.get("buildVersion", "")))
@@ -127,7 +159,7 @@ def build_source_payload(
                 "localizedDescription": (
                     "自托管个人超级 App（iOS 26.0+）：集成多 Agent ACP 控制面与蜂群协作、"
                     "沙箱化 SillyTavern 酒馆桥接、Telegram 媒体流加速、以及可离线独立使用的"
-                    "本地游戏数值分析（鸣潮 / 绝区零）与隐私聚合搜索。"
+                    "本地游戏数值分析（鸣潮 / 绝区零 / 白银之城）与隐私聚合搜索。"
                 ),
                 "iconURL": icon_url,
                 "tintColor": "#6366F1",
@@ -184,10 +216,31 @@ def main() -> None:
         max_versions=args.max_versions,
     )
 
-    os.makedirs(os.path.dirname(args.output) or ".", exist_ok=True)
-    with open(args.output, "w", encoding="utf-8") as f:
-        json.dump(source, f, ensure_ascii=False, indent=2)
-        f.write("\n")
+    out_dir = os.path.dirname(os.path.abspath(args.output)) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=out_dir,
+            prefix=".source.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+            json.dump(source, tmp, ensure_ascii=False, indent=2)
+            tmp.write("\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, args.output)
+        tmp_path = None
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
     print(
         f"Generated {args.output}: version=1.0.{run_num} build={run_num} "

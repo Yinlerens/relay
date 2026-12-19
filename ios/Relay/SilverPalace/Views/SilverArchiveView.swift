@@ -195,7 +195,7 @@ struct SilverArchiveView: View {
     private func motiveCard(_ motive: SilverMotive) -> some View {
         let rarityColor = SilverStyle.rarityColor(motive.rarity)
         let pulls = silver.pullCount(forMotive: motive)
-        let owned = silver.isOwned(motive: motive)
+        let owned = pulls > 0 || silver.ownership.manualMotiveIds.contains(motive.id)
 
         return VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .topTrailing) {

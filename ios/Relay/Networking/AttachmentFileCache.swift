@@ -81,6 +81,10 @@ final class AttachmentFileCache {
         return resultURL
     }
 
+    func diskUsageBytes() async -> Int64 {
+        await SharedCacheCoordinator.directoryBytes(at: Self.previewRootDirectory(), includeHidden: true)
+    }
+
     func clear() {
         generation &+= 1
         let tasks = Array(inflight.values)
@@ -92,7 +96,18 @@ final class AttachmentFileCache {
         }
     }
 
-    private nonisolated static func previewRootDirectory() -> URL {
+    func clearAndWait() async {
+        generation &+= 1
+        let tasks = Array(inflight.values)
+        inflight.removeAll()
+        for task in tasks { task.cancel() }
+        let root = Self.previewRootDirectory()
+        await Task.detached(priority: .utility) {
+            try? FileManager.default.removeItem(at: root)
+        }.value
+    }
+
+    nonisolated static func previewRootDirectory() -> URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("RelayPreviews", isDirectory: true)
     }
@@ -104,10 +119,11 @@ final class AttachmentFileCache {
             let mtime: Date
         }
         let fm = FileManager.default
+        // Do NOT skip hidden dotfiles (e.g. `.env`, `.gitignore`) so coding-agent previews stay quota-bounded.
         guard let enumerator = fm.enumerator(
             at: root,
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey, .contentModificationDateKey],
-            options: [.skipsHiddenFiles]
+            options: []
         ) else {
             return
         }
@@ -152,7 +168,7 @@ final class AttachmentFileCache {
             .replacingOccurrences(of: "\r", with: "")
             .replacingOccurrences(of: "\n", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        if !base.isEmpty {
+        if !base.isEmpty && base != "." && base != ".." {
             return base
         }
         if mimeType == "application/pdf" { return "attachment.pdf" }

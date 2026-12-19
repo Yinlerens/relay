@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
+import { buildSanitizedChildEnv } from "../acp/client.js";
 import {
   resolveAndValidateCwd,
   type BeforePromptResult,
@@ -29,6 +30,8 @@ import type { RelayDatabase, SessionSummary } from "../db.js";
 const execFileAsync = promisify(execFile);
 
 const MAX_AUTO_COORDINATOR_TURNS = 16;
+const MAX_AUTO_WORKER_TURNS = 12;
+const MAX_AUTO_SWARM_TURNS = 48;
 const DEFAULT_MAX_WORKERS_PER_SWARM = 16;
 const SWARM_MCP_TOKEN_TTL_SEC = 24 * 60 * 60;
 const WORKER_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
@@ -116,23 +119,49 @@ export interface WaitBoardResult {
   }>;
 }
 
+export interface SwarmManagerOptions {
+  maxAutoCoordinatorTurns?: number;
+  maxAutoWorkerTurns?: number;
+  maxAutoSwarmTurns?: number;
+}
+
 export class SwarmManager {
   private readonly waiters = new Map<string, Set<WaiterEntry>>();
   private readonly pausedByUser = new Set<string>();
   private readonly autoWakeCount = new Map<string, number>();
+  private readonly workerAutoWakeCount = new Map<string, number>();
+  private readonly totalAutoWakeCount = new Map<string, number>();
   private readonly pendingWakes = new Map<string, number>();
   private readonly turnStartPostSeq = new Map<string, number>();
   private readonly injectedCoordinatorPrompt = new Set<string>();
   private readonly pendingLaunchRoles = new Map<string, SwarmRole>();
   private readonly addingWorkerLocks = new Set<string>();
+  private readonly maxAutoCoordinatorTurns: number;
+  private readonly maxAutoWorkerTurns: number;
+  private readonly maxAutoSwarmTurns: number;
+  private disposed = false;
 
   constructor(
     private readonly config: AppConfig,
     private readonly db: RelayDatabase,
     private readonly sessionManager: SessionManager,
     private readonly internalSigningSecret: string,
-    private readonly getBaseUrl: () => string
+    private readonly getBaseUrl: () => string,
+    options?: SwarmManagerOptions
   ) {
+    this.maxAutoCoordinatorTurns =
+      typeof options?.maxAutoCoordinatorTurns === "number" && options.maxAutoCoordinatorTurns > 0
+        ? Math.trunc(options.maxAutoCoordinatorTurns)
+        : MAX_AUTO_COORDINATOR_TURNS;
+    this.maxAutoWorkerTurns =
+      typeof options?.maxAutoWorkerTurns === "number" && options.maxAutoWorkerTurns > 0
+        ? Math.trunc(options.maxAutoWorkerTurns)
+        : MAX_AUTO_WORKER_TURNS;
+    this.maxAutoSwarmTurns =
+      typeof options?.maxAutoSwarmTurns === "number" && options.maxAutoSwarmTurns > 0
+        ? Math.trunc(options.maxAutoSwarmTurns)
+        : MAX_AUTO_SWARM_TURNS;
+
     this.sessionManager.addSessionLaunchHook((session, agent) =>
       this.buildLaunchOptions(session, agent)
     );
@@ -145,6 +174,52 @@ export class SwarmManager {
     this.sessionManager.onSessionDeleted((session) => {
       return this.handleSessionDeleted(session);
     });
+  }
+
+  private resetAutoWakeBudgets(swarmId: string): void {
+    this.pausedByUser.delete(swarmId);
+    this.autoWakeCount.set(swarmId, 0);
+    this.totalAutoWakeCount.set(swarmId, 0);
+    const prefix = `${swarmId}:`;
+    for (const key of Array.from(this.workerAutoWakeCount.keys())) {
+      if (key.startsWith(prefix)) {
+        this.workerAutoWakeCount.delete(key);
+      }
+    }
+  }
+
+  private tryConsumeAutoWakeBudget(
+    swarmId: string,
+    member: Pick<SwarmMember, "name" | "role">,
+    sender?: string
+  ): boolean {
+    if (this.disposed) return false;
+    if (sender === "user") return true;
+    if (this.pausedByUser.has(swarmId)) return false;
+
+    const total = this.totalAutoWakeCount.get(swarmId) ?? 0;
+    if (total >= this.maxAutoSwarmTurns) {
+      return false;
+    }
+
+    if (member.role === "coordinator") {
+      const coordCount = this.autoWakeCount.get(swarmId) ?? 0;
+      if (coordCount >= this.maxAutoCoordinatorTurns) {
+        return false;
+      }
+      this.autoWakeCount.set(swarmId, coordCount + 1);
+      this.totalAutoWakeCount.set(swarmId, total + 1);
+      return true;
+    }
+
+    const wKey = this.wakeKey(swarmId, member.name);
+    const workerCount = this.workerAutoWakeCount.get(wKey) ?? 0;
+    if (workerCount >= this.maxAutoWorkerTurns) {
+      return false;
+    }
+    this.workerAutoWakeCount.set(wKey, workerCount + 1);
+    this.totalAutoWakeCount.set(swarmId, total + 1);
+    return true;
   }
 
   private get maxWorkersPerSwarm(): number {
@@ -233,7 +308,7 @@ export class SwarmManager {
     session: SessionSummary,
     input: { text: string; source: "user" | "swarm" }
   ): BeforePromptResult | void {
-    if (!session.swarmId || !session.swarmMemberName) {
+    if (this.disposed || !session.swarmId || !session.swarmMemberName) {
       return;
     }
 
@@ -251,8 +326,7 @@ export class SwarmManager {
 
     if (session.swarmRole === "coordinator") {
       if (input.source === "user") {
-        this.pausedByUser.delete(session.swarmId);
-        this.autoWakeCount.set(session.swarmId, 0);
+        this.resetAutoWakeBudgets(session.swarmId);
       }
 
       if (
@@ -480,12 +554,13 @@ export class SwarmManager {
     worktreeBranch: string | null;
     workspaceNote?: string;
   }> {
+    const gitEnv = buildSanitizedChildEnv();
     let repoRoot = "";
     try {
       const { stdout } = await execFileAsync(
         "git",
         ["-C", swarmCwd, "rev-parse", "--show-toplevel"],
-        { timeout: 10_000, windowsHide: true }
+        { timeout: 10_000, windowsHide: true, env: gitEnv }
       );
       repoRoot = stdout.trim();
     } catch {
@@ -512,6 +587,7 @@ export class SwarmManager {
       await execFileAsync("git", ["-C", repoRoot, "rev-parse", "--verify", "HEAD"], {
         timeout: 10_000,
         windowsHide: true,
+        env: gitEnv,
       });
     } catch {
       return {
@@ -533,6 +609,7 @@ export class SwarmManager {
         await execFileAsync("git", ["-C", repoRoot, "worktree", "remove", "--force", worktreePath], {
           timeout: 15_000,
           windowsHide: true,
+          env: gitEnv,
         }).catch(() => {});
         fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       }
@@ -540,14 +617,14 @@ export class SwarmManager {
         await execFileAsync(
           "git",
           ["-C", repoRoot, "worktree", "add", "-b", branch, worktreePath, "HEAD"],
-          { timeout: 20_000, windowsHide: true }
+          { timeout: 20_000, windowsHide: true, env: gitEnv }
         );
       } catch {
         // Retry with -B if the branch name already exists
         await execFileAsync(
           "git",
           ["-C", repoRoot, "worktree", "add", "-B", branch, worktreePath, "HEAD"],
-          { timeout: 20_000, windowsHide: true }
+          { timeout: 20_000, windowsHide: true, env: gitEnv }
         );
       }
 
@@ -582,12 +659,13 @@ export class SwarmManager {
     worktreeBranch?: string | null
   ): Promise<void> {
     if (!worktreePath && !worktreeBranch) return;
+    const gitEnv = buildSanitizedChildEnv();
     let repoRoot = "";
     try {
       const { stdout } = await execFileAsync(
         "git",
         ["-C", swarmCwd, "rev-parse", "--show-toplevel"],
-        { timeout: 10_000, windowsHide: true }
+        { timeout: 10_000, windowsHide: true, env: gitEnv }
       );
       repoRoot = stdout.trim();
       if (repoRoot) {
@@ -595,11 +673,12 @@ export class SwarmManager {
           await execFileAsync(
             "git",
             ["-C", repoRoot, "worktree", "remove", "--force", worktreePath],
-            { timeout: 15_000, windowsHide: true }
+            { timeout: 15_000, windowsHide: true, env: gitEnv }
           ).catch(() => {});
           await execFileAsync("git", ["-C", repoRoot, "worktree", "prune"], {
             timeout: 10_000,
             windowsHide: true,
+            env: gitEnv,
           }).catch(() => {});
         }
       }
@@ -621,6 +700,7 @@ export class SwarmManager {
       await execFileAsync("git", ["-C", repoRoot, "branch", "-D", worktreeBranch], {
         timeout: 10_000,
         windowsHide: true,
+        env: gitEnv,
       }).catch(() => {});
     }
   }
@@ -982,8 +1062,7 @@ export class SwarmManager {
     });
 
     if (sender === "user") {
-      this.pausedByUser.delete(swarmId);
-      this.autoWakeCount.set(swarmId, 0);
+      this.resetAutoWakeBudgets(swarmId);
     }
 
     // If a worker explicitly posts [done], reflect done status once its turn ends (or immediately if idle)
@@ -1058,23 +1137,11 @@ export class SwarmManager {
         continue;
       }
 
-      if (target.role === "coordinator") {
-        if (sender !== "user") {
-          if (this.pausedByUser.has(swarmId)) {
-            continue;
-          }
-          const count = this.autoWakeCount.get(swarmId) ?? 0;
-          if (count >= MAX_AUTO_COORDINATOR_TURNS) {
-            continue;
-          }
-          this.autoWakeCount.set(swarmId, count + 1);
-        }
-        const ok = await this.wakeIdleMember(afterPostSwarm, target, message);
-        if (ok) woke.push(target.name);
-      } else {
-        const ok = await this.wakeIdleMember(afterPostSwarm, target, message);
-        if (ok) woke.push(target.name);
+      if (!this.tryConsumeAutoWakeBudget(swarmId, target, sender)) {
+        continue;
       }
+      const ok = await this.wakeIdleMember(afterPostSwarm, target, message);
+      if (ok) woke.push(target.name);
     }
 
     const latestSwarm = this.db.getSwarmSummary(
@@ -1138,7 +1205,7 @@ export class SwarmManager {
       Math.max(5, Number.isFinite(rawTimeout) ? rawTimeout : 90)
     );
 
-    if (opts?.signal?.aborted) {
+    if (this.disposed || opts?.signal?.aborted) {
       return Promise.resolve({
         reason: "closed",
         messages: [],
@@ -1306,6 +1373,7 @@ export class SwarmManager {
     }
 
     this.pendingWakes.delete(this.wakeKey(swarmId, name));
+    this.workerAutoWakeCount.delete(this.wakeKey(swarmId, name));
     this.turnStartPostSeq.delete(member.sessionId);
     this.abortMemberWaiters(swarmId, name);
 
@@ -1338,8 +1406,11 @@ export class SwarmManager {
 
     this.pausedByUser.delete(swarmId);
     this.autoWakeCount.delete(swarmId);
+    this.totalAutoWakeCount.delete(swarmId);
     for (const m of swarm.members) {
-      this.pendingWakes.delete(this.wakeKey(swarmId, m.name));
+      const mKey = this.wakeKey(swarmId, m.name);
+      this.pendingWakes.delete(mKey);
+      this.workerAutoWakeCount.delete(mKey);
       this.turnStartPostSeq.delete(m.sessionId);
       this.injectedCoordinatorPrompt.delete(m.sessionId);
     }
@@ -1419,6 +1490,7 @@ export class SwarmManager {
   }
 
   private async handleTurnFinished(ev: TurnFinishedEvent): Promise<void> {
+    if (this.disposed) return;
     const runningIds = this.sessionManager.getRunningSessionIds();
     const member = this.db.getSwarmMemberBySessionId(ev.sessionId, runningIds);
     if (!member || member.state === "killed") return;
@@ -1476,9 +1548,7 @@ export class SwarmManager {
           coord &&
           member.lastPostSeq > coord.lastReadSeq &&
           !this.sessionManager.isSessionRunning(coord.sessionId) &&
-          !this.isWaitingInTool(member.swarmId, coord.name) &&
-          !this.pausedByUser.has(member.swarmId) &&
-          (this.autoWakeCount.get(member.swarmId) ?? 0) < MAX_AUTO_COORDINATOR_TURNS
+          !this.isWaitingInTool(member.swarmId, coord.name)
         ) {
           const trigger = this.db.listSwarmMessages(member.swarmId, {
             seqs: [member.lastPostSeq],
@@ -1490,19 +1560,23 @@ export class SwarmManager {
             !trigger.mentions.includes("coordinator") &&
             !trigger.mentions.includes("all");
 
-          if (trigger && !isPeerOnlyMention) {
-            this.autoWakeCount.set(
-              member.swarmId,
-              (this.autoWakeCount.get(member.swarmId) ?? 0) + 1
-            );
+          if (
+            trigger &&
+            !isPeerOnlyMention &&
+            this.tryConsumeAutoWakeBudget(member.swarmId, coord)
+          ) {
             await this.wakeIdleMember(latestSwarm, coord, trigger);
             this.emitSwarmUpdated(member.swarmId);
           }
         }
       }
 
-      // Drain any queued mention for this worker that arrived mid-turn
+      // Drain any queued mention for this worker that arrived mid-turn (unless user explicitly cancelled)
       const pKey = this.wakeKey(member.swarmId, member.name);
+      if (ev.userCancelled) {
+        this.pendingWakes.delete(pKey);
+        return;
+      }
       const pendingSeq = this.pendingWakes.get(pKey);
       if (pendingSeq !== undefined) {
         this.pendingWakes.delete(pKey);
@@ -1519,7 +1593,7 @@ export class SwarmManager {
           pendingSeq > freshWorker.lastReadSeq
         ) {
           const msg = this.db.listSwarmMessages(member.swarmId, { seqs: [pendingSeq] })[0];
-          if (msg) {
+          if (msg && this.tryConsumeAutoWakeBudget(member.swarmId, freshWorker)) {
             await this.wakeIdleMember(latestSwarm, freshWorker, msg);
             this.emitSwarmUpdated(member.swarmId);
           }
@@ -1543,10 +1617,7 @@ export class SwarmManager {
     const pendingSeq = this.pendingWakes.get(pKey);
     if (pendingSeq !== undefined) {
       this.pendingWakes.delete(pKey);
-      if (
-        !this.pausedByUser.has(member.swarmId) &&
-        (this.autoWakeCount.get(member.swarmId) ?? 0) < MAX_AUTO_COORDINATOR_TURNS
-      ) {
+      if (!this.pausedByUser.has(member.swarmId)) {
         const latestSwarm = this.db.getSwarmSummary(
           member.swarmId,
           this.sessionManager.getRunningSessionIds()
@@ -1559,11 +1630,7 @@ export class SwarmManager {
           pendingSeq > coord.lastReadSeq
         ) {
           const msg = this.db.listSwarmMessages(member.swarmId, { seqs: [pendingSeq] })[0];
-          if (msg) {
-            this.autoWakeCount.set(
-              member.swarmId,
-              (this.autoWakeCount.get(member.swarmId) ?? 0) + 1
-            );
+          if (msg && this.tryConsumeAutoWakeBudget(member.swarmId, coord)) {
             await this.wakeIdleMember(latestSwarm, coord, msg);
             this.emitSwarmUpdated(member.swarmId);
           }
@@ -1596,11 +1663,14 @@ export class SwarmManager {
   }
 
   disposeAll(): void {
+    this.disposed = true;
     for (const swarmId of Array.from(this.waiters.keys())) {
       this.abortWaiters(swarmId);
     }
     this.pausedByUser.clear();
     this.autoWakeCount.clear();
+    this.workerAutoWakeCount.clear();
+    this.totalAutoWakeCount.clear();
     this.pendingWakes.clear();
     this.turnStartPostSeq.clear();
     this.injectedCoordinatorPrompt.clear();

@@ -12,6 +12,7 @@ import {
   isAllowedSilverGachaHost,
   normalizeSilverRawRows,
   scanSilverPalaceLogDir,
+  scanSilverPalaceLogDirAsync,
 } from "../src/routes/silver.js";
 
 function makeTempConfig(token: string, silverPalaceLogDir: string | null = null): AppConfig {
@@ -79,6 +80,7 @@ describe("silver palace log extraction, gacha fetcher, and sync routes", () => {
 
   it("enforces host allowlist and extracts newest redirect URL per (roleId, poolId)", () => {
     assert.equal(isAllowedSilverGachaHost("pd-release-cn-gacha.happyelement.com.cn"), true);
+    assert.equal(isAllowedSilverGachaHost("pd-release-global-gacha.silverpalacegame.com"), true);
     assert.equal(isAllowedSilverGachaHost("gacha.elementagames.com"), true);
     assert.equal(isAllowedSilverGachaHost("evil.happyelement.com.cn.attacker.org"), false);
     assert.equal(isAllowedSilverGachaHost("127.0.0.1"), false);
@@ -223,6 +225,41 @@ describe("silver palace log extraction, gacha fetcher, and sync routes", () => {
       () => fetchSilverPoolPulls("https://evil.example.com/gacha/redirect?pool_id=2001&ticket=a&sign=b"),
       /无效/
     );
+
+    // Pre-hop redirect guard: 302 to disallowed host MUST be rejected BEFORE fetching the evil target
+    const redirectFetches: string[] = [];
+    const redirectMock: typeof fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      redirectFetches.push(url);
+      return new Response(null, {
+        status: 302,
+        headers: { Location: "https://evil.example.com/steal" },
+      });
+    };
+    await assert.rejects(
+      () =>
+        fetchSilverPoolPulls(
+          "https://pd-release-global-gacha.silverpalacegame.com/gacha/redirect?pool_id=2001&role_id=9001&ticket=t&timestamp=1797435994&sign=s",
+          { fetchImpl: redirectMock }
+        ),
+      /白名单/
+    );
+    assert.equal(redirectFetches.length, 1, "must NOT follow redirect to disallowed host");
+
+    // Oversized HTML response rejected cleanly
+    const hugeMock: typeof fetch = async () =>
+      new Response("x", {
+        status: 200,
+        headers: { "Content-Length": String(5 * 1024 * 1024) },
+      });
+    await assert.rejects(
+      () =>
+        fetchSilverPoolPulls(
+          "https://pd-release-global-gacha.silverpalacegame.com/gacha/redirect?pool_id=2001&role_id=9001&ticket=t&timestamp=1797435994&sign=s",
+          { fetchImpl: hugeMock }
+        ),
+      /上限/
+    );
   });
 
   it("enforces bearer auth, syncs pulls idempotently, and scans local PC cef3 logs safely", async () => {
@@ -237,6 +274,8 @@ describe("silver palace log extraction, gacha fetcher, and sync routes", () => {
     const discovered = scanSilverPalaceLogDir(logDir);
     assert.equal(discovered.length, 1);
     assert.equal(discovered[0]!.poolId, 2001);
+    const discoveredAsync = await scanSilverPalaceLogDirAsync(logDir);
+    assert.deepEqual(discoveredAsync, discovered);
 
     const mockFetch: typeof fetch = async (input) => {
       const url = typeof input === "string" ? input : input.toString();

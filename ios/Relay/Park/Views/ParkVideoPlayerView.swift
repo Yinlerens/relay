@@ -10,9 +10,12 @@ private struct ParkVideoNotificationTokenBox: @unchecked Sendable {
 
 @MainActor
 final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControllerDelegate {
+    private static var activePiPCoordinator: ParkAVPlayerCoordinator?
+
     let player = AVPlayer()
     var pipController: AVPictureInPictureController?
     var isPiPActive = false
+    private var isDetachedForPiP = false
     var preferredRate: Float = 1.0
     var shouldPlayWhenReady = true
 
@@ -87,6 +90,10 @@ final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControllerDeleg
     }
 
     func loadStream(url: URL, headers: [String: String], resumeSeconds: Double) {
+        if let existingPiP = Self.activePiPCoordinator, existingPiP !== self {
+            existingPiP.stop()
+        }
+        isDetachedForPiP = false
         shouldPlayWhenReady = true
         streamGeneration &+= 1
         let generation = streamGeneration
@@ -423,7 +430,22 @@ final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControllerDeleg
         else { pip.startPictureInPicture() }
     }
 
+    func detachForPiP() {
+        isDetachedForPiP = true
+        onTimeUpdate = nil
+        onDurationChanged = nil
+        onBufferedTimeUpdate = nil
+        onBufferingChanged = nil
+        onStreamFailed = nil
+        onStreamStallTimeout = nil
+        Self.activePiPCoordinator = self
+    }
+
     func stop() {
+        isDetachedForPiP = false
+        if Self.activePiPCoordinator === self {
+            Self.activePiPCoordinator = nil
+        }
         if let pip = pipController, pip.isPictureInPictureActive {
             pip.stopPictureInPicture()
         }
@@ -476,13 +498,38 @@ final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControllerDeleg
 
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor [weak self] in
-            self?.isPiPActive = true
+            guard let self else { return }
+            self.isPiPActive = true
+            Self.activePiPCoordinator = self
+        }
+    }
+
+    nonisolated func pictureInPictureController(
+        _ pictureInPictureController: AVPictureInPictureController,
+        failedToStartPictureInPictureWithError error: Error
+    ) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.isPiPActive = false
+            if Self.activePiPCoordinator === self {
+                Self.activePiPCoordinator = nil
+            }
+            if self.isDetachedForPiP {
+                self.stop()
+            }
         }
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor [weak self] in
-            self?.isPiPActive = false
+            guard let self else { return }
+            self.isPiPActive = false
+            if Self.activePiPCoordinator === self {
+                Self.activePiPCoordinator = nil
+            }
+            if self.isDetachedForPiP {
+                self.stop()
+            }
         }
     }
 
@@ -606,7 +653,11 @@ struct ParkVideoPlayerView: View {
             speedTracker.stop()
             savePlaybackProgress()
             parkStore.flushPendingLibrarySaves()
-            coordinator.stop()
+            if coordinator.isPiPActive {
+                coordinator.detachForPiP()
+            } else {
+                coordinator.stop()
+            }
             RelayOrientationLock.restorePortrait()
         }
         .task {
@@ -1287,10 +1338,10 @@ struct ParkVideoPlayerView: View {
         for (k, v) in stream.headers {
             headers[k] = v
         }
-        if headers["User-Agent"] == nil && headers["user-agent"] == nil {
+        if !headers.keys.contains(where: { $0.caseInsensitiveCompare("user-agent") == .orderedSame }) {
             headers["User-Agent"] = await ParkNetwork.shared.effectiveUserAgent(for: workItem.sourceKey)
         }
-        if headers["Cookie"] == nil,
+        if !headers.keys.contains(where: { $0.caseInsensitiveCompare("cookie") == .orderedSame }),
            let cookie = await ParkNetwork.shared.cookieHeaderString(for: workItem.sourceKey, url: url) {
             headers["Cookie"] = cookie
         }

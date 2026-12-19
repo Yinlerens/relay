@@ -29,6 +29,7 @@ struct ConnectView: View {
     @State private var token = ""
     @State private var revealToken = false
     @State private var appeared = false
+    @State private var connectTask: Task<Void, Never>? = nil
     @FocusState private var focus: Field?
 
     private enum Field: Hashable {
@@ -185,9 +186,24 @@ struct ConnectView: View {
         }
         .animation(.spring(response: 0.4, dampingFraction: 0.85), value: store.connectError)
         .onAppear {
+            store.connectError = nil
             if serverURL.isEmpty { serverURL = store.serverURLString }
             withAnimation(.spring(response: 0.8, dampingFraction: 0.82).delay(0.05)) {
                 appeared = true
+            }
+        }
+        .onDisappear {
+            connectTask?.cancel()
+            connectTask = nil
+        }
+        .onChange(of: serverURL) { _, _ in
+            if store.connectError != nil {
+                store.connectError = nil
+            }
+        }
+        .onChange(of: token) { _, _ in
+            if store.connectError != nil {
+                store.connectError = nil
             }
         }
     }
@@ -215,8 +231,13 @@ struct ConnectView: View {
     private func connect() {
         guard canConnect else { return }
         focus = nil
-        Task {
-            let ok = await store.connect(serverURL: serverURL, token: token)
+        connectTask?.cancel()
+        let targetURL = serverURL
+        let targetToken = token
+        connectTask = Task {
+            let ok = await store.connect(serverURL: targetURL, token: targetToken)
+            guard !Task.isCancelled else { return }
+            connectTask = nil
             if ok {
                 onConnected?()
             }
@@ -292,6 +313,7 @@ struct ConnectServerSheet: View {
                 }
             }
         }
+        .relayBannerOverlay()
         .presentationDragIndicator(.visible)
     }
 }

@@ -32,7 +32,7 @@ enum WuwaKuroAPI {
     private static let kuroVersion = "3.1.3"
     private static let iosUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)  KuroGameBox/3.1.3"
     private static let cnGachaEndpoint = URL(string: "https://gmserver-api.aki-game2.com/gacha/record/query")!
-    private static let cnPoolTypes = Array(1...11)
+    static let cnPoolTypes = Array(1...13)
 
     private static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
@@ -379,6 +379,7 @@ enum WuwaKuroAPI {
         var successfulPools = 0
 
         for poolType in cnPoolTypes {
+            try Task.checkCancellation()
             struct ReqBody: Encodable {
                 var playerId: String
                 var cardPoolId: String
@@ -415,21 +416,52 @@ enum WuwaKuroAPI {
                 languageCode: cred.languageCode
             ))
 
-            let (data, response) = try await session.data(for: req)
+            let data: Data
+            let response: URLResponse
+            do {
+                (data, response) = try await session.data(for: req)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let urlErr as URLError where urlErr.code == .cancelled {
+                throw CancellationError()
+            } catch {
+                warnings.append("卡池 \(poolType) 请求失败：\(error.localizedDescription)")
+                continue
+            }
+
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status) else {
                 warnings.append("卡池 \(poolType) 返回 HTTP \(status)")
                 continue
             }
-            let decoded = try JSONDecoder().decode(RespBody.self, from: data)
+
+            let decoded: RespBody
+            do {
+                decoded = try JSONDecoder().decode(RespBody.self, from: data)
+            } catch {
+                warnings.append("卡池 \(poolType) 响应解析失败")
+                continue
+            }
+
             guard decoded.code == 0 else {
                 warnings.append("卡池 \(poolType) 获取失败（代码 \(decoded.code)：\(decoded.message ?? "未知错误")）")
                 continue
             }
             successfulPools += 1
+
+            // Kuro returns pulls newest-first; traverse chronologically (reversed) so intra-second `seq`
+            // preserves exact 10-pull order (oldest = 1 ... newest = N).
+            let chronological = (decoded.data ?? []).reversed()
+            var seqByTime: [String: Int] = [:]
             var occMap: [String: Int] = [:]
-            for pull in decoded.data ?? [] {
+            var poolRecords: [WuwaPullRecord] = []
+            poolRecords.reserveCapacity(chronological.count)
+
+            for pull in chronological {
                 let resourceId = pull.resourceId ?? syntheticResourceId(name: pull.name)
+                let seq = (seqByTime[pull.time] ?? 0) + 1
+                seqByTime[pull.time] = seq
+
                 let occKey = "\(pull.time)|\(resourceId)|\(pull.name)"
                 let occ = (occMap[occKey] ?? 0) + 1
                 occMap[occKey] = occ
@@ -441,7 +473,7 @@ enum WuwaKuroAPI {
                     name: pull.name,
                     occurrence: occ
                 )
-                allRecords.append(WuwaPullRecord(
+                poolRecords.append(WuwaPullRecord(
                     id: id,
                     playerId: cred.playerId,
                     poolType: poolType,
@@ -453,10 +485,12 @@ enum WuwaKuroAPI {
                     pulledAt: pull.time,
                     languageCode: cred.languageCode,
                     occurrence: occ,
-                    importedAt: importedAt
+                    importedAt: importedAt,
+                    seq: seq
                 ))
             }
-            try? await Task.sleep(for: .milliseconds(140))
+            allRecords.append(contentsOf: poolRecords.reversed())
+            try await Task.sleep(for: .milliseconds(140))
         }
 
         guard successfulPools > 0 else {
@@ -465,13 +499,16 @@ enum WuwaKuroAPI {
         return (cred.playerId, allRecords, warnings)
     }
 
-    private static func syntheticResourceId(name: String) -> Int {
+    /// Generates a deterministic non-negative integer strictly within IEEE-754 MAX_SAFE_INTEGER (<= 2^52 - 1),
+    /// compatible with both JavaScriptCore numbers and Relay server validation `[0, Number.MAX_SAFE_INTEGER]`.
+    static func syntheticResourceId(name: String) -> Int {
         let digest = Array(SHA256.hash(data: Data(name.utf8)))
         var val: UInt64 = 0
         for i in 0..<8 {
             val = (val << 8) | UInt64(digest[i])
         }
-        return -Int(val & 0x7FFF_FFFF_FFFF_FFFF) - 1
+        let safe = Int(val & 0x000F_FFFF_FFFF_FFFF)
+        return safe == 0 ? 1 : safe
     }
 
     private static func stablePullId(
@@ -806,18 +843,11 @@ enum WuwaKuroAPI {
         }
     }
 
-    private static func stripMarkup(_ input: String) -> String {
-        let normalized = input
-            .replacingOccurrences(of: "<br>", with: "\n")
-            .replacingOccurrences(of: "<br/>", with: "\n")
-            .replacingOccurrences(of: "<br />", with: "\n")
-        var out = ""
-        var insideTag = false
-        for ch in normalized {
-            if ch == "<" { insideTag = true }
-            else if ch == ">" { insideTag = false }
-            else if !insideTag { out.append(ch) }
-        }
+    static func stripMarkup(_ input: String) -> String {
+        let out = input
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"</?[A-Za-z][^>]*>"#, with: "", options: .regularExpression)
         return out
             .replacingOccurrences(of: "&nbsp;", with: " ")
             .replacingOccurrences(of: "&amp;", with: "&")

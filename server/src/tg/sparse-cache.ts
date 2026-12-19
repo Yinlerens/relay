@@ -1,7 +1,24 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
+
+function tryEnableWindowsSparse(filePath: string): Promise<boolean> {
+  if (process.platform !== "win32") {
+    return Promise.resolve(true);
+  }
+  return new Promise<boolean>((resolve) => {
+    execFile(
+      "fsutil",
+      ["sparse", "setflag", filePath],
+      { windowsHide: true, timeout: 2000 },
+      (err) => {
+        resolve(!err);
+      }
+    );
+  });
+}
 
 export const SPARSE_BLOCK_SIZE = 512 * 1024; // 512 KB (divides 1 MB, 4096-aligned for MTProto)
 const DEFAULT_READAHEAD_BLOCKS = 64; // 64 * 512 KB = 32 MB sliding window ahead of playhead
@@ -160,6 +177,8 @@ interface SparseEntry {
   metaDirty: boolean;
   metaSaveTimer: NodeJS.Timeout | null;
   evicted: boolean;
+  isSparse: boolean;
+  nonSparseHighWaterBytes: number;
 }
 
 export type ParsedByteRange =
@@ -296,6 +315,9 @@ export class SparseVideoCache {
   private readonly entries = new Map<string, SparseEntry>();
   private readonly hotRam = new Map<string, Buffer>();
   private readonly pendingEvictions = new Map<string, Promise<void>>();
+  private readonly activeStreamAborters = new Set<() => void>();
+  private evictionInFlight: Promise<void> | null = null;
+  private evictionRecheckProtectKey: string | null = null;
   private activeStreamsCount = 0;
   private closed = false;
 
@@ -322,7 +344,10 @@ export class SparseVideoCache {
     for (const entry of this.entries.values()) {
       if (entry.evicted) continue;
       const approx = entry.downloadedBlocks * SPARSE_BLOCK_SIZE;
-      total += Math.min(entry.fileSize, approx);
+      const effective = entry.isSparse
+        ? approx
+        : Math.max(approx, entry.nonSparseHighWaterBytes);
+      total += Math.min(entry.fileSize, effective);
     }
     return total;
   }
@@ -391,6 +416,8 @@ export class SparseVideoCache {
                 metaDirty: false,
                 metaSaveTimer: null,
                 evicted: false,
+                isSparse: true,
+                nonSparseHighWaterBytes: 0,
               });
               validPartFiles.add(partName);
               valid = true;
@@ -432,9 +459,13 @@ export class SparseVideoCache {
 
   private getOrCreateEntry(desc: SparseFileDescriptor): SparseEntry {
     const existing = this.entries.get(desc.cacheKey);
-    if (existing && !existing.evicted && existing.fileSize === desc.fileSize) {
-      existing.lastAccessedAt = Date.now();
-      return existing;
+    if (existing && !existing.evicted) {
+      if (existing.fileSize === desc.fileSize) {
+        existing.lastAccessedAt = Date.now();
+        return existing;
+      }
+      // Evict mismatched-size entry cleanly so its FD, timers, inFlight, and hotRam never leak
+      void this.evictEntry(existing);
     }
     const safeBase = sanitizeCacheKey(desc.cacheKey);
     const partPath = path.join(this.videosDir, `${safeBase}.part`);
@@ -460,6 +491,8 @@ export class SparseVideoCache {
       metaDirty: true,
       metaSaveTimer: null,
       evicted: false,
+      isSparse: true,
+      nonSparseHighWaterBytes: 0,
     };
     this.entries.set(desc.cacheKey, entry);
     return entry;
@@ -485,7 +518,15 @@ export class SparseVideoCache {
       const fh = await fs.promises.open(entry.partPath, exists ? "r+" : "w+");
       try {
         const stat = await fh.stat();
-        if (stat.size !== entry.fileSize) {
+        if (process.platform === "win32") {
+          // On Windows NTFS, mark file as sparse and NEVER upfront-truncate to multi-GB fileSize
+          // (avoids physical full-file zero-fill bypassing maxBytes quota on NTFS/exFAT/FAT32).
+          const sparseOk = await tryEnableWindowsSparse(entry.partPath);
+          entry.isSparse = sparseOk;
+          if (!sparseOk) {
+            entry.nonSparseHighWaterBytes = Math.max(entry.nonSparseHighWaterBytes, stat.size);
+          }
+        } else if (stat.size !== entry.fileSize) {
           await fh.truncate(entry.fileSize);
         }
       } catch (err) {
@@ -593,20 +634,45 @@ export class SparseVideoCache {
 
   private async maybeEvictIfOverQuota(protectKey: string): Promise<void> {
     if (this.usedBytes <= this.maxBytes) return;
-    const candidates = Array.from(this.entries.values())
-      .filter(
-        (e) =>
-          !e.evicted &&
-          e.cacheKey !== protectKey &&
-          e.activeReaders === 0 &&
-          e.inFlight.size === 0
-      )
-      .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
-
-    for (const victim of candidates) {
-      if (this.usedBytes <= this.maxBytes * 0.9) break;
-      await this.evictEntry(victim);
+    if (this.evictionInFlight) {
+      this.evictionRecheckProtectKey = protectKey;
+      return this.evictionInFlight;
     }
+
+    const run = (async () => {
+      let currentProtectKey: string | null = protectKey;
+      while (currentProtectKey !== null && !this.closed) {
+        this.evictionRecheckProtectKey = null;
+        if (this.usedBytes > this.maxBytes) {
+          const candidates = Array.from(this.entries.values())
+            .filter(
+              (e) =>
+                !e.evicted &&
+                e.cacheKey !== currentProtectKey &&
+                e.activeReaders === 0 &&
+                e.inFlight.size === 0
+            )
+            .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
+
+          for (const victim of candidates) {
+            if (this.closed || this.usedBytes <= this.maxBytes * 0.9) break;
+            if (victim.evicted || victim.activeReaders > 0 || victim.inFlight.size > 0) continue;
+            await this.evictEntry(victim);
+          }
+        }
+        currentProtectKey =
+          this.evictionRecheckProtectKey !== null && this.usedBytes > this.maxBytes
+            ? this.evictionRecheckProtectKey
+            : null;
+      }
+    })().finally(() => {
+      if (this.evictionInFlight === run) {
+        this.evictionInFlight = null;
+      }
+    });
+
+    this.evictionInFlight = run;
+    return run;
   }
 
   private async evictEntry(entry: SparseEntry): Promise<void> {
@@ -790,7 +856,8 @@ export class SparseVideoCache {
             `Short read for block ${blockIndex}: got ${rawBuf.length} bytes, expected ${expectedLen}`
           );
         }
-        const buf = rawBuf.length === expectedLen ? rawBuf : rawBuf.subarray(0, expectedLen);
+        const buf =
+          rawBuf.length === expectedLen ? rawBuf : Buffer.from(rawBuf.subarray(0, expectedLen));
 
         if (!entry.evicted && !this.closed) {
           this.putHotRam(entry.cacheKey, blockIndex, buf);
@@ -819,6 +886,12 @@ export class SparseVideoCache {
           }
 
           if (!entry.evicted && !this.closed) {
+            if (!entry.isSparse) {
+              entry.nonSparseHighWaterBytes = Math.max(
+                entry.nonSparseHighWaterBytes,
+                offset + buf.length
+              );
+            }
             if (setBit(entry.bitset, blockIndex)) {
               entry.downloadedBlocks++;
               this.scheduleMetaPersist(entry);
@@ -1056,6 +1129,7 @@ export class SparseVideoCache {
     const cleanup = () => {
       if (cleanedUp) return;
       cleanedUp = true;
+      this.activeStreamAborters.delete(onExternalAbort);
       if (backoffTimer) {
         clearTimeout(backoffTimer);
         backoffTimer = null;
@@ -1068,6 +1142,8 @@ export class SparseVideoCache {
       this.activeStreamsCount = Math.max(0, this.activeStreamsCount - 1);
       this.flushMetaSync(entry);
     };
+
+    this.activeStreamAborters.add(onExternalAbort);
 
     const refillSlidingWindow = () => {
       if (
@@ -1268,7 +1344,7 @@ export class SparseVideoCache {
                     this.putHotRam(
                       entry.cacheKey,
                       b,
-                      coalescedBuf.subarray(viewOff, viewOff + bLen)
+                      Buffer.from(coalescedBuf.subarray(viewOff, viewOff + bLen))
                     );
                     viewOff += bLen;
                   }
@@ -1364,6 +1440,16 @@ export class SparseVideoCache {
 
     stream.on("close", cleanup);
     return stream;
+  }
+
+  abortAllActiveStreams(): void {
+    for (const abortFn of Array.from(this.activeStreamAborters)) {
+      try {
+        abortFn();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   async clearAll(): Promise<number> {

@@ -67,6 +67,7 @@ struct QuotaSheet: View {
                 }
             }
         }
+        .relayBannerOverlay()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .task {
@@ -77,29 +78,35 @@ struct QuotaSheet: View {
     // MARK: - Status
 
     private var statusLine: some View {
-        HStack(spacing: 6) {
-            if store.isLoadingQuotas {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("正在刷新…")
-            } else if let quotas = store.quotas {
-                Image(systemName: "clock")
-                Text("更新于 \(quotas.updatedDate.formatted(date: .omitted, time: .standard))")
-                    .monospacedDigit()
-            } else {
-                Image(systemName: "gauge.with.dots.needle.bottom.50percent")
-                Text("读取中")
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                if store.isLoadingQuotas {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("正在刷新…")
+                } else if let quotas = store.quotas {
+                    Image(systemName: "clock")
+                    Text("更新于 \(quotas.updatedDate.formatted(date: .omitted, time: .standard))")
+                        .monospacedDigit()
+                } else {
+                    Image(systemName: "gauge.with.dots.needle.bottom.50percent")
+                    Text("读取中")
+                }
+                Spacer()
+                if store.quotaError != nil, store.quotas != nil {
+                    Label("刷新失败", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(Palette.warning)
+                }
             }
-            Spacer()
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Palette.textTertiary)
+
             if let error = store.quotaError, store.quotas != nil {
-                Label("刷新失败", systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(Palette.warning)
-                    .help(error)
+                QuotaNotice(message: error)
             }
         }
-        .font(.system(size: 12, weight: .medium))
-        .foregroundStyle(Palette.textTertiary)
         .animation(.easeInOut(duration: 0.2), value: store.isLoadingQuotas)
+        .animation(.easeInOut(duration: 0.2), value: store.quotaError)
     }
 
     // MARK: - Styles
@@ -152,7 +159,7 @@ struct QuotaSheet: View {
                         .foregroundStyle(Palette.textSecondary)
                 }
 
-                if let url = quota.upgradeURL {
+                if let url = quota.upgradeURL, QuotaLinkButton.isAllowedExternalURL(url) {
                     QuotaLinkButton(title: "升级 Antigravity 方案", systemImage: "arrow.up.forward.app", tint: agStyle.tint, url: url)
                 }
             } else {
@@ -602,22 +609,33 @@ struct QuotaLinkButton: View {
     var tint: Color
     var url: URL
 
-    var body: some View {
-        Link(destination: url) {
-            HStack(spacing: 8) {
-                Image(systemName: systemImage)
-                Text(title)
-                Spacer(minLength: 6)
-                Image(systemName: "arrow.up.right")
-                    .font(.system(size: 11, weight: .bold))
-            }
-            .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 16)
-            .frame(height: 46)
-            .background(Capsule(style: .continuous).fill(tint.opacity(0.11)))
-            .overlay(Capsule(style: .continuous).stroke(tint.opacity(0.24), lineWidth: 0.6))
+    static func isAllowedExternalURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            return false
         }
-        .buttonStyle(.pressable)
+        return true
+    }
+
+    var body: some View {
+        if Self.isAllowedExternalURL(url) {
+            Link(destination: url) {
+                HStack(spacing: 8) {
+                    Image(systemName: systemImage)
+                    Text(title)
+                    Spacer(minLength: 6)
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(tint)
+                .padding(.horizontal, 16)
+                .frame(height: 46)
+                .background(Capsule(style: .continuous).fill(tint.opacity(0.11)))
+                .overlay(Capsule(style: .continuous).stroke(tint.opacity(0.24), lineWidth: 0.6))
+            }
+            .buttonStyle(.pressable)
+        }
     }
 }

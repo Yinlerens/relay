@@ -10,6 +10,10 @@ const MAX_ROLE_ID_LEN = 64;
 const MAX_LOG_FILES = 30;
 const MAX_LOG_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_GACHA_PAGES = 500;
+const MAX_SILVER_REDIRECT_HOPS = 5;
+const MAX_SILVER_HTML_BYTES = 2 * 1024 * 1024;
+const MAX_SILVER_API_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_SILVER_ROWS = 50_000;
 
 const ISO_OR_SQL_DATETIME_RE =
   /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?$/;
@@ -17,6 +21,7 @@ const ISO_OR_SQL_DATETIME_RE =
 const ALLOWED_GACHA_HOST_SUFFIXES = [
   "happyelement.com.cn",
   "happyelement.com",
+  "silverpalacegame.com",
   "elementagames.com",
   "leyuansu.com",
 ] as const;
@@ -279,6 +284,96 @@ export function scanSilverPalaceLogDir(logDir: string): DiscoveredSilverRedirect
     .sort((a, b) => b.timestamp - a.timestamp || a.poolId - b.poolId);
 }
 
+/**
+ * Non-blocking async variant of `scanSilverPalaceLogDir` using `fs.promises`
+ * so scanning multi-megabyte `cef3*.log` files never blocks the Node.js event loop.
+ */
+export async function scanSilverPalaceLogDirAsync(
+  logDir: string
+): Promise<DiscoveredSilverRedirect[]> {
+  if (!logDir) return [];
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(logDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const candidateFiles = entries.filter(
+    (entry) => entry.isFile() && /^cef3.*\.log$/i.test(entry.name)
+  );
+  const stated = await Promise.all(
+    candidateFiles.map(async (entry) => {
+      const fullPath = path.join(logDir, entry.name);
+      try {
+        const stat = await fs.promises.stat(fullPath);
+        if (stat.size <= 0) return null;
+        return { name: entry.name, fullPath, mtimeMs: stat.mtimeMs, size: stat.size };
+      } catch {
+        return null;
+      }
+    })
+  );
+
+  const logFiles = stated
+    .filter(
+      (item): item is { name: string; fullPath: string; mtimeMs: number; size: number } =>
+        item !== null
+    )
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, MAX_LOG_FILES);
+
+  const bestByKey = new Map<string, DiscoveredSilverRedirect & { fileMtimeMs: number }>();
+
+  for (const file of logFiles) {
+    let text = "";
+    try {
+      if (file.size <= MAX_LOG_FILE_BYTES) {
+        text = await fs.promises.readFile(file.fullPath, "utf8");
+      } else {
+        const fh = await fs.promises.open(file.fullPath, "r");
+        try {
+          const buf = Buffer.allocUnsafe(MAX_LOG_FILE_BYTES);
+          let totalRead = 0;
+          const startPos = file.size - MAX_LOG_FILE_BYTES;
+          while (totalRead < MAX_LOG_FILE_BYTES) {
+            const { bytesRead } = await fh.read(
+              buf,
+              totalRead,
+              MAX_LOG_FILE_BYTES - totalRead,
+              startPos + totalRead
+            );
+            if (bytesRead <= 0) break;
+            totalRead += bytesRead;
+          }
+          text = buf.subarray(0, totalRead).toString("utf8");
+        } finally {
+          await fh.close().catch(() => {});
+        }
+      }
+    } catch {
+      continue;
+    }
+
+    const found = extractSilverRedirectUrlsFromLog(text, file.name);
+    for (const item of found) {
+      const key = `${item.roleId}::${item.poolId}`;
+      const existing = bestByKey.get(key);
+      const isNewer =
+        !existing ||
+        item.timestamp > existing.timestamp ||
+        (item.timestamp === existing.timestamp && file.mtimeMs > existing.fileMtimeMs);
+      if (isNewer) {
+        bestByKey.set(key, { ...item, fileMtimeMs: file.mtimeMs });
+      }
+    }
+  }
+
+  return Array.from(bestByKey.values())
+    .map(({ fileMtimeMs: _ignored, ...rest }) => rest)
+    .sort((a, b) => b.timestamp - a.timestamp || a.poolId - b.poolId);
+}
+
 interface RawGachaLogRow {
   id?: string | number;
   record_id?: string | number;
@@ -377,6 +472,52 @@ export function extractGachaPageSession(
   return { accessToken, listUrl };
 }
 
+async function readResponseTextWithLimit(resp: Response, maxBytes: number): Promise<string> {
+  const declared = resp.headers.get("content-length");
+  if (declared && /^\d+$/.test(declared.trim())) {
+    const n = Number(declared.trim());
+    if (Number.isFinite(n) && n > maxBytes) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`破幕记录上游响应体积超出安全上限（>${maxBytes} 字节）。`);
+    }
+  }
+
+  if (!resp.body) {
+    const buf = Buffer.from(await resp.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`破幕记录上游响应体积超出安全上限（>${maxBytes} 字节）。`);
+    }
+    return buf.toString("utf8");
+  }
+
+  const reader = resp.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`破幕记录上游响应体积超出安全上限（>${maxBytes} 字节）。`);
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, total).toString("utf8");
+}
+
+function isAllowedSilverHttpsUrl(url: URL): boolean {
+  if (url.protocol !== "https:") return false;
+  if (url.username || url.password) return false;
+  if (url.port && url.port !== "443") return false;
+  return isAllowedSilverGachaHost(url.hostname);
+}
+
 /**
  * Fetches all pages of pull records for a single signed `/gacha/redirect?...` URL.
  */
@@ -392,32 +533,64 @@ export async function fetchSilverPoolPulls(
   const fetchImpl = options?.fetchImpl ?? fetch;
   const timeoutMs = options?.timeoutMs ?? 20_000;
 
-  const redirectResp = await fetchImpl(parsed.url.toString(), {
-    method: "GET",
-    redirect: "follow",
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: {
-      "User-Agent":
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-      Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    },
-  });
+  let currentUrl = parsed.url;
+  let redirectResp!: Response;
+  for (let hop = 0; hop <= MAX_SILVER_REDIRECT_HOPS; hop += 1) {
+    if (!isAllowedSilverHttpsUrl(currentUrl)) {
+      throw new Error("破幕记录重定向目标不在官方域名白名单内。");
+    }
+    redirectResp = await fetchImpl(currentUrl.toString(), {
+      method: "GET",
+      redirect: "manual",
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+      },
+    });
+
+    if (redirectResp.status >= 300 && redirectResp.status < 400) {
+      const location = redirectResp.headers.get("location");
+      await redirectResp.body?.cancel().catch(() => {});
+      if (!location) {
+        throw new Error(`破幕记录重定向响应缺少 Location（HTTP ${redirectResp.status}）。`);
+      }
+      if (hop >= MAX_SILVER_REDIRECT_HOPS) {
+        throw new Error("破幕记录重定向次数过多。");
+      }
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(location, currentUrl);
+      } catch {
+        throw new Error("破幕记录重定向目标 URL 无效。");
+      }
+      if (!isAllowedSilverHttpsUrl(nextUrl)) {
+        throw new Error("破幕记录重定向目标不在官方域名白名单内。");
+      }
+      currentUrl = nextUrl;
+      continue;
+    }
+    break;
+  }
 
   if (!redirectResp.ok) {
+    await redirectResp.body?.cancel().catch(() => {});
     throw new Error(`破幕记录页面返回 HTTP ${redirectResp.status}。`);
   }
 
-  const finalUrlStr = redirectResp.url || parsed.url.toString();
+  const finalUrlStr = redirectResp.url || currentUrl.toString();
   const finalUrl = new URL(finalUrlStr);
-  if (finalUrl.protocol !== "https:" || !isAllowedSilverGachaHost(finalUrl.hostname)) {
+  if (!isAllowedSilverHttpsUrl(finalUrl)) {
+    await redirectResp.body?.cancel().catch(() => {});
     throw new Error("破幕记录重定向目标不在官方域名白名单内。");
   }
 
-  const html = await redirectResp.text();
+  const html = await readResponseTextWithLimit(redirectResp, MAX_SILVER_HTML_BYTES);
   const { accessToken, listUrl } = extractGachaPageSession(html, finalUrlStr);
 
   const listEndpoint = new URL(listUrl, finalUrl.origin);
-  if (listEndpoint.protocol !== "https:" || !isAllowedSilverGachaHost(listEndpoint.hostname)) {
+  if (!isAllowedSilverHttpsUrl(listEndpoint)) {
     throw new Error("破幕记录列表接口不在官方域名白名单内。");
   }
 
@@ -435,6 +608,7 @@ export async function fetchSilverPoolPulls(
 
     const apiResp = await fetchImpl(pageUrl.toString(), {
       method: "GET",
+      redirect: "manual",
       signal: AbortSignal.timeout(timeoutMs),
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -442,11 +616,18 @@ export async function fetchSilverPoolPulls(
       },
     });
 
+    if (apiResp.status >= 300 && apiResp.status < 400) {
+      await apiResp.body?.cancel().catch(() => {});
+      throw new Error(`破幕记录接口返回非预期重定向（HTTP ${apiResp.status}）。`);
+    }
+
     if (!apiResp.ok) {
+      await apiResp.body?.cancel().catch(() => {});
       throw new Error(`破幕记录接口返回 HTTP ${apiResp.status}（第 ${page} 页）。`);
     }
 
-    const body = (await apiResp.json()) as {
+    const rawApiText = await readResponseTextWithLimit(apiResp, MAX_SILVER_API_BYTES);
+    const body = JSON.parse(rawApiText) as {
       code?: number;
       desc?: string;
       message?: string;
@@ -472,6 +653,10 @@ export async function fetchSilverPoolPulls(
       totalPages = Number.isFinite(parsedTotal) && parsedTotal > 0 ? parsedTotal : 1;
     }
 
+    if (allRows.length + rows.length > MAX_TOTAL_SILVER_ROWS) {
+      allRows.push(...rows.slice(0, MAX_TOTAL_SILVER_ROWS - allRows.length));
+      break;
+    }
     allRows.push(...rows);
     if (rows.length === 0 || page >= totalPages) {
       break;
@@ -637,6 +822,16 @@ export function registerSilverRoutes(
     }
   );
 
+  let scanLocalInFlight: Promise<{
+    ok: true;
+    discoveredCount: number;
+    poolResults: SilverLocalPoolScanResult[];
+    pulls: SilverPullRecord[];
+    pullsAdded: number;
+    pullsTotal: number;
+    message?: string;
+  }> | null = null;
+
   // Read-only status of Windows PC node's local Silver Palace log directory (never leaks ticket/sign)
   app.get("/api/silver/local-status", async () => {
     const logDir = config.silverPalaceLogDir ?? null;
@@ -648,7 +843,7 @@ export function registerSilverRoutes(
         storedPullCount: db.countSilverPulls(),
       };
     }
-    const discovered = scanSilverPalaceLogDir(logDir);
+    const discovered = await scanSilverPalaceLogDirAsync(logDir);
     return {
       available: true,
       logDirConfigured: true,
@@ -673,68 +868,81 @@ export function registerSilverRoutes(
       });
     }
 
-    const discovered = scanSilverPalaceLogDir(logDir);
-    if (discovered.length === 0) {
-      return {
-        ok: true,
-        discoveredCount: 0,
-        poolResults: [] as SilverLocalPoolScanResult[],
-        pulls: db.listSilverPulls(),
-        pullsAdded: 0,
-        pullsTotal: db.countSilverPulls(),
-        message: "日志中未找到破幕记录链接，请先在游戏内打开各卡池的「破幕记录」页面后再试。",
-      };
+    if (scanLocalInFlight) {
+      return scanLocalInFlight;
     }
 
-    const poolResults: SilverLocalPoolScanResult[] = [];
-    let totalAdded = 0;
-
-    for (const item of discovered) {
-      try {
-        const fetched = await fetchSilverPoolPulls(item.url, options);
-        const merged = db.mergeSilverPulls(fetched.pulls);
-        totalAdded += merged.added;
-        poolResults.push({
-          poolId: item.poolId,
-          poolName: fetched.poolName || item.poolName,
-          roleId: fetched.roleId,
-          timestamp: item.timestamp,
-          status: "ok",
-          fetched: fetched.pulls.length,
-          added: merged.added,
-        });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        poolResults.push({
-          poolId: item.poolId,
-          poolName: item.poolName,
-          roleId: item.roleId,
-          timestamp: item.timestamp,
-          status: "error",
-          fetched: 0,
-          added: 0,
-          error: message,
-        });
+    const task = (async () => {
+      const discovered = await scanSilverPalaceLogDirAsync(logDir);
+      if (discovered.length === 0) {
+        return {
+          ok: true as const,
+          discoveredCount: 0,
+          poolResults: [] as SilverLocalPoolScanResult[],
+          pulls: db.listSilverPulls(),
+          pullsAdded: 0,
+          pullsTotal: db.countSilverPulls(),
+          message: "日志中未找到破幕记录链接，请先在游戏内打开各卡池的「破幕记录」页面后再试。",
+        };
       }
-    }
 
-    const allPulls = db.listSilverPulls();
-    const okCount = poolResults.filter((r) => r.status === "ok").length;
-    let message: string | undefined;
-    if (okCount === 0) {
-      message =
-        allPulls.length > 0
-          ? `cef3.log 中的一次性票据已被游戏消费，已直接同步电脑节点已存档的 ${allPulls.length} 条记录；获取最新抽卡请先在电脑运行 silver-capture.ps1。`
-          : "官方破幕票据为一次性用完即焚，无法事后重放 cef3.log；请先在电脑运行 server/scripts/silver-capture.ps1 抓取，再在手机点击同步。";
-    }
-    return {
-      ok: true,
-      discoveredCount: discovered.length,
-      poolResults,
-      pulls: allPulls,
-      pullsAdded: totalAdded,
-      pullsTotal: allPulls.length,
-      ...(message ? { message } : {}),
-    };
+      const poolResults: SilverLocalPoolScanResult[] = [];
+      let totalAdded = 0;
+
+      for (const item of discovered) {
+        try {
+          const fetched = await fetchSilverPoolPulls(item.url, options);
+          const merged = db.mergeSilverPulls(fetched.pulls);
+          totalAdded += merged.added;
+          poolResults.push({
+            poolId: item.poolId,
+            poolName: fetched.poolName || item.poolName,
+            roleId: fetched.roleId,
+            timestamp: item.timestamp,
+            status: "ok",
+            fetched: fetched.pulls.length,
+            added: merged.added,
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          poolResults.push({
+            poolId: item.poolId,
+            poolName: item.poolName,
+            roleId: item.roleId,
+            timestamp: item.timestamp,
+            status: "error",
+            fetched: 0,
+            added: 0,
+            error: message,
+          });
+        }
+      }
+
+      const allPulls = db.listSilverPulls();
+      const okCount = poolResults.filter((r) => r.status === "ok").length;
+      let message: string | undefined;
+      if (okCount === 0) {
+        message =
+          allPulls.length > 0
+            ? `cef3.log 中的一次性票据已被游戏消费，已直接同步电脑节点已存档的 ${allPulls.length} 条记录；获取最新抽卡请先在电脑运行 silver-capture.ps1。`
+            : "官方破幕票据为一次性用完即焚，无法事后重放 cef3.log；请先在电脑运行 server/scripts/silver-capture.ps1 抓取，再在手机点击同步。";
+      }
+      return {
+        ok: true as const,
+        discoveredCount: discovered.length,
+        poolResults,
+        pulls: allPulls,
+        pullsAdded: totalAdded,
+        pullsTotal: allPulls.length,
+        ...(message ? { message } : {}),
+      };
+    })().finally(() => {
+      if (scanLocalInFlight === task) {
+        scanLocalInFlight = null;
+      }
+    });
+
+    scanLocalInFlight = task;
+    return task;
   });
 }

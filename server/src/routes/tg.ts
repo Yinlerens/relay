@@ -175,17 +175,26 @@ function applySafeMediaHeaders(
   }
 }
 
+interface FirstChunkHandoff {
+  firstChunk: Buffer;
+  handOffErrorListener: (target: (err: Error) => void) => Error | null;
+}
+
 async function waitForFirstChunk(
   stream: Readable,
   signal: AbortSignal
-): Promise<Buffer | null> {
+): Promise<FirstChunkHandoff | null> {
   if (signal.aborted) {
     stream.destroy();
     return null;
   }
 
-  return await new Promise<Buffer | null>((resolve, reject) => {
+  return await new Promise<FirstChunkHandoff | null>((resolve, reject) => {
     let settled = false;
+    let windowError: Error | null = null;
+    const onWindowError = (err: Error) => {
+      windowError = err;
+    };
 
     const cleanup = () => {
       stream.off("data", onData);
@@ -201,8 +210,18 @@ async function waitForFirstChunk(
       if (settled) return;
       settled = true;
       stream.pause();
+      // Attach handoff error listener BEFORE removing onError so an immediate nextTick
+      // destroy(err) before the caller's await resumes can never crash Node with unhandled 'error'.
+      stream.on("error", onWindowError);
       cleanup();
-      resolve(buf);
+      resolve({
+        firstChunk: buf,
+        handOffErrorListener: (target: (err: Error) => void) => {
+          stream.on("error", target);
+          stream.off("error", onWindowError);
+          return windowError;
+        },
+      });
     };
 
     const onEnd = () => {
@@ -503,7 +522,7 @@ export function registerTgRoutes(
 
     // Pure UUID temp filename avoids ENAMETOOLONG / unsafe chars; cleanup guaranteed before 413 and on errors
     const tmpPath = path.join(os.tmpdir(), `relay-tg-up-${crypto.randomUUID()}.tmp`);
-    const ws = fs.createWriteStream(tmpPath);
+    const ws = fs.createWriteStream(tmpPath, { mode: 0o600 });
     let cleaned = false;
     const cleanupTmp = async () => {
       if (cleaned) return;
@@ -741,23 +760,63 @@ export function registerTgRoutes(
       );
 
       // Wait for first non-empty output byte BEFORE committing 200 OK so startup errors return 502 cleanly
-      const firstChunk = await waitForFirstChunk(stream, abort.signal);
-      if (!firstChunk) {
+      const handoff = await waitForFirstChunk(stream, abort.signal);
+      if (!handoff) {
         req.raw.off("close", onClose);
         return reply.code(499).send();
       }
 
       const passThrough = new PassThrough();
-      passThrough.write(firstChunk);
-
       const onUpstreamError = (err: Error) => {
-        passThrough.destroy(err);
+        if (!passThrough.destroyed) {
+          passThrough.destroy(err);
+        }
       };
-      stream.on("error", onUpstreamError);
-      stream.pipe(passThrough);
+      const bufferedErr = handoff.handOffErrorListener(onUpstreamError);
+      if (bufferedErr) {
+        req.raw.off("close", onClose);
+        stream.off("error", onUpstreamError);
+        passThrough.destroy();
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+        const e = bufferedErr as Error & { statusCode?: number };
+        if (!e.statusCode) {
+          e.statusCode = 502;
+        }
+        throw e;
+      }
+
+      if (abort.signal.aborted) {
+        req.raw.off("close", onClose);
+        stream.off("error", onUpstreamError);
+        passThrough.destroy();
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+        return reply.code(499).send();
+      }
+
+      const onAbortPassThrough = () => {
+        if (!passThrough.destroyed) {
+          passThrough.destroy();
+        }
+        if (!stream.destroyed) {
+          stream.destroy();
+        }
+      };
+      abort.signal.addEventListener("abort", onAbortPassThrough, { once: true });
+
+      passThrough.write(handoff.firstChunk);
+      if (stream.readableEnded) {
+        passThrough.end();
+      } else {
+        stream.pipe(passThrough);
+      }
 
       passThrough.on("close", () => {
         req.raw.off("close", onClose);
+        abort.signal.removeEventListener("abort", onAbortPassThrough);
         stream.off("error", onUpstreamError);
         if (!stream.destroyed) {
           stream.destroy();

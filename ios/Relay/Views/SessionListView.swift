@@ -17,6 +17,7 @@ struct SessionListView: View {
     @Environment(AppStore.self) private var store
     @Environment(WuwaStore.self) private var wuwaStore
     @Environment(ZzzStore.self) private var zzzStore
+    @Environment(SilverStore.self) private var silverStore
     @Environment(TgStore.self) private var tgStore
     @Environment(ParkStore.self) private var parkStore
     @AppStorage(SettingsKey.selectedGame) private var selectedGame: GameModule = .wuwa
@@ -33,6 +34,7 @@ struct SessionListView: View {
     @State private var renameTarget: SessionSummary?
     @State private var renameText = ""
     @State private var showRename = false
+    @State private var pendingDeleteSwarm: SessionSummary? = nil
 
     private var hasAnyAgentNode: Bool {
         store.isPaired || store.isLocalNodeConfigured
@@ -96,7 +98,12 @@ struct SessionListView: View {
         switch store.homeSection {
         case .tavern: return TavernTheme.tint
         case .tg: return TgTheme.tint
-        case .games: return selectedGame == .zzz ? ZzzStyle.accent : nil
+        case .games:
+            switch selectedGame {
+            case .wuwa: return nil
+            case .zzz: return ZzzStyle.accent
+            case .silver: return SilverStyle.accent
+            }
         case .search: return ParkTheme.tint
         case .agent: return nil
         }
@@ -136,10 +143,13 @@ struct SessionListView: View {
                 Task { await tgStore.bootstrapIfNeeded() }
             } else if newSection == .games {
                 Task {
-                    if selectedGame == .wuwa {
+                    switch selectedGame {
+                    case .wuwa:
                         await wuwaStore.bootstrapIfNeeded()
-                    } else {
+                    case .zzz:
                         await zzzStore.bootstrapIfNeeded()
+                    case .silver:
+                        await silverStore.bootstrapIfNeeded()
                     }
                 }
             } else if newSection == .search {
@@ -198,6 +208,26 @@ struct SessionListView: View {
                     Task { await store.rename(target.id, to: title) }
                 }
             }
+        }
+        .confirmationDialog(
+            pendingDeleteSwarmTitle,
+            isPresented: Binding(
+                get: { pendingDeleteSwarm != nil },
+                set: { if !$0 { pendingDeleteSwarm = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("删除蜂群", role: .destructive) {
+                if let target = pendingDeleteSwarm {
+                    pendingDeleteSwarm = nil
+                    deleteSessionOrSwarm(target)
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingDeleteSwarm = nil
+            }
+        } message: {
+            Text("将终止该蜂群的所有总控与工人会话、清空留言板并移除临时 Git Worktree，此操作无法撤销。")
         }
     }
 
@@ -312,7 +342,10 @@ struct SessionListView: View {
                             }
                             .disabled(store.isReloadingTavern)
 
-                            if let publicURL = store.tavernStatus?.publicURL {
+                            if let publicURL = store.tavernStatus?.publicURL,
+                               let scheme = publicURL.scheme?.lowercased(),
+                               (scheme == "http" || scheme == "https"),
+                               let host = publicURL.host, !host.isEmpty {
                                 Link(destination: publicURL) {
                                     Label("在浏览器打开原版网页", systemImage: "safari")
                                 }
@@ -506,9 +539,9 @@ struct SessionListView: View {
         .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
         .listRowSeparatorTint(Palette.hairline)
         .alignmentGuide(.listRowSeparatorLeading) { _ in 58 }
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+        .swipeActions(edge: .trailing, allowsFullSwipe: !session.isSwarmCoordinator) {
             Button(role: .destructive) {
-                deleteSessionOrSwarm(session)
+                requestDelete(session)
             } label: {
                 Label("删除", systemImage: "trash")
             }
@@ -521,12 +554,14 @@ struct SessionListView: View {
             }
             .tint(Palette.warning)
 
-            Button {
-                beginRename(session)
-            } label: {
-                Label("重命名", systemImage: "pencil")
+            if !session.isSwarmCoordinator {
+                Button {
+                    beginRename(session)
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
+                .tint(store.style(for: session.agentId).glow)
             }
-            .tint(store.style(for: session.agentId).glow)
         }
         .contextMenu {
             Button {
@@ -534,10 +569,12 @@ struct SessionListView: View {
             } label: {
                 Label(session.pinned ? "取消置顶" : "置顶会话", systemImage: session.pinned ? "pin.slash" : "pin")
             }
-            Button {
-                beginRename(session)
-            } label: {
-                Label("重命名", systemImage: "pencil")
+            if !session.isSwarmCoordinator {
+                Button {
+                    beginRename(session)
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
             }
             Button {
                 UIPasteboard.general.string = session.cwd
@@ -547,7 +584,7 @@ struct SessionListView: View {
             }
             Divider()
             Button(role: .destructive) {
-                deleteSessionOrSwarm(session)
+                requestDelete(session)
             } label: {
                 Label(session.isSwarmCoordinator ? "删除蜂群" : "删除会话", systemImage: "trash")
             }
@@ -589,9 +626,10 @@ struct SessionListView: View {
             if store.homeSection == .agent {
                 if store.isLocalNodeConfigured {
                     let online = store.localSocketState == .connected
+                    let localAuthFailed = store.localSocketState == .authFailed
                     Button {
                         Haptics.tap(.soft)
-                        if online {
+                        if online || localAuthFailed {
                             showSettings = true
                         } else {
                             Task { await store.refreshLocalNode(silent: false) }
@@ -601,16 +639,16 @@ struct SessionListView: View {
                             Image(systemName: "desktopcomputer")
                                 .font(.system(size: 10.5, weight: .semibold))
                             Circle()
-                                .fill(online ? Palette.success : (store.localSocketState == .authFailed ? Palette.danger : Palette.textTertiary))
+                                .fill(online ? Palette.success : (localAuthFailed ? Palette.danger : Palette.textTertiary))
                                 .frame(width: 5.5, height: 5.5)
-                            Text(online ? "电脑在线" : (store.localSocketState == .authFailed ? "鉴权失效" : "电脑离线"))
+                            Text(online ? "电脑在线" : (localAuthFailed ? "鉴权失效" : "电脑离线"))
                         }
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(online ? Palette.textPrimary : Palette.textTertiary)
+                        .foregroundStyle(localAuthFailed ? Palette.danger : (online ? Palette.textPrimary : Palette.textTertiary))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(Capsule().fill(Palette.fieldFill))
-                        .overlay(Capsule().stroke(Palette.hairline, lineWidth: 0.5))
+                        .background(Capsule().fill(localAuthFailed ? Palette.danger.opacity(0.12) : Palette.fieldFill))
+                        .overlay(Capsule().stroke(localAuthFailed ? Palette.danger.opacity(0.35) : Palette.hairline, lineWidth: 0.5))
                     }
                     .buttonStyle(.pressable)
                     .accessibilityLabel("局域网电脑节点状态")
@@ -733,6 +771,22 @@ struct SessionListView: View {
             if let created = await store.createSession(agentId: agentId) {
                 openSession(created.id)
             }
+        }
+    }
+
+    private var pendingDeleteSwarmTitle: String {
+        guard let target = pendingDeleteSwarm else { return "删除蜂群？" }
+        let swarmTitle = store.swarm(forSessionId: target.id)?.title
+        let display = (swarmTitle?.isEmpty == false ? swarmTitle! : target.title)
+        return "删除蜂群「\(display)」？"
+    }
+
+    private func requestDelete(_ session: SessionSummary) {
+        if session.isSwarmCoordinator {
+            Haptics.tap(.medium)
+            pendingDeleteSwarm = session
+        } else {
+            deleteSessionOrSwarm(session)
         }
     }
 

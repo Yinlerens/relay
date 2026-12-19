@@ -77,7 +77,9 @@ struct ParkSiteWebSheet: View {
                 }
 
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    if let url = URL(string: currentURLString.isEmpty ? request.urlString : currentURLString) {
+                    if let url = URL(string: currentURLString.isEmpty ? request.urlString : currentURLString),
+                       let scheme = url.scheme?.lowercased(),
+                       scheme == "http" || scheme == "https" {
                         Link(destination: url) {
                             Image(systemName: "safari")
                         }
@@ -227,7 +229,7 @@ private struct ParkInteractiveWebViewRepresentable: UIViewRepresentable {
     }
 }
 
-// MARK: - Privacy, Plugin Hot-Update & 99-Site Manager Sheet
+// MARK: - Privacy, Plugin Hot-Update & 98-Site Manager Sheet
 
 struct ParkSiteManagerSheet: View {
     @Environment(\.dismiss) private var dismiss

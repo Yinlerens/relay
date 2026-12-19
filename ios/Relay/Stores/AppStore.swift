@@ -109,6 +109,7 @@ final class AppStore {
     @ObservationIgnored var routingTable = DualNodeRoutingTable()
     @ObservationIgnored var bannerTask: Task<Void, Never>? = nil
     @ObservationIgnored var tavernConversationMemory: [String: CachedTavernConversation] = [:]
+    @ObservationIgnored var tavernConversationMemoryOrder: [String] = []
     @ObservationIgnored var latestChatByChar: [Int: String] = [:]
     @ObservationIgnored var latestChatHydrated = false
     @ObservationIgnored var notifiedTavernErrorIds: Set<String> = []
@@ -310,6 +311,7 @@ final class AppStore {
     }
 
     func swarm(forSessionId sessionId: String) -> SwarmSummary? {
+        guard !isLocalSession(sessionId) else { return nil }
         if let direct = swarms.first(where: {
             $0.coordinatorSessionId == sessionId || $0.members.contains(where: { $0.sessionId == sessionId })
         }) {
@@ -400,6 +402,7 @@ final class AppStore {
             await refresh()
         } else if isLocalNodeConfigured {
             await hydrateLocalBootstrapCache()
+            await hydrateDraftsIfEmpty()
             if let localReq = localApi?.webSocketRequest(), localSocket.state == .idle {
                 localSocket.connect(localReq)
             }
@@ -451,14 +454,16 @@ final class AppStore {
     func clearLocalCache() async {
         TavernAssetCache.shared.clear()
         AttachmentImageCache.shared.clear()
-        AttachmentFileCache.shared.clear()
+        await AttachmentFileCache.shared.clearAndWait()
         TavernHTMLHeightCache.shared.clear()
         MermaidHeightCache.shared.clear()
         tavernConversationMemory.removeAll()
+        tavernConversationMemoryOrder.removeAll()
         latestChatByChar.removeAll()
         latestChatHydrated = false
         clearDraftsState()
         UserDefaults.standard.removeObject(forKey: "relay.localBootstrapCache")
+        URLCache.shared.removeAllCachedResponses()
         await RelayDiskCache.shared.clearAll()
         await SharedCacheCoordinator.shared.clearAllRegisteredCaches()
         Haptics.success()
@@ -578,8 +583,8 @@ final class AppStore {
         hasBootstrapped = true
         rebuildMergedAgentsAndSessions()
         let known = Set(sessions.map(\.id))
-        messages = messages.filter { known.contains($0.key) }
-        agentDrafts = agentDrafts.filter { known.contains($0.key) }
+        messages = messages.filter { known.contains($0.key) || isLocalSession($0.key) }
+        agentDrafts = agentDrafts.filter { known.contains($0.key) || isLocalSession($0.key) }
         let knownSwarms = Set(swarms.map(\.id))
         swarmBoardMessages = swarmBoardMessages.filter { knownSwarms.contains($0.key) }
         let snapshot = CachedBootstrap(
@@ -610,12 +615,24 @@ final class AppStore {
 
         do {
             let boot = try await candidate.bootstrap(timeout: 6)
+            let oldLocalKey = localServerKey
+            let oldLocalRoutes = routingTable.localSessionRouteIds
+            let newLocalKey = RelayDiskCache.serverKey(for: url.absoluteString)
             localSocket.disconnect()
             try KeychainStore.save(url.absoluteString, for: .localServerURL)
             try KeychainStore.save(cleanToken, for: .localBearerToken)
+            if !oldLocalKey.isEmpty && oldLocalKey != newLocalKey {
+                for sid in oldLocalRoutes {
+                    messages[sid] = nil
+                    agentDrafts.removeValue(forKey: sid)
+                    if activeSessionId == sid { activeSessionId = nil }
+                }
+                Task { await RelayDiskCache.shared.clearLocalNodeCache(serverKey: oldLocalKey) }
+            }
             localServerURLString = url.absoluteString
             localToken = cleanToken
             applyLocal(boot)
+            await hydrateLocalDraftsIfMissing()
             if let request = candidate.webSocketRequest() {
                 localSocket.connect(request)
             }
@@ -643,7 +660,8 @@ final class AppStore {
             localNodeError = nil
             for sid in removedRouteIds {
                 messages[sid] = nil
-                removeAgentDraft(for: sid)
+                agentDrafts.removeValue(forKey: sid)
+                if activeSessionId == sid { activeSessionId = nil }
             }
             rebuildMergedAgentsAndSessions()
         }
@@ -695,18 +713,27 @@ final class AppStore {
             serverURLString = url.absoluteString
             token = cleanToken
             await RelayDiskCache.shared.setServerURL(url.absoluteString)
-            messages = [:]
+            messages = messages.filter { isLocalSession($0.key) }
             swarmBoardMessages = [:]
+            if let active = activeSessionId, !isLocalSession(active) {
+                activeSessionId = nil
+            }
             pendingOpenSessionId = nil
-            clearDraftsState()
+            quotas = nil
+            quotaError = nil
+            clearPrimaryDraftsState()
             AttachmentImageCache.shared.clear()
             AttachmentFileCache.shared.clear()
             TavernHTMLHeightCache.shared.clear()
+            MermaidHeightCache.shared.clear()
             resetTavernState()
+            tgStore?.resetState()
             apply(boot)
             withAnimation(.spring(response: 0.5, dampingFraction: 0.85)) {
                 isPaired = true
             }
+            await hydrateDraftsIfEmpty()
+            TavernHTMLHeightCache.shared.hydrateIfNeeded()
             if let request = candidate.webSocketRequest() {
                 socket.connect(request)
             }
@@ -724,7 +751,6 @@ final class AppStore {
 
     func signOut() {
         socket.disconnect()
-        localSocket.disconnect()
         cancelAllBackgroundWork()
         KeychainStore.delete(.serverURL)
         KeychainStore.delete(.bearerToken)
@@ -734,20 +760,27 @@ final class AppStore {
             primaryAgents = []
             swarms = []
             rebuildMergedAgentsAndSessions()
-            messages = [:]
+            // Preserve active local PC node sessions, messages, drafts, and socket connection.
+            messages = messages.filter { isLocalSession($0.key) }
             swarmBoardMessages = [:]
             hasBootstrapped = false
-            activeSessionId = nil
-            pendingOpenSessionId = nil
+            if let active = activeSessionId, !isLocalSession(active) {
+                activeSessionId = nil
+            }
+            if let pending = pendingOpenSessionId, !isLocalSession(pending) {
+                pendingOpenSessionId = nil
+            }
             creatingSwarm = false
             loadingSwarms = []
             quotas = nil
             quotaError = nil
-            clearDraftsState()
+            clearPrimaryDraftsState()
             AttachmentImageCache.shared.clear()
             AttachmentFileCache.shared.clear()
             TavernHTMLHeightCache.shared.clear()
+            MermaidHeightCache.shared.clear()
             resetTavernState()
+            tgStore?.resetState()
         }
         serverURLString = ""
         token = ""

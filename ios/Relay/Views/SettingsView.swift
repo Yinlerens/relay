@@ -6,6 +6,7 @@ struct SettingsView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
     @AppStorage(SettingsKey.appearance) private var appearance: AppearanceMode = .system
     @AppStorage(SettingsKey.haptics) private var hapticsEnabled = true
     @AppStorage(SettingsKey.errorNotifications) private var errorNotificationsEnabled = true
@@ -15,6 +16,7 @@ struct SettingsView: View {
     @State private var localUrlDraft = ""
     @State private var localTokenDraft = ""
     @State private var revealLocalToken = false
+    @State private var refreshingLocalNode = false
     @State private var confirmRemoveLocal = false
     @State private var confirmSignOut = false
     @State private var showConnectServer = false
@@ -53,8 +55,39 @@ struct SettingsView: View {
                             }
                         }
                         .padding(.vertical, 4)
-                        LabeledContent("Agents", value: "\(store.agents.count)")
-                        LabeledContent("会话", value: "\(store.sessions.count)")
+                        LabeledContent("Agents", value: "\(store.primaryAgents.count)")
+                        LabeledContent("会话", value: "\(store.primarySessions.count)")
+
+                        let authFailed = store.socketState == .authFailed
+                        Button {
+                            Haptics.tap()
+                            showConnectServer = true
+                        } label: {
+                            HStack(spacing: 10) {
+                                Label(
+                                    "更新令牌 / 切换服务端",
+                                    systemImage: authFailed ? "exclamationmark.triangle.fill" : "key.horizontal"
+                                )
+                                .foregroundStyle(authFailed ? Palette.danger : Palette.textPrimary)
+                                .fontWeight(authFailed ? .semibold : .regular)
+                                Spacer()
+                                if authFailed {
+                                    Text("鉴权失效")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(Palette.danger)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                        .background(Capsule().fill(Palette.danger.opacity(0.14)))
+                                }
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(authFailed ? Palette.danger : Palette.textTertiary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(authFailed ? Palette.danger.opacity(0.10) : nil)
+
                         Button {
                             Haptics.tap()
                             showQuota = true
@@ -186,11 +219,24 @@ struct SettingsView: View {
 
                     if store.isLocalNodeConfigured {
                         Button {
+                            guard !refreshingLocalNode && !store.isConnectingLocalNode else { return }
                             Haptics.tap()
-                            Task { await store.refreshLocalNode(silent: false) }
+                            refreshingLocalNode = true
+                            Task {
+                                await store.refreshLocalNode(silent: false)
+                                refreshingLocalNode = false
+                            }
                         } label: {
-                            Label("重新探测电脑节点", systemImage: "arrow.clockwise")
+                            HStack(spacing: 8) {
+                                if refreshingLocalNode {
+                                    ProgressView().controlSize(.small)
+                                    Text("正在探测电脑节点…")
+                                } else {
+                                    Label("重新探测电脑节点", systemImage: "arrow.clockwise")
+                                }
+                            }
                         }
+                        .disabled(refreshingLocalNode || store.isConnectingLocalNode)
 
                         Button(role: .destructive) {
                             confirmRemoveLocal = true
@@ -398,9 +444,15 @@ struct SettingsView: View {
             }
             .confirmationDialog("移除局域网电脑节点？", isPresented: $confirmRemoveLocal, titleVisibility: .visible) {
                 Button("移除节点", role: .destructive) {
+                    Haptics.tap(.medium)
                     store.disconnectLocalNode()
                     localUrlDraft = ""
                     localTokenDraft = ""
+                    Task {
+                        try? await Task.sleep(for: .milliseconds(250))
+                        cacheStats = await store.computeTotalCacheStats()
+                        Haptics.success()
+                    }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
@@ -410,6 +462,24 @@ struct SettingsView: View {
                 barkDraft = store.barkUrl
                 localUrlDraft = store.localServerURLString
                 localTokenDraft = store.localToken
+            }
+            .onChange(of: store.barkUrl) { oldValue, newValue in
+                if barkDraft == oldValue || barkDraft.isEmpty {
+                    barkDraft = newValue
+                }
+            }
+            .onChange(of: store.localServerURLString) { oldValue, newValue in
+                if localUrlDraft == oldValue || localUrlDraft.isEmpty || newValue.isEmpty {
+                    localUrlDraft = newValue
+                    localTokenDraft = store.localToken
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    Task {
+                        notificationAuthStatus = await NotificationManager.shared.authorizationStatus()
+                    }
+                }
             }
             .task {
                 cacheStats = await store.computeTotalCacheStats()
@@ -422,6 +492,7 @@ struct SettingsView: View {
                 ConnectServerSheet()
             }
         }
+        .relayBannerOverlay()
         .presentationDragIndicator(.visible)
     }
 

@@ -132,11 +132,38 @@ const DEFAULT_REMUX_PROBE_SIZE_BYTES = 1_048_576; // 1 MB (reduces FFmpeg defaul
 const DEFAULT_REMUX_ANALYZE_DURATION_US = 1_200_000; // 1.2s (reduces FFmpeg default 5s analyze latency)
 const DEFAULT_REMUX_RECONNECT_DELAY_MAX_SEC = 2;
 
+const ALLOWED_REMUX_DEMUXERS = new Set([
+  "matroska",
+  "avi",
+  "mpegts",
+  "flv",
+  "asf",
+  "mov",
+]);
+
+function isLoopbackHttpUrl(rawUrl: string): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:") return false;
+  if (parsed.username || parsed.password) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (host === "localhost" || host === "::1" || host === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  return /^127(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(host);
+}
+
 export interface LiveRemuxParams {
   inputUrl: string;
   /** Short-lived scoped HMAC token bound to `tg:raw:${chatId}:${msgId}` (never the raw global secret). */
   internalToken: string;
   startSeconds: number;
+  /** Explicit validated FFmpeg input demuxer name (e.g. "matroska", "avi", "mpegts", "flv", "asf", "mov"). */
+  inputFormat?: string;
   isHevc?: boolean;
   signal?: AbortSignal;
   /** Optional overrides for tests or custom tuning. */
@@ -160,6 +187,19 @@ export function spawnLiveFmp4Remux(params: LiveRemuxParams): Readable {
   // Check abort BEFORE consuming a concurrency slot or spawning a child process
   if (params.signal?.aborted) {
     throw new DOMException("Aborted", "AbortError");
+  }
+
+  if (!isLoopbackHttpUrl(params.inputUrl)) {
+    throw makeStatusError(400, "Remux inputUrl must be a loopback http:// URL");
+  }
+  if (typeof params.internalToken !== "string" || /[\r\n\0]/.test(params.internalToken)) {
+    throw makeStatusError(400, "Invalid internalToken for remux");
+  }
+  if (
+    params.inputFormat !== undefined &&
+    !ALLOWED_REMUX_DEMUXERS.has(params.inputFormat)
+  ) {
+    throw makeStatusError(415, `Disallowed remux input format: ${params.inputFormat}`);
   }
 
   const bin = params.ffmpegBin ?? resolveFfmpegPath();
@@ -206,6 +246,8 @@ export function spawnLiveFmp4Remux(params: LiveRemuxParams): Readable {
           "-hide_banner",
           "-loglevel",
           "error",
+          "-protocol_whitelist",
+          "http,tcp",
           "-fflags",
           "+genpts+discardcorrupt",
           "-probesize",
@@ -213,6 +255,10 @@ export function spawnLiveFmp4Remux(params: LiveRemuxParams): Readable {
           "-analyzeduration",
           String(analyzeDurationUs),
         ];
+
+        if (params.inputFormat) {
+          list.push("-f", params.inputFormat);
+        }
 
         if (Number.isFinite(params.startSeconds) && params.startSeconds > 0.05) {
           list.push("-ss", params.startSeconds.toFixed(3));
@@ -397,9 +443,10 @@ export function spawnLiveFmp4Remux(params: LiveRemuxParams): Readable {
     }
     if (!childExited) {
       killChild(true);
+    } else {
+      activeChildren.delete(child);
+      releaseSlot();
     }
-    activeChildren.delete(child);
-    releaseSlot();
   });
 
   child.on("exit", (code, sig) => {
@@ -445,6 +492,7 @@ export interface ConvertWebmOptions {
   customArgs?: (inPath: string, outPath: string) => string[];
   maxConcurrent?: number;
   queueWaitMs?: number;
+  tmpDir?: string;
 }
 
 async function acquireWebmSlot(
@@ -532,10 +580,14 @@ export async function convertSmallWebmToMp4(
   if (!acquired) return null;
 
   const id = crypto.randomUUID();
-  const inPath = path.join(os.tmpdir(), `relay-tg-${id}.webm`);
-  const outPath = path.join(os.tmpdir(), `relay-tg-${id}.mp4`);
+  const baseTmpDir = options?.tmpDir || os.tmpdir();
+  const inPath = path.join(baseTmpDir, `relay-tg-${id}.webm`);
+  const outPath = path.join(baseTmpDir, `relay-tg-${id}.mp4`);
   try {
-    await fs.promises.writeFile(inPath, webmBytes);
+    if (options?.tmpDir) {
+      await fs.promises.mkdir(baseTmpDir, { recursive: true, mode: 0o700 });
+    }
+    await fs.promises.writeFile(inPath, webmBytes, { mode: 0o600 });
     if (options?.signal?.aborted) return null;
 
     const args = options?.customArgs

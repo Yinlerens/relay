@@ -213,6 +213,7 @@ describe("zzz sync routes and deduplication", () => {
       }),
     });
     assert.equal(resHist.status, 200);
+    assert.equal(((await resHist.json()) as { total: number }).total, 1);
 
     // Omitted histories uses fast count filtered by optional top-level gameRoleId
     const countOnly = await fetch(`${baseUrl}/api/zzz/sync`, {

@@ -7,6 +7,7 @@ struct NewSessionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedAgent: String?
     @State private var workspaces: [String] = []
+    @State private var isLoadingWorkspaces = false
     @State private var selectedCwd = ""
     @State private var customCwd = ""
     @State private var creating = false
@@ -50,14 +51,38 @@ struct NewSessionSheet: View {
                                 }
                             }
                             if workspaces.isEmpty {
-                                HStack {
-                                    ProgressView().controlSize(.small)
-                                    Text("正在读取工作区…")
-                                        .font(.system(size: 13.5))
-                                        .foregroundStyle(Palette.textSecondary)
+                                if isLoadingWorkspaces {
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.small)
+                                        Text("正在读取工作区…")
+                                            .font(.system(size: 13.5))
+                                            .foregroundStyle(Palette.textSecondary)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 18)
+                                } else {
+                                    VStack(spacing: 10) {
+                                        Text("暂无可用工作区，可在下方输入自定义路径")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(Palette.textSecondary)
+                                            .multilineTextAlignment(.center)
+                                        Button {
+                                            Haptics.tap(.soft)
+                                            Task { await reloadWorkspaces(for: selectedAgent) }
+                                        } label: {
+                                            Label("重新读取", systemImage: "arrow.clockwise")
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundStyle(tint)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 6)
+                                                .background(Capsule().fill(tint.opacity(0.12)))
+                                        }
+                                        .buttonStyle(.pressable)
+                                    }
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 16)
+                                    .padding(.horizontal, 12)
                                 }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 18)
                             }
                         }
                         .cardSurface(radius: 20)
@@ -92,15 +117,17 @@ struct NewSessionSheet: View {
                 }
             }
         }
+        .relayBannerOverlay()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .task {
-            let initialAgent = selectedAgent ?? store.agents.first?.id
-            if selectedAgent == nil { selectedAgent = initialAgent }
-            await reloadWorkspaces(for: initialAgent)
+            if selectedAgent == nil {
+                selectedAgent = store.agents.first?.id
+            }
         }
-        .onChange(of: selectedAgent) { _, nextAgent in
-            Task { await reloadWorkspaces(for: nextAgent) }
+        .task(id: selectedAgent) {
+            guard let agentId = selectedAgent else { return }
+            await reloadWorkspaces(for: agentId)
         }
     }
 
@@ -109,12 +136,15 @@ struct NewSessionSheet: View {
         selectedCwd = defCwd
         customCwd = ""
         workspaces = []
+        isLoadingWorkspaces = true
         let list = await store.fetchWorkspaces(forAgent: agentId)
+        guard !Task.isCancelled && selectedAgent == agentId else { return }
         withAnimation(.easeOut(duration: 0.25)) {
             workspaces = list.isEmpty ? [defCwd].filter { !$0.isEmpty } : list
             if selectedCwd.isEmpty, let first = workspaces.first {
                 selectedCwd = first
             }
+            isLoadingWorkspaces = false
         }
     }
 

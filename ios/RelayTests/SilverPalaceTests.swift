@@ -41,6 +41,10 @@ final class SilverPalaceTests: XCTestCase {
             SilverStyle.normalizeAssetURL("/Game/UI/Common/Atlas/Icon/Test"),
             "https://api.everness.info/sp/UI/Common/Atlas/Icon/Test.webp"
         )
+        XCTAssertEqual(
+            SilverStyle.cleanRichText("生命值 < 50% 时获得<color=#FFF>增伤</color><br/>防御 > 100"),
+            "生命值 < 50% 时获得增伤\n防御 > 100"
+        )
     }
 
     // MARK: - Gacha Redirect Extraction, Host Allowlist & Session Parsing
@@ -48,6 +52,7 @@ final class SilverPalaceTests: XCTestCase {
     func testGachaRedirectExtractionAndHostAllowlist() throws {
         XCTAssertTrue(SilverGachaAPI.isAllowedHost("pd-release-cn-gacha.happyelement.com.cn"))
         XCTAssertTrue(SilverGachaAPI.isAllowedHost("gacha.elementagames.com"))
+        XCTAssertTrue(SilverGachaAPI.isAllowedHost("gacha.silverpalacegame.com"))
         XCTAssertFalse(SilverGachaAPI.isAllowedHost("pd-release-cn-gacha.happyelement.com.cn.evil.com"))
         XCTAssertFalse(SilverGachaAPI.isAllowedHost("127.0.0.1"))
 
@@ -197,11 +202,11 @@ final class SilverPalaceTests: XCTestCase {
             occurrence: 1,
             importedAt: "2026-12-18T00:00:00Z"
         )
-        let merged = await storage.mergePulls([pull, pull])
+        let merged = try await storage.mergePulls([pull, pull])
         XCTAssertEqual(merged.added, 1)
         XCTAssertEqual(merged.all.count, 1)
 
-        await storage.saveOwnership(SilverOwnershipState(manualCharacterIds: ["1505"], manualMotiveIds: []))
+        try await storage.saveOwnership(SilverOwnershipState(manualCharacterIds: ["1505"], manualMotiveIds: []))
         let backupData = try await storage.exportBackupData()
 
         let tmpDir2 = FileManager.default.temporaryDirectory
@@ -315,7 +320,89 @@ final class SilverPalaceTests: XCTestCase {
         XCTAssertEqual(detail.summary.identityName, "亡命者")
         XCTAssertEqual(detail.abilities.count, 1)
         XCTAssertEqual(detail.abilities[0].nodes.first?.formattedValue, "+1.6%")
+        XCTAssertEqual(detail.abilities[0].materials.count, 1)
+        XCTAssertEqual(detail.abilities[0].materials[0].level, "通用")
+        XCTAssertEqual(detail.abilities[0].materials[0].items.first?.name, "材料")
         XCTAssertEqual(detail.bio?.impressions, "洞悉真相的侦探 · 拯救我的“王子” · 改写结局之人")
         XCTAssertEqual(detail.preferrableGifts.first?.name, "永生花束")
+    }
+
+    func testGachaDecodeListPageHandlesPhpEmptyArrayErrorAndAmpersandURL() throws {
+        // PHP error envelopes frequently serialize `"data": []` instead of null/object,
+        // and may emit `"code"` as either an Int or a numeric String.
+        let intCodeErr = #"{"code": 1001, "desc": "invalid_ticket", "data": []}"#
+        XCTAssertThrowsError(try SilverGachaAPI.decodeListPage(from: Data(intCodeErr.utf8))) { error in
+            XCTAssertEqual(
+                error as? SilverGachaAPIError,
+                .upstreamError("登录票据已失效，请在游戏内重新打开破幕记录。")
+            )
+        }
+
+        let stringCodeErr = #"{"code": "1002", "desc": "gacha_login_expired", "data": []}"#
+        XCTAssertThrowsError(try SilverGachaAPI.decodeListPage(from: Data(stringCodeErr.utf8))) { error in
+            XCTAssertEqual(
+                error as? SilverGachaAPIError,
+                .upstreamError("登录已过期，请在游戏内重新打开破幕记录。")
+            )
+        }
+
+        // Redirect URLs pasted from HTML/chats may carry `&amp;` entities.
+        let escapedURL = "https://pd-release-cn-gacha.happyelement.com.cn/gacha/redirect?inapp=1&amp;pool_id=2001&amp;role_id=9001&amp;ticket=tk1&amp;timestamp=1797435994&amp;sign=sg1"
+        let parsed = try XCTUnwrap(SilverGachaAPI.parseRedirectURL(escapedURL))
+        XCTAssertEqual(parsed.poolId, 2001)
+        XCTAssertEqual(parsed.roleId, "9001")
+        XCTAssertEqual(parsed.timestamp, 1797435994)
+
+        // Non-443 port or userinfo must be rejected by endpoint allowlist.
+        XCTAssertNil(SilverGachaAPI.parseRedirectURL(
+            "https://pd-release-cn-gacha.happyelement.com.cn:8443/gacha/redirect?pool_id=2001&role_id=9001&ticket=t&sign=s"
+        ))
+        XCTAssertNil(SilverGachaAPI.parseRedirectURL(
+            "https://user:pass@pd-release-cn-gacha.happyelement.com.cn/gacha/redirect?pool_id=2001&role_id=9001&ticket=t&sign=s"
+        ))
+    }
+
+    func testStorageCorruptPullsQuarantinedWithoutOverwrite() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("relay-silver-corrupt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        let pullsFile = tmpDir.appendingPathComponent("pulls.json")
+        let corruptPayload = "{broken-silver-pulls"
+        try Data(corruptPayload.utf8).write(to: pullsFile)
+
+        let storage = SilverStorage(directory: tmpDir)
+        let incoming = SilverPullRecord(
+            id: "r1:2001:2026-12-16 20:00:00:灰姑娘:1",
+            roleId: "r1",
+            poolId: 2001,
+            poolTypeName: "限时剧目",
+            itemTypeName: "角色",
+            itemName: "灰姑娘",
+            level: 4,
+            pulledAt: "2026-12-16 20:00:00",
+            seq: 1,
+            occurrence: 1,
+            importedAt: "2026-12-18T00:00:00Z"
+        )
+
+        do {
+            _ = try await storage.mergePulls([incoming])
+            XCTFail("Expected mergePulls to throw SilverStorageError.corruptedFile")
+        } catch let err as SilverStorageError {
+            guard case .corruptedFile(let fileName, let backupName) = err else {
+                XCTFail("Unexpected SilverStorageError: \(err)")
+                return
+            }
+            XCTAssertEqual(fileName, "pulls.json")
+            XCTAssertTrue(backupName.hasPrefix("pulls.json.corrupt."))
+            XCTAssertTrue(backupName.hasSuffix(".bak"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: pullsFile.path))
+
+            let backupURL = tmpDir.appendingPathComponent(backupName)
+            let backupText = try String(contentsOf: backupURL, encoding: .utf8)
+            XCTAssertEqual(backupText, corruptPayload)
+        }
     }
 }

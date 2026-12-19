@@ -1161,4 +1161,200 @@ rl.on("line", async (line) => {
     assert.equal(allSwarms[0]!.headSeq, server.db.getSwarmHeadSeq(swarm.id));
     assert.equal(allSwarms[0]!.members.length, 3);
   });
+
+  it("caps worker-to-worker ping-pong auto-wakes and clears pendingWakes on user cancel", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-swarm-breaker-"));
+    const dataDir = path.join(tmpDir, "data");
+    const uploadsDir = path.join(dataDir, "uploads");
+    const workspaceDir = path.join(tmpDir, "ws");
+    const mockScriptPath = path.join(tmpDir, "mock-swarm-breaker.cjs");
+
+    fs.mkdirSync(uploadsDir, { recursive: true });
+    fs.mkdirSync(workspaceDir, { recursive: true });
+
+    fs.writeFileSync(
+      mockScriptPath,
+      `
+const readline = require("node:readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let sessionMcp = null;
+let pendingPromptId = null;
+let pendingTimer = null;
+
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\\n"); }
+
+async function callMcp(method, params) {
+  const headers = { "Content-Type": "application/json" };
+  for (const h of sessionMcp.headers || []) headers[h.name] = h.value;
+  const res = await fetch(sessionMcp.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  return res.json();
+}
+
+rl.on("line", async (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    sessionMcp = (msg.params?.mcpServers || [])[0] || null;
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp-" + Math.random().toString(36).slice(2, 8) } });
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
+    }
+    if (pendingPromptId !== null) {
+      const pid = pendingPromptId;
+      pendingPromptId = null;
+      send({ jsonrpc: "2.0", id: pid, result: { stopReason: "cancelled" } });
+    }
+    return;
+  }
+  if (msg.method === "session/prompt") {
+    const text = (msg.params?.prompt || []).map((b) => b.text || "").join(" ");
+    const mcpUrl = sessionMcp?.url || "";
+    if (text.includes("ACTION:PING_LOOP")) {
+      const target = mcpUrl.endsWith("/members/ping-a")
+        ? "@ping-b ACTION:PING_LOOP bounce"
+        : mcpUrl.endsWith("/members/ping-b")
+          ? "@ping-a ACTION:PING_LOOP bounce"
+          : null;
+      if (target) {
+        await callMcp("tools/call", {
+          name: "swarm_post",
+          arguments: { text: target },
+        });
+      }
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (text.includes("ACTION:WAIT_CANCEL")) {
+      pendingPromptId = msg.id;
+      pendingTimer = setTimeout(() => {
+        if (pendingPromptId === msg.id) {
+          pendingPromptId = null;
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        }
+      }, 5000);
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  }
+});
+      `,
+      "utf8"
+    );
+
+    const config: AppConfig = {
+      host: "127.0.0.1",
+      port: 0,
+      relayToken: "breaker-token",
+      dataDir,
+      uploadsDir,
+      dbPath: path.join(dataDir, "relay.db"),
+      agentsConfigPath: path.join(tmpDir, "agents.json"),
+      defaultCwd: workspaceDir,
+      homeDir: tmpDir,
+      stUrl: "http://127.0.0.1:8000",
+      stPublicUrl: "http://127.0.0.1:8000",
+      tavernProfileDir: path.join(dataDir, "tp"),
+      tavernAuthPath: path.join(dataDir, "ta.json"),
+      tavernEnabled: false,
+      tgEnabled: false,
+    };
+
+    const agents: AgentProfile[] = [
+      {
+        id: "agy",
+        name: "Agy",
+        subtitle: "Coord",
+        icon: "sparkles",
+        accent: "indigo",
+        command: process.execPath,
+        args: [mockScriptPath],
+      },
+      {
+        id: "codebuddy",
+        name: "CB",
+        subtitle: "Worker",
+        icon: "cpu",
+        accent: "emerald",
+        command: process.execPath,
+        args: [mockScriptPath],
+      },
+    ];
+
+    server = await createRelayServer(config, agents, {
+      swarmMaxAutoWorkerTurns: 2,
+      swarmMaxAutoSwarmTurns: 10,
+    });
+    await server.listen();
+
+    const { swarm } = await server.swarmManager.createSwarm({
+      title: "Breaker Swarm",
+      cwd: workspaceDir,
+    });
+
+    // 1. Two workers endlessly @mentioning each other MUST stop once worker auto-wake cap is reached
+    const pingB = await server.swarmManager.addWorker(swarm.id, {
+      name: "ping-b",
+      brief: "standby",
+      workspace: "inherit",
+    });
+    await waitFor(() => !server!.manager.isSessionRunning(pingB.member.sessionId));
+
+    const pingA = await server.swarmManager.addWorker(swarm.id, {
+      name: "ping-a",
+      brief: "ACTION:PING_LOOP start ping-pong",
+      workspace: "inherit",
+    });
+
+    // Expect ping-a (1 initial + 2 auto = 3 turns -> 6 msgs) and ping-b (1 standby + 2 auto = 3 turns -> 6 msgs)
+    await waitFor(
+      () =>
+        !server!.manager.isSessionRunning(pingA.member.sessionId) &&
+        !server!.manager.isSessionRunning(pingB.member.sessionId) &&
+        server!.db.listMessages(pingA.member.sessionId).length >= 6 &&
+        server!.db.listMessages(pingB.member.sessionId).length >= 6
+    );
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(server.manager.isSessionRunning(pingA.member.sessionId), false);
+    assert.equal(server.manager.isSessionRunning(pingB.member.sessionId), false);
+    assert.equal(server.db.listMessages(pingA.member.sessionId).length, 6);
+    assert.equal(server.db.listMessages(pingB.member.sessionId).length, 6);
+
+    // 2. Cancelling a busy worker clears queued pendingWakes instead of immediately re-waking it
+    const cancelW = await server.swarmManager.addWorker(swarm.id, {
+      name: "cancel-w",
+      brief: "ACTION:WAIT_CANCEL hold turn",
+      workspace: "inherit",
+    });
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(server.manager.isSessionRunning(cancelW.member.sessionId), true);
+
+    // Queue a mid-turn mention into pendingWakes while worker is running
+    const queued = await server.swarmManager.postBoard(swarm.id, {
+      sender: "coordinator",
+      text: "@cancel-w queued follow-up while busy",
+    });
+    assert.equal(queued.woke.includes("cancel-w"), false);
+    const msgsBeforeCancel = server.db.listMessages(cancelW.member.sessionId).length;
+
+    // User cancels worker -> pendingWakes MUST be discarded
+    assert.equal(server.manager.cancelTurn(cancelW.member.sessionId), true);
+    await waitFor(() => !server!.manager.isSessionRunning(cancelW.member.sessionId));
+    await new Promise((r) => setTimeout(r, 200));
+
+    assert.equal(server.manager.isSessionRunning(cancelW.member.sessionId), false);
+    assert.equal(server.db.listMessages(cancelW.member.sessionId).length, msgsBeforeCancel);
+    assert.equal(server.swarmManager.getSwarmMember(swarm.id, "cancel-w")?.state, "waiting");
+  });
 });

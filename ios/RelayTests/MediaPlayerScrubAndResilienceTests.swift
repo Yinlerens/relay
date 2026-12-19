@@ -777,6 +777,52 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         XCTAssertNil(weakParkOwner, "ParkAVPlayerCoordinator.stop() must clear callback closures to break retain cycles")
     }
 
+    @MainActor
+    func testScrubThumbnailCancelPendingGenerationPreservesWarmLRU() async throws {
+        let tmpMP4 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RelayScrubPreserveLRU-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: tmpMP4) }
+        try await synthesizeTestMP4(at: tmpMP4, durationSeconds: 4.0, fps: 4)
+
+        let asset = AVURLAsset(url: tmpMP4)
+        let provider = RelayVideoThumbnailProvider(debounceDuration: .zero)
+        provider.configure(asset: asset, enableFramePreview: true, fallbackPoster: nil)
+        provider.requestThumbnail(at: 1.0, duration: 4.0)
+        await provider.waitForPendingTask()
+        XCTAssertNotNil(provider.currentThumbnail)
+        XCTAssertEqual(provider.cachedBucketCount, 1)
+
+        // Ending a scrub cancels pending work WITHOUT discarding cached thumbnails
+        provider.cancelPendingGeneration()
+        XCTAssertNotNil(provider.currentThumbnail)
+        XCTAssertEqual(provider.cachedBucketCount, 1)
+        provider.requestThumbnail(at: 1.0, duration: 4.0)
+        XCTAssertFalse(provider.isGenerating, "Second scrub at same bucket must hit warm LRU immediately")
+
+        // Full teardown clears everything
+        provider.invalidate()
+        XCTAssertNil(provider.currentThumbnail)
+        XCTAssertEqual(provider.cachedBucketCount, 0)
+    }
+
+    @MainActor
+    func testRelayOrientationLockLeasePreventsOverlappingPlayerReset() {
+        RelayOrientationLock.resetAllLeasesForTesting()
+        XCTAssertFalse(RelayOrientationLock.allowLandscape)
+
+        let leaseA = RelayOrientationLock.unlockForPlayer()
+        let leaseB = RelayOrientationLock.unlockForPlayer()
+        XCTAssertTrue(RelayOrientationLock.allowLandscape)
+
+        // Old player disappears after new player appeared: landscape must remain unlocked
+        RelayOrientationLock.restorePortrait(leaseId: leaseA)
+        XCTAssertTrue(RelayOrientationLock.allowLandscape)
+
+        // Final player disappears: restores portrait
+        RelayOrientationLock.restorePortrait(leaseId: leaseB)
+        XCTAssertFalse(RelayOrientationLock.allowLandscape)
+    }
+
     // MARK: - Helpers
 
     @MainActor

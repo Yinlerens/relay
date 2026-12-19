@@ -203,24 +203,34 @@ final class TavernStateMergerTests: XCTestCase {
         store.upsertSession(primarySess, isLocal: false)
         store.upsertSession(localSess, isLocal: true)
 
-        XCTAssertEqual(store.agents.map(\.id), ["agy", "local-pc"])
-        XCTAssertEqual(store.sessions.map(\.id), ["l-1", "p-1"])
-        XCTAssertTrue(store.isLocalAgent("local-pc"))
+        XCTAssertEqual(store.agents.map(\.id), ["agy", "local::local-pc"])
+        XCTAssertEqual(store.sessions.map(\.id), ["local::l-1", "p-1"])
+        XCTAssertTrue(store.isLocalAgent("local::local-pc"))
         XCTAssertFalse(store.isLocalAgent("agy"))
-        XCTAssertTrue(store.isLocalSession("l-1"))
+        XCTAssertTrue(store.isLocalSession("local::l-1"))
         XCTAssertFalse(store.isLocalSession("p-1"))
 
-        // Local WebSocket session_created routes to localSessions cleanly
+        store.messages["local::l-1"] = [
+            Message(id: "lm-1", sessionId: "local::l-1", role: .user, content: "keep local history")
+        ]
+        store.messages["p-1"] = [
+            Message(id: "pm-1", sessionId: "p-1", role: .user, content: "primary history")
+        ]
+
+        // Local WebSocket session_created routes to localSessions cleanly with fixed `local::` prefix
         let wsCreated = """
         {"type":"session_created","sessionId":"l-2","payload":{"session":{"id":"l-2","agentId":"local-pc","title":"New PC Chat","cwd":"C:\\\\Users\\\\dev\\\\Desktop","updatedAt":300}}}
         """
         store.handleSocketData(Data(wsCreated.utf8), isLocal: true)
-        XCTAssertTrue(store.isLocalSession("l-2"))
-        XCTAssertEqual(store.sessions.first?.id, "l-2")
+        XCTAssertTrue(store.isLocalSession("local::l-2"))
+        XCTAssertEqual(store.sessions.first?.id, "local::l-2")
+        XCTAssertNotNil(store.messages["local::l-2"])
 
-        // Disconnecting primary does not strip local node data
+        // Disconnecting primary preserves local sessions and local messages while clearing primary state
         store.signOut()
-        XCTAssertTrue(store.isLocalSession("l-1"))
+        XCTAssertTrue(store.isLocalSession("local::l-1"))
+        XCTAssertEqual(store.messages["local::l-1"]?.first?.content, "keep local history")
+        XCTAssertNil(store.messages["p-1"])
     }
 
     @MainActor

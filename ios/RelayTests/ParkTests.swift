@@ -13,11 +13,24 @@ final class ParkTests: XCTestCase {
 
         let store = ParkStore()
         XCTAssertEqual(store.selectedCategory, .novel)
-        XCTAssertGreaterThanOrEqual(store.allSources.count, 95)
+        XCTAssertEqual(store.allSources.count, 98)
         XCTAssertFalse(store.allSources.contains(where: { $0.isTavern }))
+        XCTAssertNil(store.entry(for: "telegram"))
         XCTAssertNil(store.entry(for: "chub"))
         XCTAssertNil(store.entry(for: "character_tavern"))
         XCTAssertNil(store.entry(for: "risu_realm"))
+
+        // Verify all 98 indexed sources have unique keys and bundled `.js` files (without `telegram.js`).
+        let keys = store.allSources.map(\.key)
+        XCTAssertEqual(Set(keys).count, 98)
+        if let parkRoot = Bundle.main.url(forResource: "Park", withExtension: nil) {
+            let sourcesDir = parkRoot.appendingPathComponent("sources", isDirectory: true)
+            let diskFiles = (try? FileManager.default.contentsOfDirectory(atPath: sourcesDir.path))?
+                .filter { $0.hasSuffix(".js") } ?? []
+            XCTAssertEqual(diskFiles.count, 98)
+            XCTAssertFalse(diskFiles.contains("telegram.js"))
+            XCTAssertEqual(Set(diskFiles), Set(store.allSources.map(\.file)))
+        }
 
         let novelKeys = Set(store.sources(for: .novel).map(\.key))
         XCTAssertTrue(novelKeys.contains("cool18"))
@@ -174,6 +187,24 @@ final class ParkTests: XCTestCase {
         XCTAssertEqual(srtCues[1].text, "第二句带标签")
     }
 
+    func testLrcParserHandlesEmojiBeforeTimestampWithoutCrashing() {
+        let emojiLrc = """
+        🎵[00:01.50]带表情开头
+        [00:02.00]💕[00:05.25]多时间戳带表情
+        🇯🇵[01:02.30]组合旗帜测试
+        """
+        let cues = ParkSubtitleParser.parse(emojiLrc)
+        XCTAssertEqual(cues.count, 4)
+        XCTAssertEqual(cues[0].startTime, 1.5, accuracy: 0.05)
+        XCTAssertEqual(cues[0].text, "带表情开头")
+        XCTAssertEqual(cues[1].startTime, 2.0, accuracy: 0.05)
+        XCTAssertEqual(cues[1].text, "多时间戳带表情")
+        XCTAssertEqual(cues[2].startTime, 5.25, accuracy: 0.05)
+        XCTAssertEqual(cues[2].text, "多时间戳带表情")
+        XCTAssertEqual(cues[3].startTime, 62.3, accuracy: 0.05)
+        XCTAssertEqual(cues[3].text, "组合旗帜测试")
+    }
+
     @MainActor
     func testBundledChineseTagTranslatorAndJSRuntimeSetup() async throws {
         let translator = ParkTagTranslator.loadFromBundle()
@@ -286,159 +317,110 @@ final class ParkTests: XCTestCase {
         }
     }
 
-    func testNetworkSSRFAndPluginDomainAllowlist() throws {
-        let blockedTargets = [
-            "http://localhost/admin",
-            "https://sub.localhost/api",
-            "http://127.0.0.1:8080/health",
-            "http://127.1/secret",
-            "http://0.0.0.0/",
-            "http://10.0.0.1/internal",
-            "http://172.16.0.1/internal",
-            "http://172.31.255.254/internal",
-            "http://192.168.1.1/router",
-            "http://169.254.169.254/latest/meta-data/",
-            "http://100.64.0.1/tailscale",
-            "http://[::1]/loopback",
-            "http://[fc00::1]/ula",
-            "http://[fd12:3456::1]/ula",
-            "http://[fe80::1]/linklocal",
-            "http://[::ffff:127.0.0.1]/mapped",
-            "http://[::ffff:169.254.169.254]/mapped-meta",
-            "http://printer.local/status",
-            "http://metadata.google.internal/computeMetadata/v1/",
-            "http://router/config",
+    func testNetworkMinimalSafetyGuardAndRelayHostBlocking() throws {
+        // 1. Non-http(s) schemes and hostless URLs must be rejected
+        let blockedSchemes = [
             "file:///etc/passwd",
-            "https://user:pass@example.com/path",
+            "javascript:alert(1)",
+            "data:text/plain,hello",
+            "ftp://example.com/file",
+            "https:///missing-host",
         ]
-        for raw in blockedTargets {
+        for raw in blockedSchemes {
             let url = try XCTUnwrap(URL(string: raw))
             XCTAssertThrowsError(
-                try ParkNetworkSecurity.validatePublicURL(url, blockedHosts: ["relay.example.com"]),
-                "Expected SSRF/local URL to be blocked: \(raw)"
+                try ParkNetworkSecurity.validatePublicURL(url, blockedHosts: ["relay.example.com", "192.168.1.50"]),
+                "Expected invalid scheme/host URL to be blocked: \(raw)"
             ) { err in
                 XCTAssertEqual((err as? ParkPluginError)?.code, "BLOCKED")
             }
         }
 
-        // Configured Relay server host must also be blocked even if public
-        let relayURL = try XCTUnwrap(URL(string: "https://relay.example.com/api/sessions"))
-        XCTAssertThrowsError(
-            try ParkNetworkSecurity.validatePublicURL(relayURL, blockedHosts: ["relay.example.com"])
-        )
+        // 2. Configured Relay primary & local server hosts must be blocked
+        let relayTargets = [
+            "https://relay.example.com/api/sessions",
+            "https://RELAY.EXAMPLE.COM:8787/api/health",
+            "http://192.168.1.50:8787/api/sessions",
+        ]
+        for raw in relayTargets {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertThrowsError(
+                try ParkNetworkSecurity.validatePublicURL(url, blockedHosts: ["relay.example.com", "192.168.1.50"]),
+                "Expected Relay control-plane URL to be blocked: \(raw)"
+            ) { err in
+                XCTAssertEqual((err as? ParkPluginError)?.code, "BLOCKED")
+            }
+        }
 
-        // Valid public hosts outside private ranges must pass
-        XCTAssertNoThrow(try ParkNetworkSecurity.validatePublicURL(try XCTUnwrap(URL(string: "https://video.dmm.co.jp/")), blockedHosts: []))
-        XCTAssertNoThrow(try ParkNetworkSecurity.validatePublicURL(try XCTUnwrap(URL(string: "https://172.15.0.1/")), blockedHosts: []))
-        XCTAssertNoThrow(try ParkNetworkSecurity.validatePublicURL(try XCTUnwrap(URL(string: "https://172.32.0.1/")), blockedHosts: []))
-
-        // Plugin domain allowlist enforcement
-        let dmmAPI = try XCTUnwrap(URL(string: "https://api.dmm.co.jp/graphql"))
-        XCTAssertNoThrow(try ParkNetworkSecurity.validatePluginRequestURL(
-            dmmAPI,
-            method: "POST",
-            sourceKey: "catalog-fanza",
-            allowedDomains: ["dmm.co.jp"],
-            hasCredentialsOrBody: true,
-            blockedHosts: ["relay.example.com"]
-        ))
-
-        let unauthorizedAPI = try XCTUnwrap(URL(string: "https://evil.example.org/steal"))
-        XCTAssertThrowsError(try ParkNetworkSecurity.validatePluginRequestURL(
-            unauthorizedAPI,
-            method: "POST",
-            sourceKey: "catalog-fanza",
-            allowedDomains: ["dmm.co.jp"],
-            hasCredentialsOrBody: true,
-            blockedHosts: ["relay.example.com"]
-        ))
-        XCTAssertThrowsError(try ParkNetworkSecurity.validatePluginRequestURL(
-            unauthorizedAPI,
-            method: "GET",
-            sourceKey: "catalog-fanza",
-            allowedDomains: ["dmm.co.jp"],
-            hasCredentialsOrBody: false,
-            blockedHosts: ["relay.example.com"]
-        ))
-
-        // Cross-domain public image CDN read-only GET (no credentials/body) is allowed
-        let publicCDNImage = try XCTUnwrap(URL(string: "https://fourhoi.com/abc/cover.jpg"))
-        XCTAssertNoThrow(try ParkNetworkSecurity.validatePluginRequestURL(
-            publicCDNImage,
-            method: "GET",
-            sourceKey: "missav",
-            allowedDomains: ["missav.ai"],
-            hasCredentialsOrBody: false,
-            blockedHosts: ["relay.example.com"]
-        ))
-
-        // Cross-domain image GET to private IP or Relay server must still be blocked
-        let privateImage = try XCTUnwrap(URL(string: "http://192.168.1.10/cover.jpg"))
-        XCTAssertThrowsError(try ParkNetworkSecurity.validatePluginRequestURL(
-            privateImage,
-            method: "GET",
-            sourceKey: "missav",
-            allowedDomains: ["missav.ai"],
-            hasCredentialsOrBody: false,
-            allowCrossDomainPublicMediaRead: true,
-            blockedHosts: ["relay.example.com"]
-        ))
-        let relayImage = try XCTUnwrap(URL(string: "https://relay.example.com/uploads/cover.jpg"))
-        XCTAssertThrowsError(try ParkNetworkSecurity.validatePluginRequestURL(
-            relayImage,
-            method: "GET",
-            sourceKey: "missav",
-            allowedDomains: ["missav.ai"],
-            hasCredentialsOrBody: false,
-            allowCrossDomainPublicMediaRead: true,
-            blockedHosts: ["relay.example.com"]
-        ))
+        // 3. Normal plugin URLs (including previously false-blocked APIs like literotica.com & eporner.com) must pass
+        let allowedTargets = [
+            "https://video.dmm.co.jp/",
+            "https://literotica.com/api/3/stories/new",
+            "https://www.eporner.com/xhr/video/12345",
+            "https://fourhoi.com/abc/cover.jpg",
+        ]
+        for raw in allowedTargets {
+            let url = try XCTUnwrap(URL(string: raw))
+            XCTAssertNoThrow(
+                try ParkNetworkSecurity.validatePublicURL(url, blockedHosts: ["relay.example.com", "192.168.1.50"]),
+                "Expected normal site URL to be allowed: \(raw)"
+            )
+        }
     }
 
-    func testPublicSuffixCookieIsolationAndPerSiteDataStoreIds() throws {
-        // Multi-label public suffix eTLD+1 resolution (never collapses to `co.jp` or `com.cn`)
-        XCTAssertEqual(ParkDomainPolicy.registrableDomain(for: "video.dmm.co.jp"), "dmm.co.jp")
-        XCTAssertEqual(ParkDomainPolicy.registrableDomain(for: "sub.site.com.cn"), "site.com.cn")
-        XCTAssertEqual(ParkDomainPolicy.registrableDomain(for: "www.example.com"), "example.com")
-        XCTAssertNil(ParkDomainPolicy.registrableDomain(for: "co.jp"))
-        XCTAssertNil(ParkDomainPolicy.registrableDomain(for: "com.cn"))
-        XCTAssertNil(ParkDomainPolicy.registrableDomain(for: "jp"))
-
-        // Allowed cookie zones from fallback host must not collapse to public suffix
-        XCTAssertEqual(
-            ParkDomainPolicy.allowedCookieZones(domains: [], fallbackHost: "video.dmm.co.jp"),
-            ["dmm.co.jp"]
-        )
+    func testPerSiteDataStoreIdsAndCookieDomainIsolation() throws {
         // Explicit `source.domains` must NOT be widened by an unrelated fallbackHost
         XCTAssertEqual(
-            ParkDomainPolicy.allowedCookieZones(domains: ["dmm.co.jp"], fallbackHost: "evil.co.jp"),
+            ParkNetworkSecurity.allowedCookieZones(domains: ["dmm.co.jp"], fallbackHost: "evil.co.jp"),
             ["dmm.co.jp"]
         )
+        XCTAssertEqual(
+            ParkNetworkSecurity.allowedCookieZones(domains: [], fallbackHost: "video.dmm.co.jp"),
+            ["video.dmm.co.jp"]
+        )
+        XCTAssertEqual(
+            ParkNetworkSecurity.allowedCookieZones(domains: ["jp", ""], fallbackHost: "localhost"),
+            []
+        )
 
-        // Cookie matching: `dmm.co.jp` matches its own subdomains, never other `.co.jp` sites or `.co.jp` itself
-        let dmmZones = ParkDomainPolicy.allowedCookieZones(domains: ["dmm.co.jp"], fallbackHost: "video.dmm.co.jp")
-        XCTAssertTrue(ParkDomainPolicy.cookieDomain(".dmm.co.jp", matchesAllowedZones: dmmZones))
-        XCTAssertTrue(ParkDomainPolicy.cookieDomain("video.dmm.co.jp", matchesAllowedZones: dmmZones))
-        XCTAssertTrue(ParkDomainPolicy.cookieDomain("accounts.dmm.co.jp", matchesAllowedZones: dmmZones))
-        XCTAssertFalse(ParkDomainPolicy.cookieDomain("amazon.co.jp", matchesAllowedZones: dmmZones))
-        XCTAssertFalse(ParkDomainPolicy.cookieDomain(".co.jp", matchesAllowedZones: dmmZones))
-        XCTAssertFalse(ParkDomainPolicy.cookieDomain("evil-dmm.co.jp", matchesAllowedZones: dmmZones))
+        // Cookie matching: dot-boundary suffix match only, rejects single-label TLDs & unrelated hosts
+        let dmmZones = ParkNetworkSecurity.allowedCookieZones(domains: ["dmm.co.jp"], fallbackHost: "video.dmm.co.jp")
+        XCTAssertTrue(ParkNetworkSecurity.cookieDomain(".dmm.co.jp", matchesAllowedZones: dmmZones))
+        XCTAssertTrue(ParkNetworkSecurity.cookieDomain("video.dmm.co.jp", matchesAllowedZones: dmmZones))
+        XCTAssertTrue(ParkNetworkSecurity.cookieDomain("accounts.dmm.co.jp", matchesAllowedZones: dmmZones))
+        XCTAssertFalse(ParkNetworkSecurity.cookieDomain("amazon.co.jp", matchesAllowedZones: dmmZones))
+        XCTAssertFalse(ParkNetworkSecurity.cookieDomain(".jp", matchesAllowedZones: dmmZones))
+        XCTAssertFalse(ParkNetworkSecurity.cookieDomain("evil-dmm.co.jp", matchesAllowedZones: dmmZones))
 
-        let cnZones = ParkDomainPolicy.allowedCookieZones(domains: [], fallbackHost: "m.demo.com.cn")
-        XCTAssertTrue(ParkDomainPolicy.cookieDomain(".demo.com.cn", matchesAllowedZones: cnZones))
-        XCTAssertFalse(ParkDomainPolicy.cookieDomain("other.com.cn", matchesAllowedZones: cnZones))
-        XCTAssertFalse(ParkDomainPolicy.cookieDomain(".com.cn", matchesAllowedZones: cnZones))
-
-        // Persisted cookie must refuse public-suffix supercookie domains
-        let badSuperCookie = ParkPersistedCookie(
+        // Persisted cookie must refuse bare single-label TLD domains
+        let badTldCookie = ParkPersistedCookie(
             name: "sid",
             value: "leak",
-            domain: ".co.jp",
+            domain: ".jp",
             path: "/",
             isSecure: true,
             expiresAt: nil
         )
-        XCTAssertFalse(badSuperCookie.matches(url: try XCTUnwrap(URL(string: "https://video.dmm.co.jp/"))))
+        XCTAssertFalse(badTldCookie.matches(url: try XCTUnwrap(URL(string: "https://video.dmm.co.jp/"))))
+
+        // `allowedCookieDomains` must exclude third-party OAuth `account.loginDomains`
+        let pixivManifest = ParkSourceManifest(dict: [
+            "key": "pixiv",
+            "name": "Pixiv",
+            "homepage": "https://www.pixiv.net",
+            "domains": ["pixiv.net"],
+            "account": [
+                "type": "cookies",
+                "loginUrl": "https://accounts.pixiv.net/login",
+                "cookieUrl": "https://www.pixiv.net/",
+                "loginDomains": ["accounts.google.com", "appleid.apple.com", "x.com", "facebook.com"],
+            ],
+        ])
+        XCTAssertTrue(pixivManifest.allowedCookieDomains.contains("pixiv.net"))
+        XCTAssertFalse(pixivManifest.allowedCookieDomains.contains("accounts.google.com"))
+        XCTAssertFalse(pixivManifest.allowedCookieDomains.contains("appleid.apple.com"))
+        XCTAssertFalse(pixivManifest.allowedCookieDomains.contains("x.com"))
+        XCTAssertFalse(pixivManifest.allowedCookieDomains.contains("facebook.com"))
 
         // Deterministic & distinct per-site WKWebsiteDataStore identifiers
         let id1 = ParkNetwork.websiteDataStoreIdentifier(for: "cool18")

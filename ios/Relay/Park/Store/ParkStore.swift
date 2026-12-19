@@ -31,7 +31,11 @@ final class ParkStore {
     var faceIdLockEnabled: Bool {
         didSet {
             UserDefaults.standard.set(faceIdLockEnabled, forKey: "park.faceIdLockEnabled")
-            if !faceIdLockEnabled { isUnlocked = true }
+            if !faceIdLockEnabled {
+                isUnlocked = true
+                biometricUnlockError = nil
+                biometricUnavailable = false
+            }
         }
     }
     var backgroundBlurEnabled: Bool {
@@ -44,6 +48,8 @@ final class ParkStore {
         didSet { UserDefaults.standard.set(incognitoMode, forKey: "park.incognitoMode") }
     }
     var isUnlocked: Bool = true
+    var biometricUnlockError: String? = nil
+    var biometricUnavailable: Bool = false
 
     // Novel reader typography settings
     var novelTheme: ParkNovelPaperTheme {
@@ -166,6 +172,8 @@ final class ParkStore {
             flushPendingLibrarySaves()
             if faceIdLockEnabled {
                 isUnlocked = false
+                biometricUnlockError = nil
+                biometricUnavailable = false
             }
         }
     }
@@ -181,19 +189,32 @@ final class ParkStore {
         var authError: NSError?
         let policy: LAPolicy = .deviceOwnerAuthentication
         guard context.canEvaluatePolicy(policy, error: &authError) else {
-            // Simulator or device without passcode configured
-            isUnlocked = true
+            // Never silently bypass the lock on devices without passcode / biometrics configured.
+            biometricUnavailable = true
+            biometricUnlockError = authError?.localizedDescription ?? "当前设备未启用面容 ID 或系统锁屏密码，请先在系统设置中设置密码，或显式关闭面容 ID 锁。"
+            Haptics.error()
             return
         }
+        biometricUnavailable = false
+        biometricUnlockError = nil
         do {
             let ok = try await context.evaluatePolicy(policy, localizedReason: "验证身份以解锁 Relay 搜索与隐私书架")
             if ok {
                 Haptics.success()
+                biometricUnlockError = nil
                 isUnlocked = true
             }
         } catch {
+            biometricUnlockError = "身份验证未完成，请重试"
             Haptics.error()
         }
+    }
+
+    func disableFaceIdLockAfterWarning() {
+        faceIdLockEnabled = false
+        isUnlocked = true
+        biometricUnlockError = nil
+        biometricUnavailable = false
     }
 
     // MARK: - Source Filtering

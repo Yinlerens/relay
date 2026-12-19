@@ -3,11 +3,11 @@
   "version": "1.0.0",
   "description": "Zero-telemetry self-hosted multi-agent ACP control plane",
   "type": "module",
-  "main": "dist/index.js",
+  "main": "dist/src/index.js",
   "scripts": {
     "build": "tsc",
     "dev": "tsx watch src/index.ts",
-    "start": "node --no-warnings dist/index.js",
+    "start": "node --no-warnings dist/src/index.js",
     "test": "tsc && node --no-warnings --test dist/tests/*.test.js"
   },
   "dependencies": {

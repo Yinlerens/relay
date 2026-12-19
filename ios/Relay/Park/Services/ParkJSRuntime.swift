@@ -68,7 +68,7 @@ private actor ParkDictionaryPersistence {
     }
 }
 
-/// Headless on-device WebKit JS sandbox running official `park_runtime.js` and 99 non-Tavern `.js` plugins.
+/// Headless on-device WebKit JS sandbox running official `park_runtime.js` and 98 non-Tavern `.js` plugins.
 ///
 /// Security & Stability Guarantees:
 /// - Isolated `.nonPersistent()` `WKWebsiteDataStore` (never touches `WKWebsiteDataStore.default()`).
@@ -400,18 +400,14 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             }
 
             let preManifest = ParkSourceManifest(dict: preDict)
-            await ParkNetwork.shared.registerSourcePolicy(
-                for: regKey,
-                requestDomains: preManifest.allowedRequestDomains,
-                cookieDomains: preManifest.allowedCookieDomains,
-                chatDomains: preManifest.chatDomains
+            await ParkNetwork.shared.registerCookieDomains(
+                preManifest.allowedCookieDomains,
+                for: regKey
             )
             if regKey != entry.key {
-                await ParkNetwork.shared.registerSourcePolicy(
-                    for: entry.key,
-                    requestDomains: preManifest.allowedRequestDomains,
-                    cookieDomains: preManifest.allowedCookieDomains,
-                    chatDomains: preManifest.chatDomains
+                await ParkNetwork.shared.registerCookieDomains(
+                    preManifest.allowedCookieDomains,
+                    for: entry.key
                 )
             }
 
@@ -437,11 +433,9 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
                 throw ParkPluginError(code: "PARSE", message: "站点清单解析失败: \(entry.name)")
             }
             let manifest = ParkSourceManifest(dict: dict)
-            await ParkNetwork.shared.registerSourcePolicy(
-                for: manifest.key,
-                requestDomains: manifest.allowedRequestDomains,
-                cookieDomains: manifest.allowedCookieDomains,
-                chatDomains: manifest.chatDomains
+            await ParkNetwork.shared.registerCookieDomains(
+                manifest.allowedCookieDomains,
+                for: manifest.key
             )
             self.loadedManifests[entry.key] = manifest
             if manifest.key != entry.key {
@@ -593,9 +587,23 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             _ = try Self.validatedHotSourceFileURL(fileName: remoteEntry.file, in: hotSourcesRoot)
         }
 
-        let bundledWhitelist = Set(loadBundledCatalogIndex().map(\.file))
+        let bundledEntries = loadBundledCatalogIndex()
+        let bundledByFile = Dictionary(bundledEntries.map { ($0.file, $0) }, uniquingKeysWith: { _, latest in latest })
+        let bundledWhitelist = Set(bundledByFile.keys)
         let currentByKey = Dictionary(loadCatalogIndex().map { ($0.key, $0) }, uniquingKeysWith: { _, latest in latest })
-        var checksums = loadVerifiedHotChecksums()
+        let existingChecksums = loadVerifiedHotChecksums()
+
+        let fm = FileManager.default
+        let stagingDir = appSupportRoot.appendingPathComponent("hot_sources_staging_\(UUID().uuidString)", isDirectory: true)
+        ParkStorageProtection.ensureProtectedDirectory(stagingDir)
+        defer {
+            if fm.fileExists(atPath: stagingDir.path) {
+                try? fm.removeItem(at: stagingDir)
+            }
+        }
+
+        var nextChecksums: [String: String] = [:]
+        var committedEntries: [ParkIndexEntry] = []
         var updatedCount = 0
 
         for remoteEntry in indexObj.sources {
@@ -603,65 +611,102 @@ final class ParkJSRuntime: NSObject, WKNavigationDelegate, WKScriptMessageHandle
             if !bundledWhitelist.isEmpty && !bundledWhitelist.contains(remoteEntry.file) {
                 continue
             }
-            let targetFile = try Self.validatedHotSourceFileURL(fileName: remoteEntry.file, in: hotSourcesRoot)
+            let existingTargetFile = try Self.validatedHotSourceFileURL(fileName: remoteEntry.file, in: hotSourcesRoot)
+            let stagedTargetFile = try Self.validatedHotSourceFileURL(fileName: remoteEntry.file, in: stagingDir)
 
-            let needsDownload: Bool
+            let existingValidData: Data? = {
+                guard fm.fileExists(atPath: existingTargetFile.path),
+                      let existingHash = existingChecksums[remoteEntry.file],
+                      let data = try? Data(contentsOf: existingTargetFile),
+                      Self.verifyScriptIntegrity(data, expectedSHA256: existingHash) else {
+                    return nil
+                }
+                return data
+            }()
+
             if let existing = currentByKey[remoteEntry.key],
                existing.version == remoteEntry.version,
-               FileManager.default.fileExists(atPath: targetFile.path),
-               let existingHash = checksums[remoteEntry.file],
-               let existingData = try? Data(contentsOf: targetFile),
-               Self.verifyScriptIntegrity(existingData, expectedSHA256: existingHash) {
-                needsDownload = false
-            } else {
-                needsDownload = true
-            }
-            guard needsDownload else { continue }
-
-            guard let encodedFile = remoteEntry.file.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-                  let jsURL = URL(string: "\(baseRaw)/\(encodedFile)") else {
-                continue
-            }
-            try ParkNetworkSecurity.validatePublicURL(jsURL)
-
-            guard let (jsData, jsRes) = try? await hotUpdateSession.data(from: jsURL),
-                  let http = jsRes as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-                  !jsData.isEmpty, jsData.count <= Self.maxHotScriptBytes else {
+               let validData = existingValidData {
+                try ParkStorageProtection.writeProtected(validData, to: stagedTargetFile)
+                nextChecksums[remoteEntry.file] = ParkCrypto.sha256Hex(validData)
+                committedEntries.append(remoteEntry)
                 continue
             }
 
-            if let expectedDigests {
-                guard let pinned = expectedDigests[remoteEntry.file],
-                      Self.verifyScriptIntegrity(jsData, expectedSHA256: pinned) else {
-                    throw ParkPluginError(
-                        code: "BLOCKED",
-                        message: "插件脚本 SHA-256 完整性校验失败: \(remoteEntry.file)"
-                    )
+            var downloadedData: Data? = nil
+            if let encodedFile = remoteEntry.file.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+               let jsURL = URL(string: "\(baseRaw)/\(encodedFile)") {
+                try ParkNetworkSecurity.validatePublicURL(jsURL)
+                if let (jsData, jsRes) = try? await hotUpdateSession.data(from: jsURL),
+                   let http = jsRes as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+                   !jsData.isEmpty, jsData.count <= Self.maxHotScriptBytes {
+                    if let expectedDigests {
+                        guard let pinned = expectedDigests[remoteEntry.file],
+                              Self.verifyScriptIntegrity(jsData, expectedSHA256: pinned) else {
+                            throw ParkPluginError(
+                                code: "BLOCKED",
+                                message: "插件脚本 SHA-256 完整性校验失败: \(remoteEntry.file)"
+                            )
+                        }
+                    }
+                    if let jsText = String(data: jsData, encoding: .utf8),
+                       jsText.contains("Park.register(") {
+                        downloadedData = jsData
+                    }
                 }
             }
 
-            guard let jsText = String(data: jsData, encoding: .utf8),
-                  jsText.contains("Park.register(") else {
-                continue
+            if let jsData = downloadedData {
+                try ParkStorageProtection.writeProtected(jsData, to: stagedTargetFile)
+                nextChecksums[remoteEntry.file] = ParkCrypto.sha256Hex(jsData)
+                committedEntries.append(remoteEntry)
+                updatedCount += 1
+            } else if let fallbackData = existingValidData, let prevEntry = currentByKey[remoteEntry.key] {
+                // Keep previously verified hot script if this download failed
+                try ParkStorageProtection.writeProtected(fallbackData, to: stagedTargetFile)
+                nextChecksums[remoteEntry.file] = ParkCrypto.sha256Hex(fallbackData)
+                committedEntries.append(prevEntry)
+            } else if let bundledEntry = bundledByFile[remoteEntry.file] {
+                // Fall back cleanly to the bundled catalog entry so `readSourceScript` never hits NOT_FOUND
+                committedEntries.append(bundledEntry)
             }
-
-            try ParkStorageProtection.writeProtected(jsData, to: targetFile)
-            checksums[remoteEntry.file] = ParkCrypto.sha256Hex(jsData)
-            loadedManifests.removeValue(forKey: remoteEntry.key)
-            updatedCount += 1
         }
 
-        let filteredData = try JSONEncoder().encode(indexObj)
-        let hotIndexURL = hotSourcesRoot.appendingPathComponent(Self.hotIndexFileName)
-        try ParkStorageProtection.writeProtected(filteredData, to: hotIndexURL)
-        checksums[Self.hotIndexFileName] = ParkCrypto.sha256Hex(filteredData)
+        // Preserve any bundled entries omitted from remote index so local catalog remains intact
+        let committedFiles = Set(committedEntries.map(\.file))
+        for bundled in bundledEntries where !committedFiles.contains(bundled.file) {
+            committedEntries.append(bundled)
+        }
 
-        let checksumData = try JSONEncoder().encode(checksums)
+        guard !committedEntries.isEmpty else {
+            throw ParkPluginError(code: "PARSE", message: "未获取到任何可用的插件脚本")
+        }
+
+        indexObj.sources = committedEntries
+        let filteredData = try JSONEncoder().encode(indexObj)
+        let stagedIndexURL = stagingDir.appendingPathComponent(Self.hotIndexFileName)
+        try ParkStorageProtection.writeProtected(filteredData, to: stagedIndexURL)
+        nextChecksums[Self.hotIndexFileName] = ParkCrypto.sha256Hex(filteredData)
+
+        let checksumData = try JSONEncoder().encode(nextChecksums)
         try ParkStorageProtection.writeProtected(
             checksumData,
-            to: hotSourcesRoot.appendingPathComponent(Self.hotChecksumsFileName)
+            to: stagingDir.appendingPathComponent(Self.hotChecksumsFileName)
         )
+
+        // Atomically swap staging directory into `hotSourcesRoot`
+        if fm.fileExists(atPath: hotSourcesRoot.path) {
+            _ = try fm.replaceItemAt(hotSourcesRoot, withItemAt: stagingDir)
+        } else {
+            try fm.moveItem(at: stagingDir, to: hotSourcesRoot)
+        }
+        ParkStorageProtection.ensureProtectedDirectory(hotSourcesRoot)
+
         UserDefaults.standard.set(true, forKey: Self.hotUpdateEnabledDefaultsKey)
+        if updatedCount > 0 {
+            loadedManifests.removeAll()
+            teardownWebView()
+        }
         return updatedCount
     }
 

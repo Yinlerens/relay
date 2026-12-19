@@ -405,6 +405,9 @@ export function registerTavernRoutes(
   );
 
   app.get<{ Querystring: { path?: string } }>("/api/tavern/asset", async (req, reply) => {
+    if (!config.tavernEnabled) {
+      return reply.code(503).send({ error: "Tavern bridge is disabled" });
+    }
     const rawPath = req.query?.path;
     if (typeof rawPath !== "string" || !rawPath.trim()) {
       return reply.code(400).send({ error: "path query parameter is required" });
@@ -443,6 +446,7 @@ export function registerTavernRoutes(
       } catch {
         // ignore
       }
+      reply.header("x-relay-upstream-error", "tavern-auth");
       return reply.code(401).send({ error: "Tavern session requires login" });
     }
 

@@ -194,6 +194,7 @@ final class TgTests: XCTestCase {
 
     private func makeDialog(
         chatId: Int,
+        peerType: String = "supergroup",
         title: String = "测试群",
         isPinned: Bool = false,
         unreadCount: Int = 0,
@@ -202,7 +203,7 @@ final class TgTests: XCTestCase {
     ) -> TgDialogSummary {
         TgDialogSummary(
             chatId: chatId,
-            peerType: "supergroup",
+            peerType: peerType,
             title: title,
             username: nil,
             avatarUrl: nil,
@@ -1031,5 +1032,414 @@ final class TgTests: XCTestCase {
             snapshots.contains(where: { $0.bytesPerSecond > 0 && $0.bytesWritten > 0 }),
             "Expected at least one progress update with positive real-time download speed: \(snapshots)"
         )
+        await fileCache.releaseLease(for: localURL)
+    }
+
+    // MARK: - Unified Safe URL Router (Prevents SFSafariViewController Non-HTTP(S) Crashes)
+
+    func testTgURLRouterClassifiesHTTPTelegramWhitelistAndRejectsUnsafeSchemes() throws {
+        let httpURL = try XCTUnwrap(URL(string: "http://example.com/path?a=1"))
+        let httpsURL = try XCTUnwrap(URL(string: "https://t.me/relay_official"))
+        XCTAssertEqual(TgURLRouter.route("http://example.com/path?a=1"), .safari(httpURL))
+        XCTAssertEqual(TgURLRouter.route("https://t.me/relay_official"), .safari(httpsURL))
+        XCTAssertTrue(TgURLRouter.isHTTPURL(httpURL))
+        XCTAssertTrue(TgURLRouter.isHTTPURL(httpsURL))
+
+        // HTTP(S) without host must be rejected
+        if case .unsupported = TgURLRouter.route("https://") {} else {
+            XCTFail("Expected https:// without host to be unsupported")
+        }
+
+        // Whitelisted tg:// deep links route to externalApp
+        let resolveURL = try XCTUnwrap(URL(string: "tg://resolve?domain=telegram"))
+        XCTAssertEqual(TgURLRouter.route("tg://resolve?domain=telegram"), .externalApp(resolveURL))
+        XCTAssertFalse(TgURLRouter.isHTTPURL(resolveURL))
+
+        let joinURL = try XCTUnwrap(URL(string: "tg://join?invite=abc123"))
+        XCTAssertEqual(TgURLRouter.route("tg://join?invite=abc123"), .externalApp(joinURL))
+
+        // tg://login requires a non-empty token query parameter
+        let validQR = try XCTUnwrap(URL(string: "tg://login?token=AQIDBAUG"))
+        XCTAssertEqual(TgURLRouter.route("tg://login?token=AQIDBAUG"), .externalApp(validQR))
+        XCTAssertEqual(TgURLRouter.validatedQRLoginURL(from: "tg://login?token=AQIDBAUG"), validQR)
+        XCTAssertNil(TgURLRouter.validatedQRLoginURL(from: "tg://login"))
+        XCTAssertNil(TgURLRouter.validatedQRLoginURL(from: "tg://login?token="))
+        XCTAssertNil(TgURLRouter.validatedQRLoginURL(from: "https://example.com/?token=abc"))
+        if case .unsupported = TgURLRouter.route("tg://login") {} else {
+            XCTFail("Expected tg://login without token to be unsupported")
+        }
+
+        // Unsafe / unknown schemes & non-whitelisted tg:// actions must be rejected
+        for unsafe in [
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<h1>x</h1>",
+            "tg://",
+            "tg://unknown_action?foo=bar",
+            "   ",
+        ] {
+            if case .unsupported = TgURLRouter.route(unsafe) {
+                // expected
+            } else {
+                XCTFail("Expected \(unsafe) to be routed as .unsupported")
+            }
+        }
+    }
+
+    // MARK: - TgStore.resetState() & Server Scope Isolation
+
+    @MainActor
+    func testTgStoreResetStateClearsSessionStateStopsPiPAndBumpsGeneration() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = TgStore(userDefaults: defaults, registerCacheCoordinator: false)
+        let videoMedia = TgMediaInfo(kind: "video", isPlayableVideo: true, duration: 120)
+        let videoTarget = TgPlayingVideoTarget(
+            chatId: -1001,
+            messageId: 42,
+            title: "clip",
+            senderName: "Tester",
+            media: videoMedia
+        )
+        let pipCoord = TgVideoPlayerCoordinator()
+        store.hostPiPPlayer(pipCoord, target: videoTarget)
+
+        store.status = TgStatus(state: "ready", hasCredentials: true)
+        store.folders = [TgFolder(id: 1, title: "Work", emoticon: nil, unreadCount: 3)]
+        store.dialogs = [makeDialog(chatId: -1001, title: "Channel", unreadCount: 2)]
+        store.messagesByThread["-1001:0"] = [makeMessage(id: 42, chatId: -1001)]
+        store.hasMoreByThread["-1001:0"] = true
+        store.loadingThreads = ["-1001:0"]
+        store.loadingOlderThreads = ["-1001:0"]
+        store.topicsByChat[-1001] = [
+            TgForumTopic(
+                id: 1,
+                chatId: -1001,
+                title: "General",
+                iconColor: 0,
+                iconEmoji: nil,
+                unreadCount: 0,
+                isPinned: false,
+                isClosed: false,
+                isGeneral: true,
+                lastMessage: nil
+            )
+        ]
+        store.draftsByThread["-1001:0"] = "unsent draft"
+        store.pendingCallbackButtons = ["-1001:42:btn"]
+        store.activeVideo = videoTarget
+        store.hasBootstrapped = true
+        store.errorMessage = "stale error"
+        store.activeChatId = -1001
+        store.activeTopicId = 1
+
+        let genBefore = store.sessionGeneration
+        store.resetState()
+
+        XCTAssertGreaterThan(store.sessionGeneration, genBefore)
+        XCTAssertNil(store.status)
+        XCTAssertTrue(store.folders.isEmpty)
+        XCTAssertTrue(store.dialogs.isEmpty)
+        XCTAssertTrue(store.messagesByThread.isEmpty)
+        XCTAssertTrue(store.hasMoreByThread.isEmpty)
+        XCTAssertTrue(store.loadingThreads.isEmpty)
+        XCTAssertTrue(store.loadingOlderThreads.isEmpty)
+        XCTAssertTrue(store.topicsByChat.isEmpty)
+        XCTAssertTrue(store.draftsByThread.isEmpty)
+        XCTAssertTrue(store.pendingCallbackButtons.isEmpty)
+        XCTAssertNil(store.activeVideo)
+        XCTAssertNil(store.activePiPCoordinator)
+        XCTAssertNil(store.activePiPTarget)
+        XCTAssertFalse(store.hasBootstrapped)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertNil(store.activeChatId)
+        XCTAssertNil(store.activeTopicId)
+    }
+
+    // MARK: - POSIX Locale Formatting for Remux startSeconds
+
+    func testBuildPlaybackURLFormatsStartSecondsInPOSIXLocaleWithoutComma() throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://relay.example.com"))
+        let url = try XCTUnwrap(TgStore.buildPlaybackURL(
+            baseURL: baseURL,
+            chatId: -100123,
+            messageId: 77,
+            forceRemux: true,
+            startSeconds: 1234.56,
+            sig: "ticket_sig"
+        ))
+
+        let comps = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        let startValue = try XCTUnwrap(comps.queryItems?.first(where: { $0.name == "start" })?.value)
+        XCTAssertEqual(startValue, "1234.56")
+        XCTAssertFalse(startValue.contains(","), "start query parameter must never contain locale comma separator")
+        XCTAssertFalse(url.absoluteString.contains(","), "Playback URL must never contain raw comma separator")
+        XCTAssertFalse(url.absoluteString.contains("%2C"), "Playback URL must never contain encoded comma separator")
+    }
+
+    // MARK: - removeMessagesLocally Channel Scope Guard & lastMessage Fallback
+
+    @MainActor
+    func testRemoveMessagesLocallySkipsChannelsWhenUnscopedAndUpdatesLastMessage() {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = TgStore(userDefaults: defaults, registerCacheCoordinator: false)
+
+        let dm10 = makeMessage(id: 10, chatId: 1001, text: "dm older")
+        let dm20 = makeMessage(id: 20, chatId: 1001, text: "dm latest")
+        let ch10 = makeMessage(id: 10, chatId: -1001, text: "channel older")
+        let ch20 = makeMessage(id: 20, chatId: -1001, text: "channel latest")
+        let sg10 = makeMessage(id: 10, chatId: -1002, text: "supergroup older")
+        let sg20 = makeMessage(id: 20, chatId: -1002, text: "supergroup latest")
+
+        store.dialogs = [
+            makeDialog(chatId: 1001, peerType: "user", title: "Alice", lastMessage: dm20),
+            makeDialog(chatId: -1001, peerType: "channel", title: "News Channel", lastMessage: ch20),
+            makeDialog(chatId: -1002, peerType: "supergroup", title: "Dev Group", lastMessage: sg20),
+        ]
+        store.messagesByThread[TgStore.threadKey(chatId: 1001)] = [dm10, dm20]
+        store.messagesByThread[TgStore.threadKey(chatId: -1001)] = [ch10, ch20]
+        store.messagesByThread[TgStore.threadKey(chatId: -1002)] = [sg10, sg20]
+
+        // 1. Unscoped delete (chatId == nil) removes msg 20 from DM and updates DM lastMessage,
+        //    while skipping channel and supergroup namespaces completely.
+        store.removeMessagesLocally(chatId: nil, messageIds: [20])
+        XCTAssertEqual(store.messagesByThread[TgStore.threadKey(chatId: 1001)]?.map(\.id), [10])
+        XCTAssertEqual(store.dialog(for: 1001)?.lastMessage?.id, 10)
+        XCTAssertEqual(store.messagesByThread[TgStore.threadKey(chatId: -1001)]?.map(\.id), [10, 20])
+        XCTAssertEqual(store.dialog(for: -1001)?.lastMessage?.id, 20)
+        XCTAssertEqual(store.messagesByThread[TgStore.threadKey(chatId: -1002)]?.map(\.id), [10, 20])
+        XCTAssertEqual(store.dialog(for: -1002)?.lastMessage?.id, 20)
+
+        // 2. Scoped channel delete (chatId == -1001) deletes msg 20 and falls back lastMessage to msg 10.
+        store.removeMessagesLocally(chatId: -1001, messageIds: [20])
+        XCTAssertEqual(store.messagesByThread[TgStore.threadKey(chatId: -1001)]?.map(\.id), [10])
+        XCTAssertEqual(store.dialog(for: -1001)?.lastMessage?.id, 10)
+
+        // 3. Deleting the last remaining message clears lastMessage to nil.
+        store.removeMessagesLocally(chatId: 1001, messageIds: [10])
+        XCTAssertEqual(store.messagesByThread[TgStore.threadKey(chatId: 1001)]?.map(\.id), [])
+        XCTAssertNil(store.dialog(for: 1001)?.lastMessage)
+    }
+
+    // MARK: - TgMediaFileCache Over-Quota Download Lease Protection
+
+    func testTgMediaFileCacheLeaseProtectsOverQuotaDownloadFromSelfDeletion() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TgMediaLeaseTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fileCache = TgMediaFileCache(
+            customDirectory: tmpDir,
+            diskByteLimit: 2048,
+            pruneTargetRatio: 0.50
+        )
+
+        // Seed an older unleased file
+        let oldURL = try await fileCache.storeFile(
+            data: Data(repeating: 0xAA, count: 1200),
+            forKey: "stale-clip",
+            fileExtension: "mp4"
+        )
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSinceNow: -300)],
+            ofItemAtPath: oldURL.path
+        )
+
+        // Download a 4096-byte payload (> 2048-byte diskByteLimit)
+        let bigPayload = Data(repeating: 0x55, count: 4096)
+        TgMockURLProtocol.setHandler { req in
+            let resp = HTTPURLResponse(
+                url: req.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: [
+                    "Content-Type": "video/mp4",
+                    "Content-Length": "\(bigPayload.count)",
+                ]
+            )!
+            return (resp, bigPayload)
+        }
+
+        let session = TgMockURLProtocol.makeSession()
+        let request = URLRequest(url: try XCTUnwrap(URL(string: "https://relay.example.com/api/tg/stream/-1001/999")))
+        let leasedURL = try await fileCache.downloadTemporaryMedia(
+            request: request,
+            session: session,
+            expectedBytes: Double(bigPayload.count),
+            fileExtension: "mp4"
+        )
+
+        // Trigger pruning while leased: old unleased file is evicted, leased over-quota file stays intact
+        await fileCache.pruneIfNeeded()
+        let leasedActive = await fileCache.isLeased(leasedURL)
+        XCTAssertTrue(leasedActive)
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: leasedURL.path),
+            "Leased over-quota downloaded file must not be self-deleted before Photo Library export finishes"
+        )
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: oldURL.path),
+            "Unleased stale files should still be evicted to reclaim space"
+        )
+        XCTAssertEqual(try Data(contentsOf: leasedURL).count, bigPayload.count)
+
+        // Once caller releases lease, subsequent pruning reclaims the over-quota file cleanly
+        await fileCache.releaseLease(for: leasedURL)
+        await fileCache.pruneIfNeeded()
+        let leasedAfterRelease = await fileCache.isLeased(leasedURL)
+        XCTAssertFalse(leasedAfterRelease)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: leasedURL.path),
+            "Released over-quota file should be pruned cleanly"
+        )
+    }
+
+    // MARK: - Protocol & Migration Regression Guards (markReadSilently, v1/v2 logout, cancellation)
+
+    @MainActor
+    func testTgStoreMarkReadSilentlyOmitsZeroMaxIdAndSendsPositiveMaxId() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let firstDone = TgAsyncSignal()
+        let secondDone = TgAsyncSignal()
+        let capturedBodies = OSAllocatedUnfairLock<[Data]>(initialState: [])
+
+        TgMockURLProtocol.setHandler { req in
+            let body = TgMockURLProtocol.readBody(from: req)
+            let count = capturedBodies.withLock { list -> Int in
+                list.append(body)
+                return list.count
+            }
+            if count == 1 { firstDone.signal() }
+            if count == 2 { secondDone.signal() }
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, Data("{\"ok\":true}".utf8))
+        }
+
+        let api = RelayAPI(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.com")),
+            token: "tok",
+            session: TgMockURLProtocol.makeSession()
+        )
+        let store = TgStore(userDefaults: defaults, registerCacheCoordinator: false)
+        store.relayAPIProvider = { api }
+
+        store.markReadSilently(chatId: -1001, maxId: 0)
+        await firstDone.wait()
+
+        store.markReadSilently(chatId: -1001, maxId: 88)
+        await secondDone.wait()
+
+        let bodies = capturedBodies.withLock { $0 }
+        XCTAssertEqual(bodies.count, 2)
+        let firstObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodies[0]) as? [String: Any])
+        XCTAssertNil(firstObj["maxId"], "markReadSilently must omit maxId when <= 0 to avoid server 400")
+        let secondObj = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodies[1]) as? [String: Any])
+        XCTAssertEqual(secondObj["maxId"] as? Int, 88)
+    }
+
+    @MainActor
+    func testTgStoreInitMigratesAndDeletesV1AndLogoutClearsDraftsAndResumeDefaults() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set(["-1001:55": 120.5], forKey: "relay.tg.playbackPositions.v1")
+
+        let store = TgStore(userDefaults: defaults, registerCacheCoordinator: false)
+        XCTAssertEqual(store.savedPosition(chatId: -1001, messageId: 55), 120.5, accuracy: 0.01)
+        XCTAssertNil(defaults.object(forKey: "relay.tg.playbackPositions.v1"), "v1 key should be deleted immediately after v1->v2 migration")
+        XCTAssertNotNil(defaults.data(forKey: "relay.tg.playbackPositions.v2"))
+
+        store.draftsByThread["-1001:0"] = "private draft"
+
+        TgMockURLProtocol.setHandler { req in
+            let json = Data(#"{"status":{"enabled":true,"state":"unconfigured","hasCredentials":true}}"#.utf8)
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+            return (resp, json)
+        }
+        let api = RelayAPI(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.com")),
+            token: "tok",
+            session: TgMockURLProtocol.makeSession()
+        )
+        store.relayAPIProvider = { api }
+
+        await store.logout()
+
+        XCTAssertTrue(store.draftsByThread.isEmpty)
+        XCTAssertTrue(store.playbackEntries.isEmpty)
+        XCTAssertNil(defaults.object(forKey: "relay.tg.playbackPositions.v1"))
+        XCTAssertNil(defaults.object(forKey: "relay.tg.playbackPositions.v2"))
+    }
+
+    @MainActor
+    func testTgStoreLoadDialogsCancellationDoesNotSetErrorOrFallbackToLoadStatus() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let requestPaths = OSAllocatedUnfairLock<[String]>(initialState: [])
+        TgMockURLProtocol.setHandler { req in
+            requestPaths.withLock { $0.append(req.url?.path ?? "") }
+            throw URLError(.cancelled)
+        }
+
+        let api = RelayAPI(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.com")),
+            token: "tok",
+            session: TgMockURLProtocol.makeSession()
+        )
+        let store = TgStore(userDefaults: defaults, registerCacheCoordinator: false)
+        store.relayAPIProvider = { api }
+
+        let ok = await store.loadDialogs(refresh: false)
+        XCTAssertFalse(ok)
+        XCTAssertNil(store.errorMessage, "Cancelled loadDialogs must not populate errorMessage")
+        XCTAssertEqual(requestPaths.withLock { $0 }, ["/api/tg/dialogs"], "Cancelled loadDialogs must not trigger redundant loadStatus()")
+    }
+
+    func testTgImageCacheStreamingRejectsOversizedPayload() async throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TgImageStreamLimitTests-\(UUID().uuidString)", isDirectory: true)
+        let imgDir = tmpRoot.appendingPathComponent("images", isDirectory: true)
+        let fileDir = tmpRoot.appendingPathComponent("files", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let diskCache = SharedImageDiskCache(
+            directoryName: "unused",
+            customDirectory: imgDir,
+            memoryCountLimit: 8,
+            memoryCostLimit: 4 * 1024 * 1024,
+            diskByteLimit: 2 * 1024 * 1024,
+            maxDownloadBytes: 1024 * 1024
+        )
+        let fileCache = TgMediaFileCache(customDirectory: fileDir, diskByteLimit: 1024 * 1024)
+        let imageCache = TgImageCache(diskCache: diskCache, fileCache: fileCache, maxImageBytes: 1024 * 1024)
+
+        let oversizedChunk = Data(repeating: 0xFF, count: 600 * 1024)
+        TgMockURLProtocol.setChunkedHandler { req in
+            // Omit Content-Length so streaming byte counter must enforce the limit chunk-by-chunk
+            let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "image/jpeg"])!
+            return TgMockURLProtocol.ChunkedResponse(
+                response: resp,
+                chunks: [
+                    (data: oversizedChunk, delaySeconds: 0),
+                    (data: oversizedChunk, delaySeconds: 0),
+                ]
+            )
+        }
+
+        let api = RelayAPI(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.com")),
+            token: "tok",
+            session: TgMockURLProtocol.makeSession()
+        )
+        let result = await imageCache.image(relativePath: "/api/tg/media/-1001/99", api: api)
+        XCTAssertNil(result, "Streaming image fetch exceeding maxImageBytes must be rejected")
+        let usage = await imageCache.diskUsageBytes()
+        XCTAssertEqual(usage, 0)
     }
 }

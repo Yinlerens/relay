@@ -137,7 +137,8 @@ actor TgMediaFileCache {
 
     private var generation: UInt64 = 0
     private var activeDownloads: [UUID: Task<URL, Error>] = [:]
-    private var isPruning = false
+    private var leasedURLs: Set<URL> = []
+    private var activePruneTask: Task<Void, Never>? = nil
 
     init(
         directoryName: String = "TgMediaFiles",
@@ -170,6 +171,9 @@ actor TgMediaFileCache {
         let downloadId = UUID()
         let dir = diskDirectory
         let safeExt = Self.sanitizeExtension(fileExtension)
+        let destURL = dir.appendingPathComponent("dl_\(downloadId.uuidString).\(safeExt)")
+        let canonicalDest = Self.canonicalURL(destURL)
+        leasedURLs.insert(canonicalDest)
 
         let task = Task.detached(priority: .userInitiated) { () async throws -> URL in
             try Task.checkCancellation()
@@ -206,7 +210,6 @@ actor TgMediaFileCache {
             if !fm.fileExists(atPath: dir.path) {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             }
-            let destURL = dir.appendingPathComponent("dl_\(downloadId.uuidString).\(safeExt)")
             if fm.fileExists(atPath: destURL.path) {
                 try? fm.removeItem(at: destURL)
             }
@@ -218,21 +221,28 @@ actor TgMediaFileCache {
         activeDownloads[downloadId] = task
         defer { activeDownloads.removeValue(forKey: downloadId) }
 
-        let destURL = try await withTaskCancellationHandler {
-            try await task.value
-        } onCancel: {
-            task.cancel()
-        }
+        do {
+            let finalURL = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                task.cancel()
+            }
 
-        guard generation == capturedGen, !Task.isCancelled else {
-            await Task.detached(priority: .utility) {
-                try? FileManager.default.removeItem(at: destURL)
-            }.value
-            throw CancellationError()
-        }
+            guard generation == capturedGen, !Task.isCancelled else {
+                leasedURLs.remove(canonicalDest)
+                await Task.detached(priority: .utility) {
+                    try? FileManager.default.removeItem(at: finalURL)
+                }.value
+                throw CancellationError()
+            }
 
-        Task { await self.pruneIfNeeded() }
-        return destURL
+            leasedURLs.insert(Self.canonicalURL(finalURL))
+            Task { await self.pruneIfNeeded() }
+            return finalURL
+        } catch {
+            leasedURLs.remove(canonicalDest)
+            throw error
+        }
     }
 
     /// Stores a file payload under the managed disk directory, enforcing generation checks and LRU quota pruning.
@@ -262,8 +272,17 @@ actor TgMediaFileCache {
             throw CancellationError()
         }
 
-        await pruneIfNeeded()
+        await pruneIfNeeded(exemptURLs: [Self.canonicalURL(destURL)])
         return destURL
+    }
+
+    func releaseLease(for url: URL) {
+        leasedURLs.remove(Self.canonicalURL(url))
+        leasedURLs.remove(url)
+    }
+
+    func isLeased(_ url: URL) -> Bool {
+        leasedURLs.contains(Self.canonicalURL(url)) || leasedURLs.contains(url)
     }
 
     func activeDownloadCount() -> Int {
@@ -277,21 +296,33 @@ actor TgMediaFileCache {
         }.value
     }
 
-    func pruneIfNeeded() async {
-        guard !isPruning else { return }
-        isPruning = true
-        defer { isPruning = false }
+    func pruneIfNeeded(exemptURLs extraExempt: Set<URL> = []) async {
+        if let existing = activePruneTask {
+            await existing.value
+        }
         let dir = diskDirectory
         let limit = diskByteLimit
         let ratio = pruneTargetRatio
-        await Task.detached(priority: .utility) {
-            Self.pruneDirectory(at: dir, limitBytes: limit, targetRatio: ratio)
-        }.value
+        let protected = leasedURLs.union(extraExempt.map(Self.canonicalURL))
+        let task = Task.detached(priority: .utility) {
+            Self.pruneDirectory(
+                at: dir,
+                limitBytes: limit,
+                targetRatio: ratio,
+                exemptURLs: protected
+            )
+        }
+        activePruneTask = task
+        await task.value
+        if activePruneTask == task {
+            activePruneTask = nil
+        }
     }
 
     /// Cancels all active downloads, bumps `generation` to prevent late write-backs, and wipes disk storage.
     func clear() async {
         generation &+= 1
+        leasedURLs.removeAll()
         let tasks = Array(activeDownloads.values)
         activeDownloads.removeAll()
         for task in tasks {
@@ -303,6 +334,10 @@ actor TgMediaFileCache {
             try? fm.removeItem(at: dir)
             try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
         }.value
+    }
+
+    private nonisolated static func canonicalURL(_ url: URL) -> URL {
+        url.standardizedFileURL.resolvingSymlinksInPath()
     }
 
     private nonisolated static func sanitizeExtension(_ ext: String) -> String {
@@ -328,9 +363,15 @@ actor TgMediaFileCache {
         return total
     }
 
-    private nonisolated static func pruneDirectory(at dir: URL, limitBytes: Int64, targetRatio: Double) {
+    private nonisolated static func pruneDirectory(
+        at dir: URL,
+        limitBytes: Int64,
+        targetRatio: Double,
+        exemptURLs: Set<URL> = []
+    ) {
         struct Entry {
             let url: URL
+            let canonicalURL: URL
             let size: Int64
             let mtime: Date
         }
@@ -349,13 +390,21 @@ actor TgMediaFileCache {
                   vals.isRegularFile == true else { continue }
             let size = Int64(vals.fileSize ?? 0)
             total += size
-            entries.append(Entry(url: fileURL, size: size, mtime: vals.contentModificationDate ?? .distantPast))
+            entries.append(Entry(
+                url: fileURL,
+                canonicalURL: Self.canonicalURL(fileURL),
+                size: size,
+                mtime: vals.contentModificationDate ?? .distantPast
+            ))
         }
         guard total > limitBytes else { return }
         let target = Int64(Double(limitBytes) * targetRatio)
         entries.sort { $0.mtime < $1.mtime }
         for entry in entries {
             guard total > target else { break }
+            if exemptURLs.contains(entry.canonicalURL) {
+                continue
+            }
             try? fm.removeItem(at: entry.url)
             total -= entry.size
         }
@@ -421,19 +470,48 @@ actor TgImageCache {
             }
             var req = URLRequest(url: fullURL)
             req.timeoutInterval = 30
+            req.cachePolicy = .reloadIgnoringLocalCacheData
             if !api.token.isEmpty {
                 req.setValue("Bearer \(api.token)", forHTTPHeaderField: "Authorization")
             }
-            let (data, resp) = try await api.session.data(for: req)
+            let (bytes, resp) = try await api.session.bytes(for: req)
             guard let http = resp as? HTTPURLResponse else {
                 throw SharedImageCacheError.httpStatus(0)
             }
             guard (200..<300).contains(http.statusCode) else {
                 throw SharedImageCacheError.httpStatus(http.statusCode)
             }
-            if http.expectedContentLength > Int64(maxBytes) || data.count > maxBytes {
+            if http.expectedContentLength > Int64(maxBytes) {
                 throw SharedImageCacheError.payloadTooLarge(limitBytes: maxBytes)
             }
+
+            let initialCapacity: Int = http.expectedContentLength > 0
+                ? min(Int(http.expectedContentLength), maxBytes)
+                : 32 * 1024
+            var data = Data()
+            data.reserveCapacity(initialCapacity)
+            var chunk: [UInt8] = []
+            chunk.reserveCapacity(16 * 1024)
+
+            for try await byte in bytes {
+                chunk.append(byte)
+                if chunk.count >= 16 * 1024 {
+                    try Task.checkCancellation()
+                    if data.count + chunk.count > maxBytes {
+                        throw SharedImageCacheError.payloadTooLarge(limitBytes: maxBytes)
+                    }
+                    data.append(contentsOf: chunk)
+                    chunk.removeAll(keepingCapacity: true)
+                }
+            }
+            if !chunk.isEmpty {
+                try Task.checkCancellation()
+                if data.count + chunk.count > maxBytes {
+                    throw SharedImageCacheError.payloadTooLarge(limitBytes: maxBytes)
+                }
+                data.append(contentsOf: chunk)
+            }
+
             guard let decoded = await SharedImageDiskCache.decodeImageForDisplay(data) else {
                 throw SharedImageCacheError.decodeFailed
             }
@@ -461,6 +539,7 @@ actor TgImageCache {
     func clear() async {
         await diskCache.clear()
         await fileCache.clear()
+        URLCache.shared.removeAllCachedResponses()
     }
 
     /// Joins `relativePath` and optional `queryItems` onto `baseURL` via `URLComponents` + `URLQueryItem`.

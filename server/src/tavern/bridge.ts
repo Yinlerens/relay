@@ -79,6 +79,8 @@ export {
 const DEFAULT_EVAL_TIMEOUT_MS = 15_000;
 const LONG_EVAL_TIMEOUT_MS = 30_000;
 const DEFAULT_LAUNCH_TIMEOUT_MS = 30_000;
+const DISPOSE_CLOSE_TIMEOUT_MS = 5_000;
+const MAX_TAVERN_ERROR_BODY_CHARS = 256 * 1024;
 
 export interface TavernBridgeOptions {
   playwrightLoader?: () => Promise<PwModule>;
@@ -501,7 +503,7 @@ export class TavernBridge implements TavernBridgeLike {
     page.on("response", (rawRes: unknown) => {
       const active = this.pageToSession.get(page);
       if (!active || !this.sessions.includes(active)) return;
-      const res = rawRes as PwResponse | undefined;
+      const res = rawRes as (PwResponse & { finished?: () => Promise<unknown> }) | undefined;
       if (!res || typeof res.status !== "function" || typeof res.url !== "function") return;
       const url = res.url();
       if (
@@ -516,16 +518,51 @@ export class TavernBridge implements TavernBridgeLike {
       const contentType = String(
         hdrs["content-type"] || hdrs["Content-Type"] || ""
       ).toLowerCase();
-      if (status < 400 && !contentType.includes("json") && !contentType.includes("event-stream")) {
+      const isJson = contentType.includes("json");
+      const isSse = contentType.includes("event-stream");
+      if (status < 400 && !isJson && !isSse) {
         return;
       }
-      void res
-        .text()
-        .catch(() => "")
-        .then((body) => {
+      const rawContentLen = hdrs["content-length"] || hdrs["Content-Length"];
+      const declaredLen =
+        typeof rawContentLen === "string" && /^\d+$/.test(rawContentLen.trim())
+          ? Number(rawContentLen.trim())
+          : null;
+      if (status < 400 && declaredLen !== null && declaredLen > MAX_TAVERN_ERROR_BODY_CHARS) {
+        return;
+      }
+
+      const deltaKeyAtStart = active.lastDeltaKey;
+      void (async () => {
+        try {
+          if (status < 400 && isSse) {
+            if (typeof res.finished === "function") {
+              await res.finished().catch(() => {});
+            }
+            const afterFinish = this.pageToSession.get(page);
+            if (!afterFinish || !this.sessions.includes(afterFinish)) return;
+            // Skip buffering multi-MB successful SSE streams when live streaming text was already produced
+            if (afterFinish.lastDeltaKey !== deltaKeyAtStart && afterFinish.lastDeltaKey !== "") {
+              return;
+            }
+          }
+          const rawBody = await res.text().catch(() => "");
+          if (!rawBody) return;
           const current = this.pageToSession.get(page);
           if (!current || !this.sessions.includes(current)) return;
-          const extracted = extractTavernResponseError(status, contentType, body);
+          if (
+            status < 400 &&
+            isSse &&
+            current.lastDeltaKey !== deltaKeyAtStart &&
+            current.lastDeltaKey !== ""
+          ) {
+            return;
+          }
+          const boundedBody =
+            rawBody.length > MAX_TAVERN_ERROR_BODY_CHARS
+              ? rawBody.slice(0, MAX_TAVERN_ERROR_BODY_CHARS)
+              : rawBody;
+          const extracted = extractTavernResponseError(status, contentType, boundedBody);
           if (extracted) {
             this.emitTavernError(
               current,
@@ -534,15 +571,21 @@ export class TavernBridge implements TavernBridgeLike {
               extracted.kind
             );
           }
-        });
+        } catch {
+          // ignore transient response read failure
+        }
+      })();
     });
 
-    page.on("close", () => {
+    const detachDeadPage = (isCrash: boolean) => {
       const active = this.pageToSession.get(page);
       this.pageToSession.delete(page);
       if (!active) return;
       this.cleanupSessionTimers(active);
       active.ready = false;
+      active.isGenerating = false;
+      active.sawLiveGenerating = false;
+      active.generationStartedAt = 0;
       const idx = this.sessions.indexOf(active);
       if (idx !== -1) {
         this.sessions.splice(idx, 1);
@@ -551,10 +594,24 @@ export class TavernBridge implements TavernBridgeLike {
         const nextAlive = this.liveSessions().find((s) => s.ready && s.characterId !== null);
         this.focusedCharacterId = nextAlive?.characterId ?? null;
       }
+      if (isCrash) {
+        if (!page.isClosed()) {
+          void page.close().catch(() => {});
+        }
+        if (this.liveSessions().filter((s) => s.ready).length === 0) {
+          this.ready = false;
+          this.lastError = "酒馆浏览器标签页渲染进程崩溃，将在下次请求自动恢复";
+        }
+      } else if (this.liveSessions().filter((s) => s.ready).length === 0) {
+        this.ready = false;
+      }
       if (!this.disposed) {
         this.emitStatus();
       }
-    });
+    };
+
+    page.on("close", () => detachDeadPage(false));
+    page.on("crash", () => detachDeadPage(true));
 
     try {
       await page.exposeFunction("__relayTavernEvent", (name: unknown, payload: unknown) => {
@@ -769,12 +826,16 @@ export class TavernBridge implements TavernBridgeLike {
       }
     } catch (err) {
       if (hadExistingContext && allowClosedContextRetry && !this.disposed && isClosedContextError(err)) {
+        const oldContext = this.context;
         this.context = null;
         for (const s of this.sessions) {
           this.cleanupSessionTimers(s);
           s.ready = false;
         }
         this.sessions = [];
+        if (oldContext) {
+          await oldContext.close().catch(() => {});
+        }
         await this.launchAndConnect(false);
         return;
       }
@@ -1415,15 +1476,49 @@ export class TavernBridge implements TavernBridgeLike {
     if (session.renderRefreshTimer) {
       clearTimeout(session.renderRefreshTimer);
     }
+    const expectedCharId = session.characterId;
     session.renderRefreshTimer = setTimeout(() => {
       session.renderRefreshTimer = null;
-      if (!this.disposed && !session.isGenerating && session.ready && !session.page.isClosed()) {
-        void this.extractChatState(session)
-          .then((state) => {
-            this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state });
-          })
-          .catch(() => {});
+      if (
+        this.disposed ||
+        session.isGenerating ||
+        !session.ready ||
+        session.page.isClosed() ||
+        !this.sessions.includes(session)
+      ) {
+        return;
       }
+      if (expectedCharId !== null && session.characterId !== expectedCharId) {
+        return;
+      }
+      this.claimSession(session, expectedCharId);
+      void this.enqueueOnSession(session, async () => {
+        try {
+          if (
+            this.disposed ||
+            session.isGenerating ||
+            !session.ready ||
+            session.page.isClosed() ||
+            !this.sessions.includes(session)
+          ) {
+            return;
+          }
+          if (expectedCharId !== null && session.characterId !== expectedCharId) {
+            return;
+          }
+          const state = await this.extractChatState(session);
+          if (
+            expectedCharId !== null &&
+            state.character &&
+            state.character.id !== expectedCharId
+          ) {
+            return;
+          }
+          this.sessionManager.emitExternal("tavern_chat_updated", "tavern", { state });
+        } finally {
+          this.releaseSessionClaim(session);
+        }
+      }).catch(() => {});
     }, 350);
     session.renderRefreshTimer.unref();
   }
@@ -1619,82 +1714,159 @@ export class TavernBridge implements TavernBridgeLike {
 
   private scheduleFinalization(session: TavernPageSession, notifyBark: boolean): void {
     this.clearFinalizationTimers(session);
+    const expectedCharId = session.characterId;
     // Wait 450ms for MVU & JS-Slash-Runner scripts to finish mutating DOM/variables
     session.finalizeTimer = setTimeout(() => {
       session.finalizeTimer = null;
-      void this.runFinalization(session, notifyBark);
+      void this.runFinalization(session, notifyBark, expectedCharId);
     }, 450);
     session.finalizeTimer.unref();
   }
 
-  private async runFinalization(session: TavernPageSession, notifyBark: boolean): Promise<void> {
-    if (this.disposed || !session.ready || session.page.isClosed()) return;
-    session.isGenerating = false;
-    session.sawLiveGenerating = false;
-    session.generationStartedAt = 0;
-    try {
-      const state = await this.extractChatState(session);
-      const emittedCharId = state.character?.id ?? session.characterId;
-      const lastMsg = state.messages[state.messages.length - 1] ?? null;
-      if (lastMsg) {
-        if (!lastMsg.isUser) {
-          session.lastGenerationError = null;
-        }
-        lastMsg.isStreaming = false;
-        this.sessionManager.emitExternal("tavern_message_finalized", "tavern", {
-          characterId: emittedCharId,
-          chatFile: state.chatFile,
-          message: lastMsg,
-          variables: state.variables,
-          isGenerating: false,
-        });
-      }
-      this.emitStatus();
-      this.markLocalMutationAndSnapshot(session);
-
-      if (notifyBark && lastMsg && !lastMsg.isUser) {
-        const barkUrl = this.db.getSetting("bark_url");
-        if (barkUrl) {
-          const preview =
-            lastMsg.rawText.replace(/\s+/g, " ").trim().slice(0, 90) || "新回复已生成";
-          void sendBarkNotification(
-            barkUrl,
-            `酒馆 · ${state.character?.name || lastMsg.name || "角色"}`,
-            preview
-          );
-        }
-      }
-
-      // Re-check 1200ms later for delayed DOM/iframe scripts (MVU/JS-Slash-Runner)
-      if (lastMsg) {
-        const prevMesId = lastMsg.mesId;
-        const prevHash = lastMsg.renderedHash;
-        session.delayedCheckTimer = setTimeout(() => {
-          session.delayedCheckTimer = null;
-          if (this.disposed || session.isGenerating || !session.ready || session.page.isClosed()) {
-            return;
-          }
-          void this.extractChatState(session)
-            .then((nextState) => {
-              const updated = nextState.messages.find((m) => m.mesId === prevMesId);
-              if (updated && updated.renderedHash !== prevHash) {
-                updated.isStreaming = false;
-                this.sessionManager.emitExternal("tavern_message_finalized", "tavern", {
-                  characterId: nextState.character?.id ?? session.characterId,
-                  chatFile: nextState.chatFile,
-                  message: updated,
-                  variables: nextState.variables,
-                  isGenerating: false,
-                });
-              }
-            })
-            .catch(() => {});
-        }, 1200);
-        session.delayedCheckTimer.unref();
-      }
-    } catch {
-      this.emitStatus();
+  private async runFinalization(
+    session: TavernPageSession,
+    notifyBark: boolean,
+    expectedCharId: number | null = session.characterId
+  ): Promise<void> {
+    if (
+      this.disposed ||
+      !session.ready ||
+      session.page.isClosed() ||
+      !this.sessions.includes(session)
+    ) {
+      return;
     }
+    if (expectedCharId !== null && session.characterId !== null && session.characterId !== expectedCharId) {
+      return;
+    }
+
+    this.claimSession(session, expectedCharId);
+    await this.enqueueOnSession(session, async () => {
+      try {
+        if (
+          this.disposed ||
+          !session.ready ||
+          session.page.isClosed() ||
+          !this.sessions.includes(session)
+        ) {
+          return;
+        }
+        if (
+          expectedCharId !== null &&
+          session.characterId !== null &&
+          session.characterId !== expectedCharId
+        ) {
+          return;
+        }
+
+        session.isGenerating = false;
+        session.sawLiveGenerating = false;
+        session.generationStartedAt = 0;
+
+        const state = await this.extractChatState(session);
+        const emittedCharId = state.character?.id ?? session.characterId;
+        if (expectedCharId !== null && emittedCharId !== null && emittedCharId !== expectedCharId) {
+          this.emitStatus();
+          return;
+        }
+
+        const lastMsg = state.messages[state.messages.length - 1] ?? null;
+        if (lastMsg) {
+          if (!lastMsg.isUser) {
+            session.lastGenerationError = null;
+          }
+          lastMsg.isStreaming = false;
+          this.sessionManager.emitExternal("tavern_message_finalized", "tavern", {
+            characterId: emittedCharId,
+            chatFile: state.chatFile,
+            message: lastMsg,
+            variables: state.variables,
+            isGenerating: false,
+          });
+        }
+        this.emitStatus();
+        this.markLocalMutationAndSnapshot(session);
+
+        if (notifyBark && lastMsg && !lastMsg.isUser) {
+          const barkUrl = this.db.getSetting("bark_url");
+          if (barkUrl) {
+            const preview =
+              lastMsg.rawText.replace(/\s+/g, " ").trim().slice(0, 90) || "新回复已生成";
+            void sendBarkNotification(
+              barkUrl,
+              `酒馆 · ${state.character?.name || lastMsg.name || "角色"}`,
+              preview
+            );
+          }
+        }
+
+        // Re-check 1200ms later for delayed DOM/iframe scripts (MVU/JS-Slash-Runner)
+        if (lastMsg) {
+          const prevMesId = lastMsg.mesId;
+          const prevHash = lastMsg.renderedHash;
+          const delayExpectedCharId = emittedCharId;
+          session.delayedCheckTimer = setTimeout(() => {
+            session.delayedCheckTimer = null;
+            if (
+              this.disposed ||
+              session.isGenerating ||
+              !session.ready ||
+              session.page.isClosed() ||
+              !this.sessions.includes(session)
+            ) {
+              return;
+            }
+            if (delayExpectedCharId !== null && session.characterId !== delayExpectedCharId) {
+              return;
+            }
+            this.claimSession(session, delayExpectedCharId);
+            void this.enqueueOnSession(session, async () => {
+              try {
+                if (
+                  this.disposed ||
+                  session.isGenerating ||
+                  !session.ready ||
+                  session.page.isClosed() ||
+                  !this.sessions.includes(session)
+                ) {
+                  return;
+                }
+                if (delayExpectedCharId !== null && session.characterId !== delayExpectedCharId) {
+                  return;
+                }
+                const nextState = await this.extractChatState(session);
+                const nextCharId = nextState.character?.id ?? session.characterId;
+                if (
+                  delayExpectedCharId !== null &&
+                  nextCharId !== null &&
+                  nextCharId !== delayExpectedCharId
+                ) {
+                  return;
+                }
+                const updated = nextState.messages.find((m) => m.mesId === prevMesId);
+                if (updated && updated.renderedHash !== prevHash) {
+                  updated.isStreaming = false;
+                  this.sessionManager.emitExternal("tavern_message_finalized", "tavern", {
+                    characterId: nextCharId,
+                    chatFile: nextState.chatFile,
+                    message: updated,
+                    variables: nextState.variables,
+                    isGenerating: false,
+                  });
+                }
+              } finally {
+                this.releaseSessionClaim(session);
+              }
+            }).catch(() => {});
+          }, 1200);
+          session.delayedCheckTimer.unref();
+        }
+      } catch {
+        this.emitStatus();
+      } finally {
+        this.releaseSessionClaim(session);
+      }
+    });
   }
 
   private async extractCharactersInternal(session: TavernPageSession): Promise<TavernCharacter[]> {
@@ -2174,6 +2346,14 @@ export class TavernBridge implements TavernBridgeLike {
             const freshAfterDelete = await this.enqueueOnSession(idlePrimary, () =>
               this.extractCharactersInternal(idlePrimary)
             );
+            // Reconcile surviving (generating/claimed) tabs after character index shifts
+            for (const sess of this.liveSessions()) {
+              if (!sess.characterAvatar) continue;
+              const moved = freshAfterDelete.find((c) => c.avatar === sess.characterAvatar);
+              if (moved && moved.id !== sess.characterId) {
+                sess.characterId = moved.id;
+              }
+            }
             if (focusedAvatarBefore) {
               const movedFocus = freshAfterDelete.find((c) => c.avatar === focusedAvatarBefore);
               this.focusedCharacterId = movedFocus ? movedFocus.id : idlePrimary.characterId;
@@ -2534,6 +2714,7 @@ export class TavernBridge implements TavernBridgeLike {
 
     if (stopped || wasGenerating) {
       this.stopStreamPolling(session);
+      this.clearFinalizationTimers(session);
       session.isGenerating = false;
       session.sawLiveGenerating = false;
       session.generationStartedAt = 0;
@@ -2746,7 +2927,7 @@ export class TavernBridge implements TavernBridgeLike {
   ): Promise<{ ok: true; state: TavernChatState }> {
     return this.runActionOnSession(
       characterId,
-      { isWrite: true, allowWhileGenerating: true },
+      { isWrite: true, allowWhileGenerating: false },
       async (session) => {
         await this.evaluateWithTimeout<void, number>(
           session.page,
@@ -2844,10 +3025,17 @@ export class TavernBridge implements TavernBridgeLike {
     this.context = null;
     this.ready = false;
     if (ctx) {
+      let timer: NodeJS.Timeout | null = null;
       try {
-        await ctx.close();
-      } catch {
-        // ignore close failure
+        await Promise.race([
+          ctx.close().catch(() => {}),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, DISPOSE_CLOSE_TIMEOUT_MS);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
       }
     }
   }

@@ -164,7 +164,12 @@ extension AppStore {
     }
 
     func fetchWorkspaces(forAgent agentId: String? = nil) async -> [String] {
-        let targetApi = agentId.flatMap { api(forAgent: $0) } ?? api
+        let targetApi: RelayAPI?
+        if let agentId {
+            targetApi = api(forAgent: agentId)
+        } else {
+            targetApi = api
+        }
         guard let targetApi else { return [] }
         return (try? await targetApi.workspaces()) ?? []
     }
@@ -296,7 +301,12 @@ extension AppStore {
     }
 
     func upload(sessionId: String? = nil, data: Data, filename: String, mimeType: String) async throws -> Attachment {
-        let targetApi = sessionId.flatMap { api(forSession: $0) } ?? api
+        let targetApi: RelayAPI?
+        if let sessionId {
+            targetApi = api(forSession: sessionId)
+        } else {
+            targetApi = api
+        }
         guard let targetApi else { throw RelayAPIError.invalidURL }
         return try await targetApi.upload(data: data, filename: filename, mimeType: mimeType)
     }

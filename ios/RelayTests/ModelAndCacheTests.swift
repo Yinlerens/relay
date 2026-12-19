@@ -130,14 +130,15 @@ final class ModelAndCacheTests: XCTestCase {
             let store = AppStore()
             let session = SessionSummary(id: "local-sess-1", agentId: "local-agent", title: "Local", cwd: "C:\\Users\\dev\\workspace")
             store.upsertSession(session, isLocal: true)
+            let routeId = "local::local-sess-1"
             let msg = Message(
                 id: "msg-a1",
-                sessionId: "local-sess-1",
+                sessionId: routeId,
                 role: .assistant,
                 content: "成片如下",
                 status: "streaming"
             )
-            store.messages["local-sess-1"] = [msg]
+            store.messages[routeId] = [msg]
 
             let liveEvent = Data(#"""
             {
@@ -152,7 +153,7 @@ final class ModelAndCacheTests: XCTestCase {
             }
             """#.utf8)
             store.handleSocketData(liveEvent, isLocal: true)
-            XCTAssertEqual(store.messages["local-sess-1"]?.first?.attachments.map(\.id), ["att-1"])
+            XCTAssertEqual(store.messages[routeId]?.first?.attachments.map(\.id), ["att-1"])
 
             let completedEvent = Data(#"""
             {
@@ -169,8 +170,8 @@ final class ModelAndCacheTests: XCTestCase {
             }
             """#.utf8)
             store.handleSocketData(completedEvent, isLocal: true)
-            XCTAssertEqual(store.messages["local-sess-1"]?.first?.attachments.map(\.id), ["att-1", "att-2"])
-            XCTAssertEqual(store.messages["local-sess-1"]?.first?.status, "completed")
+            XCTAssertEqual(store.messages[routeId]?.first?.attachments.map(\.id), ["att-1", "att-2"])
+            XCTAssertEqual(store.messages[routeId]?.first?.status, "completed")
         }
     }
 }

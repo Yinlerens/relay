@@ -66,7 +66,15 @@ actor WuwaJSEngine {
     // MARK: - Gacha
 
     func buildAllPools(pulls: [WuwaPullRecord]) throws -> [WuwaPoolHistory] {
-        let pullsJSON = try encodeString(pulls)
+        // `waveshelf-engine.js` sorts same-second ties by `occurrence` before `id`.
+        // Project intra-second chronological `seq` onto the transient JS input without mutating persisted IDs.
+        let projected = pulls.map { rec -> WuwaPullRecord in
+            guard let seq = rec.seq, seq > 0 else { return rec }
+            var copy = rec
+            copy.occurrence = seq
+            return copy
+        }
+        let pullsJSON = try encodeString(projected)
         return try callJSON("buildAllPoolsJSON", args: [pullsJSON], as: [WuwaPoolHistory].self)
     }
 
@@ -108,7 +116,7 @@ actor WuwaJSEngine {
         budgetGold: Int,
         options: WuwaCalcOptions,
         overrides: [String: WuwaSlotSandboxOverride]
-    ) throws -> WuwaMultiGoldBundle {
+    ) throws -> WuwaMultiGoldBundle? {
         struct Payload: Encodable {
             var presetId: String
             var detailsByRoleId: [String: WuwaResonatorDetail]
@@ -123,7 +131,7 @@ actor WuwaJSEngine {
             options: options,
             overrides: overrides
         ))
-        return try callJSON("evaluateMultiGoldJSON", args: [json], as: WuwaMultiGoldBundle.self)
+        return try callOptionalJSON("evaluateMultiGoldJSON", args: [json], as: WuwaMultiGoldBundle.self)
     }
 
     func evaluateSandboxLadders(
@@ -268,7 +276,7 @@ actor WuwaJSEngine {
         return String(data: data, encoding: .utf8) ?? "{}"
     }
 
-    private func rawCall(_ method: String, args: [Any]) throws -> String {
+    private func rawCall(_ method: String, args: [Any], allowNullOrUndefined: Bool = false) throws -> String? {
         try Task.checkCancellation()
         let ctx = try ensureContext()
         try Task.checkCancellation()
@@ -284,22 +292,34 @@ actor WuwaJSEngine {
         if let exc = ctx.exception, !exc.isUndefined {
             throw WuwaJSError.exception(exc.toString() ?? "Unknown JS error")
         }
-        guard let str = result?.toString() else {
+        guard let result, !result.isUndefined, !result.isNull else {
+            if allowNullOrUndefined {
+                return nil
+            }
+            throw WuwaJSError.emptyResult
+        }
+        guard let str = result.toString() else {
+            if allowNullOrUndefined {
+                return nil
+            }
             throw WuwaJSError.emptyResult
         }
         return str
     }
 
     private func callJSON<T: Decodable>(_ method: String, args: [Any], as type: T.Type) throws -> T {
-        let raw = try rawCall(method, args: args)
-        guard let data = raw.data(using: .utf8) else {
+        guard let raw = try rawCall(method, args: args, allowNullOrUndefined: false),
+              let data = raw.data(using: .utf8) else {
             throw WuwaJSError.emptyResult
         }
         return try decoder.decode(T.self, from: data)
     }
 
     private func callOptionalJSON<T: Decodable>(_ method: String, args: [Any], as type: T.Type) throws -> T? {
-        let raw = try rawCall(method, args: args).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rawValue = try rawCall(method, args: args, allowNullOrUndefined: true) else {
+            return nil
+        }
+        let raw = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.isEmpty || raw == "null" || raw == "undefined" {
             return nil
         }

@@ -177,6 +177,24 @@ final class RelaySocket {
         min(30.0, pow(2.0, Double(min(max(attempt, 1), 6))) * 0.5)
     }
 
+    /// Pure classification helper for WebSocket close codes that indicate permanent auth failure.
+    nonisolated static func isAuthFailureCloseCode(_ rawCloseCode: Int) -> Bool {
+        rawCloseCode == 4001 || rawCloseCode == 4003
+    }
+
+    /// Testable entry point for applying a WebSocket close code (e.g. 1008, 4008, 4001, 4003).
+    func handleCloseCode(_ rawCloseCode: Int, statusCode: Int? = nil) {
+        if Self.isAuthFailureStatus(statusCode), let code = statusCode {
+            handleAuthFailure(statusCode: code)
+            return
+        }
+        if Self.isAuthFailureCloseCode(rawCloseCode) {
+            handleAuthFailure(statusCode: rawCloseCode == 4003 ? 403 : 401)
+            return
+        }
+        handleFailure()
+    }
+
     /// Testable entry point for applying an HTTP handshake completion status.
     func handleHandshakeCompletionStatus(_ statusCode: Int?, hasError: Bool) {
         if Self.isAuthFailureStatus(statusCode), let code = statusCode {
@@ -222,8 +240,11 @@ final class RelaySocket {
             handleAuthFailure(statusCode: code)
             return
         }
-        if closeCode == .policyViolation {
-            handleAuthFailure(statusCode: 401)
+        // Only explicit custom auth close codes (4001/4003) halt reconnects permanently.
+        // Standard 1008 (.policyViolation) and custom 4008 (server backpressure) reconnect with backoff.
+        let rawCloseCode = closeCode.rawValue
+        if Self.isAuthFailureCloseCode(rawCloseCode) {
+            handleAuthFailure(statusCode: rawCloseCode == 4003 ? 403 : 401)
             return
         }
         handleFailure()

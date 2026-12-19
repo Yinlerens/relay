@@ -136,6 +136,10 @@ struct TgRootView: View {
         .task(id: tg.api?.cacheScopeKey ?? "") {
             await tg.bootstrapIfNeeded()
         }
+        .onChange(of: tg.showArchived) { _, _ in
+            guard tg.status?.isReady == true else { return }
+            Task { await tg.loadDialogs(refresh: false) }
+        }
         .task(id: searchText) {
             let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
@@ -811,7 +815,6 @@ struct TgDialogRowView: View {
 
 struct TgLoginView: View {
     @Environment(TgStore.self) private var tg
-    @Environment(\.openURL) private var openURL
 
     enum LoginTab: String, CaseIterable {
         case qr = "扫码登录"
@@ -887,6 +890,20 @@ struct TgLoginView: View {
             .padding(.bottom, 32)
         }
         .scrollDismissesKeyboard(.interactively)
+        .onChange(of: tg.status?.state) { _, newState in
+            if newState == "ready" || newState == "unconfigured" {
+                clearSensitiveInputs()
+            }
+        }
+        .onDisappear {
+            clearSensitiveInputs()
+        }
+    }
+
+    private func clearSensitiveInputs() {
+        code = ""
+        password = ""
+        customApiHash = ""
     }
 
     private var phoneCard: some View {
@@ -899,6 +916,8 @@ struct TgLoginView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button("重填号码") {
+                        code = ""
+                        password = ""
                         Task { await tg.logout() }
                     }
                     .font(.system(size: 12.5, weight: .semibold))
@@ -918,7 +937,9 @@ struct TgLoginView: View {
                     .background(RoundedRectangle(cornerRadius: 12).fill(Palette.fieldFill))
 
                 Button {
-                    Task { await tg.submitPhoneCode(code: code) }
+                    let submittedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                    code = ""
+                    Task { await tg.submitPhoneCode(code: submittedCode) }
                 } label: {
                     HStack(spacing: 8) {
                         if tg.isAuthenticating { ProgressView().tint(.white) }
@@ -980,9 +1001,19 @@ struct TgLoginView: View {
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
 
-                if let deepURL = URL(string: qrUrl) {
+                if let deepURL = TgURLRouter.validatedQRLoginURL(from: qrUrl) {
                     Button {
-                        openURL(deepURL)
+                        let store = tg
+                        if UIApplication.shared.canOpenURL(deepURL) {
+                            Task { @MainActor in
+                                let opened = await UIApplication.shared.open(deepURL)
+                                if !opened {
+                                    store.onBanner("无法唤起本机 Telegram，请改用其他设备的 Telegram 扫码登录", true)
+                                }
+                            }
+                        } else {
+                            store.onBanner("本机未安装 Telegram 客户端，请改用电脑或另一台设备的 Telegram 扫码登录", true)
+                        }
                     } label: {
                         Label("直接唤起本机 Telegram 确认登录", systemImage: "arrow.up.forward.app.fill")
                             .font(.system(size: 14.5, weight: .semibold))
@@ -1035,7 +1066,9 @@ struct TgLoginView: View {
                 .background(RoundedRectangle(cornerRadius: 12).fill(Palette.fieldFill))
 
             Button {
-                Task { await tg.submitPassword(password: password) }
+                let submittedPassword = password
+                password = ""
+                Task { await tg.submitPassword(password: submittedPassword) }
             } label: {
                 HStack(spacing: 8) {
                     if tg.isAuthenticating { ProgressView().tint(.white) }
@@ -1073,10 +1106,13 @@ struct TgLoginView: View {
                     .background(RoundedRectangle(cornerRadius: 10).fill(Palette.fieldFill))
 
                 Button("保存 API 凭证") {
+                    let parsedApiId = Int(customApiId.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let submittedHash = customApiHash.trimmingCharacters(in: .whitespacesAndNewlines)
+                    customApiHash = ""
                     Task {
                         await tg.saveCustomCredentials(
-                            apiId: Int(customApiId.trimmingCharacters(in: .whitespaces)),
-                            apiHash: customApiHash.trimmingCharacters(in: .whitespaces)
+                            apiId: parsedApiId,
+                            apiHash: submittedHash.isEmpty ? nil : submittedHash
                         )
                     }
                 }

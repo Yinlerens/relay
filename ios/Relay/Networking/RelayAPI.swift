@@ -36,11 +36,32 @@ struct MediaTicketResponse: Decodable, Sendable, Equatable {
 struct RelayAPI: Sendable {
     static let defaultMaxAssetBytes: Int = 32 * 1024 * 1024
 
+    /// Authenticated control-plane session with disk/memory `URLCache` and shared cookies disabled
+    /// so private API responses and auth headers never leak into `URLCache.shared`.
+    static let defaultSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
+
+    /// Isolated ephemeral session for external non-Relay assets (no cookies, no `URLCache`, no Bearer auth).
+    private static let externalAssetSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
+
     let baseURL: URL
     let token: String
     let session: URLSession
 
-    init(baseURL: URL, token: String, session: URLSession = .shared) {
+    init(baseURL: URL, token: String, session: URLSession = RelayAPI.defaultSession) {
         self.baseURL = baseURL
         self.token = token
         self.session = session
@@ -150,6 +171,7 @@ struct RelayAPI: Sendable {
         var request = URLRequest(url: url(path, queryItems: queryItems))
         request.httpMethod = method
         request.timeoutInterval = 60
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         if !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
@@ -157,15 +179,16 @@ struct RelayAPI: Sendable {
         return request
     }
 
-    private func sendRaw(
-        _ request: URLRequest,
-        maxBytes: Int = RelayAPI.defaultMaxAssetBytes,
-        fallbackErrorMessage: String? = nil
+    /// Streams response bytes incrementally while enforcing `maxBytes` before RAM spikes can trigger OOM.
+    static func readBytesWithLimit(
+        for request: URLRequest,
+        using session: URLSession,
+        maxBytes: Int
     ) async throws -> (data: Data, http: HTTPURLResponse) {
-        let data: Data
+        let asyncBytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (asyncBytes, response) = try await session.bytes(for: request)
         } catch let error as URLError {
             throw RelayAPIError.transport(Self.describe(error))
         } catch {
@@ -175,8 +198,79 @@ struct RelayAPI: Sendable {
         guard let http = response as? HTTPURLResponse else {
             throw RelayAPIError.transport("无效的响应")
         }
+
+        let isSuccess = (200..<300).contains(http.statusCode)
+        let effectiveLimit = isSuccess ? maxBytes : 256 * 1024
+        if isSuccess, maxBytes > 0, http.expectedContentLength > Int64(maxBytes) {
+            throw RelayAPIError.transport("响应数据超过大小限制（\(max(1, maxBytes / (1024 * 1024))) MB）")
+        }
+
+        var data = Data()
+        if http.expectedContentLength > 0 {
+            let cap = effectiveLimit > 0 ? Int64(effectiveLimit) : Int64(2 * 1024 * 1024)
+            data.reserveCapacity(Int(min(http.expectedContentLength, min(cap, Int64(2 * 1024 * 1024)))))
+        }
+
+        var chunk: [UInt8] = []
+        chunk.reserveCapacity(16_384)
+        do {
+            for try await byte in asyncBytes {
+                chunk.append(byte)
+                if chunk.count >= 16_384 {
+                    if effectiveLimit > 0, data.count + chunk.count > effectiveLimit {
+                        if isSuccess {
+                            throw RelayAPIError.transport("响应数据超过大小限制（\(max(1, maxBytes / (1024 * 1024))) MB）")
+                        }
+                        break
+                    }
+                    data.append(contentsOf: chunk)
+                    chunk.removeAll(keepingCapacity: true)
+                }
+            }
+        } catch let apiError as RelayAPIError {
+            throw apiError
+        } catch let error as URLError {
+            throw RelayAPIError.transport(Self.describe(error))
+        } catch {
+            throw RelayAPIError.transport(error.localizedDescription)
+        }
+
+        if !chunk.isEmpty {
+            if effectiveLimit > 0, data.count + chunk.count > effectiveLimit {
+                if isSuccess {
+                    throw RelayAPIError.transport("响应数据超过大小限制（\(max(1, maxBytes / (1024 * 1024))) MB）")
+                }
+            } else {
+                data.append(contentsOf: chunk)
+            }
+        }
+
+        return (data, http)
+    }
+
+    private func sendRaw(
+        _ request: URLRequest,
+        using customSession: URLSession? = nil,
+        maxBytes: Int = RelayAPI.defaultMaxAssetBytes,
+        fallbackErrorMessage: String? = nil
+    ) async throws -> (data: Data, http: HTTPURLResponse) {
+        let (data, http) = try await Self.readBytesWithLimit(
+            for: request,
+            using: customSession ?? session,
+            maxBytes: maxBytes
+        )
         if http.statusCode == 401 {
-            throw RelayAPIError.unauthorized
+            let upstreamMarker = http.value(forHTTPHeaderField: "x-relay-upstream-error")?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if upstreamMarker.isEmpty {
+                throw RelayAPIError.unauthorized
+            }
+            let body = try? Self.decoder.decode(ServerErrorBody.self, from: data)
+            let message = body?.message
+                ?? body?.error
+                ?? fallbackErrorMessage
+                ?? "上游服务需要登录（401）"
+            throw RelayAPIError.server(status: 401, message: message)
         }
         guard (200..<300).contains(http.statusCode) else {
             let body = try? Self.decoder.decode(ServerErrorBody.self, from: data)
@@ -185,9 +279,6 @@ struct RelayAPI: Sendable {
                 ?? fallbackErrorMessage
                 ?? HTTPURLResponse.localizedString(forStatusCode: http.statusCode)
             throw RelayAPIError.server(status: http.statusCode, message: message)
-        }
-        if maxBytes > 0, http.expectedContentLength > Int64(maxBytes) || data.count > maxBytes {
-            throw RelayAPIError.transport("响应数据超过大小限制（\(maxBytes / (1024 * 1024)) MB）")
         }
         return (data, http)
     }
@@ -653,7 +744,7 @@ struct RelayAPI: Sendable {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw RelayAPIError.invalidURL }
 
-        if trimmed.hasPrefix("data:") {
+        if trimmed.lowercased().hasPrefix("data:") {
             guard trimmed.utf8.count <= maxBytes * 2 else {
                 throw RelayAPIError.transport("内嵌资源超过大小限制")
             }
@@ -677,12 +768,18 @@ struct RelayAPI: Sendable {
         }
 
         if trimmed.lowercased().hasPrefix("http://") || trimmed.lowercased().hasPrefix("https://") {
-            guard let externalURL = URL(string: trimmed) else { throw RelayAPIError.invalidURL }
+            guard let externalURL = URL(string: trimmed),
+                  let host = externalURL.host,
+                  !ConnectionCoordinator.isPrivateNetworkHost(host) else {
+                throw RelayAPIError.invalidURL
+            }
             var req = URLRequest(url: externalURL)
             req.timeoutInterval = 30
-            // Never attach Relay Bearer token to external hosts.
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            // Never attach Relay Bearer token or shared cookies/URLCache to external hosts.
             let (data, http) = try await sendRaw(
                 req,
+                using: Self.externalAssetSession,
                 maxBytes: maxBytes,
                 fallbackErrorMessage: "图片加载失败"
             )

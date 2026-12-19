@@ -442,7 +442,7 @@ struct WuwaGachaView: View {
                             get: { Double(bindable.plannerInput.astrite) },
                             set: {
                                 bindable.plannerInput.astrite = Int($0 / 160) * 160
-                                Task { await wuwa.recomputeGachaPlan() }
+                                wuwa.scheduleGachaPlanRecompute()
                             }
                         ),
                         in: 0...64000,
@@ -468,7 +468,7 @@ struct WuwaGachaView: View {
                 Toggle("角色池当前是大保底", isOn: $bindable.plannerInput.charGuaranteed)
                     .font(.system(size: 13.5))
                     .onChange(of: wuwa.plannerInput.charGuaranteed) { _, _ in
-                        Task { await wuwa.recomputeGachaPlan() }
+                        wuwa.scheduleGachaPlanRecompute()
                     }
 
                 HStack(spacing: 12) {
@@ -576,7 +576,7 @@ struct WuwaGachaView: View {
             Stepper("", value: value, in: range)
                 .labelsHidden()
                 .onChange(of: value.wrappedValue) { _, _ in
-                    Task { await wuwa.recomputeGachaPlan() }
+                    wuwa.scheduleGachaPlanRecompute()
                 }
         }
         .padding(.horizontal, 10)

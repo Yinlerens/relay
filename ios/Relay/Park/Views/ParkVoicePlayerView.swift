@@ -17,7 +17,18 @@ private final class ParkVoiceRedirectGuardDelegate: NSObject, URLSessionTaskDele
             completionHandler(nil)
             return
         }
-        completionHandler(request)
+        if let prevScheme = response.url?.scheme?.lowercased(),
+           prevScheme == "https",
+           nextURL.scheme?.lowercased() != "https" {
+            completionHandler(nil)
+            return
+        }
+        var sanitized = request
+        if response.url?.host?.lowercased() != nextURL.host?.lowercased() {
+            sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+            sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(sanitized)
     }
 }
 
@@ -48,6 +59,7 @@ final class ParkVoiceAudioEngine {
     private var onNextTrackCallback: ((ParkVoiceNode) -> Void)?
     private var currentWorkTitle: String = ""
     private var currentTrackTitle: String = ""
+    private var privacyRedacted: Bool = false
     @ObservationIgnored private let remoteCommandRegistrations = OSAllocatedUnfairLock(initialState: [ParkRemoteCommandRegistration]())
 
     var isRemoteChangePlaybackPositionRegistered: Bool {
@@ -149,6 +161,12 @@ final class ParkVoiceAudioEngine {
         Self.matchingCue(in: cues, at: seconds)?.text
     }
 
+    func setPrivacyRedacted(_ redacted: Bool) {
+        guard privacyRedacted != redacted else { return }
+        privacyRedacted = redacted
+        refreshNowPlayingElapsedIfActive()
+    }
+
     func play(
         track: ParkVoiceNode,
         streamURL: URL,
@@ -156,11 +174,13 @@ final class ParkVoiceAudioEngine {
         workTitle: String,
         siblings: [ParkVoiceNode],
         subtitleCues: [ParkSubtitleCue],
+        privacyRedacted: Bool = false,
         onSwitchTrack: @escaping (ParkVoiceNode) -> Void
     ) {
         cleanup()
         seekStabilizer.reset()
         configureAudioSessionAndRemoteCommands()
+        self.privacyRedacted = privacyRedacted
         currentTrack = track
         currentWorkTitle = workTitle
         currentTrackTitle = track.name
@@ -302,10 +322,18 @@ final class ParkVoiceAudioEngine {
         }
     }
 
+    private func effectiveNowPlayingTitles(workTitle: String, trackTitle: String) -> (title: String, album: String) {
+        if privacyRedacted {
+            return ("音频播放中", "Relay")
+        }
+        return (trackTitle, workTitle)
+    }
+
     private func updateNowPlaying(workTitle: String, trackTitle: String) {
+        let display = effectiveNowPlayingTitles(workTitle: workTitle, trackTitle: trackTitle)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
-            MPMediaItemPropertyTitle: trackTitle,
-            MPMediaItemPropertyAlbumTitle: workTitle,
+            MPMediaItemPropertyTitle: display.title,
+            MPMediaItemPropertyAlbumTitle: display.album,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
     }
@@ -316,9 +344,10 @@ final class ParkVoiceAudioEngine {
     }
 
     private func refreshNowPlayingElapsed(workTitle: String, trackTitle: String) {
+        let display = effectiveNowPlayingTitles(workTitle: workTitle, trackTitle: trackTitle)
         var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-        info[MPMediaItemPropertyTitle] = trackTitle
-        info[MPMediaItemPropertyAlbumTitle] = workTitle
+        info[MPMediaItemPropertyTitle] = display.title
+        info[MPMediaItemPropertyAlbumTitle] = display.album
         info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = currentSeconds
         if durationSeconds > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = durationSeconds
@@ -337,16 +366,25 @@ struct ParkVoicePlayerView: View {
     @State private var engine = ParkVoiceAudioEngine()
     @State private var folderStack: [(id: String, name: String)] = []
     @State private var nodes: [ParkVoiceNode] = []
+    @State private var folderPage = 1
+    @State private var folderHasNext = false
     @State private var isLoadingFolder = true
+    @State private var isLoadingMoreFolder = false
     @State private var folderError: String?
-    @State private var scriptPreviewText: String?
+    @State private var scriptPreviewLines: [String]?
     @State private var scriptPreviewTitle: String = ""
     @State private var videoNodeLaunch: ParkVideoLaunchContext?
     @State private var isScrubbing = false
     @State private var scrubSeconds: Double = 0
     @State private var audioLoadTask: Task<Void, Never>?
 
-    private static let textFetchSession: URLSession = {
+    nonisolated private static let maxTextAttachmentBytes = 5 * 1024 * 1024
+
+    private var isPrivacyRedacted: Bool {
+        parkStore.incognitoMode || parkStore.faceIdLockEnabled || parkStore.coverBlurEnabled
+    }
+
+    nonisolated private static let textFetchSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.httpShouldSetCookies = false
         cfg.httpCookieAcceptPolicy = .never
@@ -433,7 +471,7 @@ struct ParkVoicePlayerView: View {
                             Section("同步字幕 (\(engine.cues.count) 行 · 点击跳转)") {
                                 ScrollViewReader { proxy in
                                     ScrollView {
-                                        VStack(alignment: .leading, spacing: 8) {
+                                        LazyVStack(alignment: .leading, spacing: 8) {
                                             ForEach(engine.cues) { cue in
                                                 let active = (engine.activeCueId == cue.id)
                                                 Button {
@@ -522,6 +560,25 @@ struct ParkVoicePlayerView: View {
                                     .padding(.vertical, 2)
                                 }
                             }
+
+                            if folderHasNext, let curFolder = folderStack.last {
+                                Button {
+                                    Task { await loadMoreFolderItems(id: curFolder.id) }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Spacer()
+                                        if isLoadingMoreFolder {
+                                            ProgressView().controlSize(.small)
+                                        }
+                                        Text(isLoadingMoreFolder ? "正在加载更多…" : "加载更多文件")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundStyle(ParkTheme.tint)
+                                        Spacer()
+                                    }
+                                    .padding(.vertical, 6)
+                                }
+                                .disabled(isLoadingMoreFolder)
+                            }
                         }
                     }
                 }
@@ -537,23 +594,28 @@ struct ParkVoicePlayerView: View {
             }
             .sheet(
                 isPresented: Binding(
-                    get: { scriptPreviewText != nil },
-                    set: { if !$0 { scriptPreviewText = nil } }
+                    get: { scriptPreviewLines != nil },
+                    set: { if !$0 { scriptPreviewLines = nil } }
                 )
             ) {
                 NavigationStack {
                     ScrollView {
-                        Text(scriptPreviewText ?? "")
-                            .font(.system(size: 14.5))
-                            .lineSpacing(6)
-                            .padding(18)
-                            .textSelection(.enabled)
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array((scriptPreviewLines ?? []).enumerated()), id: \.offset) { _, line in
+                                Text(line.isEmpty ? " " : line)
+                                    .font(.system(size: 14.5))
+                                    .lineSpacing(5)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        .padding(18)
                     }
                     .navigationTitle(scriptPreviewTitle)
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .topBarTrailing) {
-                            Button("关闭") { scriptPreviewText = nil }
+                            Button("关闭") { scriptPreviewLines = nil }
                         }
                     }
                 }
@@ -561,7 +623,11 @@ struct ParkVoicePlayerView: View {
             .fullScreenCover(item: $videoNodeLaunch) { ctx in
                 ParkVideoPlayerView(workItem: workDetail.item, episodeId: ctx.episodeId, episodeTitle: ctx.title)
             }
+            .onChange(of: isPrivacyRedacted) { _, redacted in
+                engine.setPrivacyRedacted(redacted)
+            }
             .task {
+                engine.setPrivacyRedacted(isPrivacyRedacted)
                 if folderStack.isEmpty {
                     let rootId = workDetail.voiceRoot?.id ?? "_"
                     let rootName = workDetail.voiceRoot?.name ?? "根目录"
@@ -754,7 +820,10 @@ struct ParkVoicePlayerView: View {
 
     private func loadFolder(id: String) async {
         isLoadingFolder = true
+        isLoadingMoreFolder = false
         folderError = nil
+        folderPage = 1
+        folderHasNext = false
         do {
             let res = try await parkStore.loadVoiceDirectory(
                 sourceKey: workDetail.item.sourceKey,
@@ -763,10 +832,33 @@ struct ParkVoicePlayerView: View {
                 page: 1
             )
             nodes = res.items
+            folderHasNext = res.hasNext
         } catch {
             folderError = error.localizedDescription
         }
         isLoadingFolder = false
+    }
+
+    private func loadMoreFolderItems(id: String) async {
+        guard folderHasNext, !isLoadingMoreFolder else { return }
+        isLoadingMoreFolder = true
+        let nextPage = folderPage + 1
+        do {
+            let res = try await parkStore.loadVoiceDirectory(
+                sourceKey: workDetail.item.sourceKey,
+                workId: workDetail.item.workId,
+                directoryId: id,
+                page: nextPage
+            )
+            let existing = Set(nodes.map(\.id))
+            let fresh = res.items.filter { !existing.contains($0.id) }
+            nodes.append(contentsOf: fresh)
+            folderPage = nextPage
+            folderHasNext = res.hasNext && !fresh.isEmpty
+        } catch {
+            parkStore.onBanner?("加载更多目录失败：\(error.localizedDescription)", true)
+        }
+        isLoadingMoreFolder = false
     }
 
     private func handleTap(node: ParkVoiceNode) {
@@ -810,9 +902,17 @@ struct ParkVoicePlayerView: View {
             guard let url = URL(string: streamURLString) else { return }
             try ParkNetworkSecurity.validatePublicURL(url, sourceKey: workDetail.item.sourceKey)
             if let hp = ParkJSRuntime.shared.cachedManifest(for: workDetail.item.sourceKey)?.homepage {
-                if headers["Referer"] == nil { headers["Referer"] = hp }
+                if !headers.keys.contains(where: { $0.caseInsensitiveCompare("referer") == .orderedSame }) {
+                    headers["Referer"] = hp
+                }
             }
-            headers["User-Agent"] = await ParkNetwork.shared.effectiveUserAgent(for: workDetail.item.sourceKey)
+            if !headers.keys.contains(where: { $0.caseInsensitiveCompare("user-agent") == .orderedSame }) {
+                headers["User-Agent"] = await ParkNetwork.shared.effectiveUserAgent(for: workDetail.item.sourceKey)
+            }
+            if !headers.keys.contains(where: { $0.caseInsensitiveCompare("cookie") == .orderedSame }),
+               let cookie = await ParkNetwork.shared.cookieHeaderString(for: workDetail.item.sourceKey, url: url) {
+                headers["Cookie"] = cookie
+            }
 
             // Auto-discover matching sibling LRC / VTT / SRT subtitle
             let cues = await loadMatchingSubtitleCues(for: node)
@@ -825,7 +925,8 @@ struct ParkVoicePlayerView: View {
                 headers: headers,
                 workTitle: workDetail.item.title,
                 siblings: currentSiblings,
-                subtitleCues: cues
+                subtitleCues: cues,
+                privacyRedacted: isPrivacyRedacted
             ) { nextNode in
                 audioLoadTask?.cancel()
                 audioLoadTask = Task { await startAudioTrack(node: nextNode) }
@@ -873,8 +974,8 @@ struct ParkVoicePlayerView: View {
             return []
         }
 
-        if let (data, _) = try? await Self.textFetchSession.data(from: subURL) {
-            let text = ParkNetwork.decodeHTTPText(data: data, response: nil)
+        if let (data, httpRes) = try? await Self.fetchLimitedTextData(from: subURL, sourceKey: workDetail.item.sourceKey) {
+            let text = ParkNetwork.decodeHTTPText(data: data, response: httpRes)
             return ParkSubtitleParser.parse(text)
         }
         return []
@@ -887,12 +988,48 @@ struct ParkVoicePlayerView: View {
             nodeId: node.id
         ),
         let url = URL(string: urlStr),
-        (try? ParkNetworkSecurity.validatePublicURL(url, sourceKey: workDetail.item.sourceKey)) != nil,
-        let (data, _) = try? await Self.textFetchSession.data(from: url) else {
+        (try? ParkNetworkSecurity.validatePublicURL(url, sourceKey: workDetail.item.sourceKey)) != nil else {
             parkStore.onBanner?("读取台本失败", true)
             return
         }
-        scriptPreviewTitle = node.name
-        scriptPreviewText = ParkNetwork.decodeHTTPText(data: data, response: nil)
+        do {
+            let (data, httpRes) = try await Self.fetchLimitedTextData(from: url, sourceKey: workDetail.item.sourceKey)
+            let decoded = ParkNetwork.decodeHTTPText(data: data, response: httpRes)
+                .replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+            scriptPreviewTitle = node.name
+            scriptPreviewLines = decoded.components(separatedBy: "\n")
+        } catch {
+            parkStore.onBanner?("读取台本失败：\(error.localizedDescription)", true)
+        }
+    }
+
+    nonisolated private static func fetchLimitedTextData(
+        from url: URL,
+        sourceKey: String
+    ) async throws -> (Data, HTTPURLResponse?) {
+        var req = URLRequest(url: url, timeoutInterval: 18)
+        req.httpShouldHandleCookies = false
+        req.setValue(await ParkNetwork.shared.effectiveUserAgent(for: sourceKey), forHTTPHeaderField: "User-Agent")
+        if let cookie = await ParkNetwork.shared.cookieHeaderString(for: sourceKey, url: url) {
+            req.setValue(cookie, forHTTPHeaderField: "Cookie")
+        }
+        let (bytes, response) = try await textFetchSession.bytes(for: req)
+        let httpRes = response as? HTTPURLResponse
+        if let httpRes, !(200..<300).contains(httpRes.statusCode) {
+            throw ParkPluginError(code: "HTTP", message: "文本加载 HTTP \(httpRes.statusCode)", status: httpRes.statusCode)
+        }
+        if let expectedLen = httpRes?.expectedContentLength, expectedLen > Int64(maxTextAttachmentBytes) {
+            throw ParkPluginError(code: "PARSE", message: "文本文件超过 5MB 上限")
+        }
+        var data = Data()
+        data.reserveCapacity(min(Int(max(0, httpRes?.expectedContentLength ?? 0)), 64 * 1024))
+        for try await byte in bytes {
+            data.append(byte)
+            if data.count > maxTextAttachmentBytes {
+                throw ParkPluginError(code: "PARSE", message: "文本文件超过 5MB 上限")
+            }
+        }
+        return (data, httpRes)
     }
 }

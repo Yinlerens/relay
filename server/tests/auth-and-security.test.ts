@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { createRelayServer, type RelayServerInstance } from "../src/app.js";
+import { AcpClient, buildSanitizedChildEnv } from "../src/acp/client.js";
 import {
   isLoopbackAddress,
   redactSensitiveUrl,
@@ -323,16 +324,16 @@ describe("Auth, Config, Uploads, Bark SSRF, WS Heartbeat & Graceful Shutdown", (
     assert.equal(server.db.listUploads().length, rowsBefore);
   });
 
-  it("blocks private/SSRF Bark URLs by default and surfaces real testBark failures instead of swallowing errors", async () => {
+  it("validates Bark http/https URLs without blocking self-hosted LAN Bark and surfaces real testBark failures", async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-bark-sec-"));
 
-    // Default strict validation
-    assert.throws(() => validateBarkUrl("http://api.day.app/key"), /must use https/);
-    assert.throws(() => validateBarkUrl("https://127.0.0.1/key"), /Private\/loopback/);
-    assert.throws(() => validateBarkUrl("https://192.168.1.10/key"), /Private\/loopback/);
-    assert.throws(() => validateBarkUrl("https://169.254.169.254/latest/meta-data"), /not allowed/);
-    assert.throws(() => validateBarkUrl("file:///etc/passwd"), /must use https/);
+    // Basic URL format & protocol validation (both http and https allowed for self-hosted personal use)
+    assert.equal(validateBarkUrl(""), "");
     assert.equal(validateBarkUrl("https://api.day.app/abc/"), "https://api.day.app/abc");
+    assert.equal(validateBarkUrl("http://192.168.1.10:8080/key/"), "http://192.168.1.10:8080/key");
+    assert.throws(() => validateBarkUrl("file:///etc/passwd"), /must use http:\/\/ or https:\/\//);
+    assert.throws(() => validateBarkUrl("ftp://example.com/key"), /must use http:\/\/ or https:\/\//);
+    assert.throws(() => validateBarkUrl("not-a-valid-url"), /Invalid Bark URL format/);
 
     // Local mock Bark server that fails with 500 first, then succeeds with 200
     let respondStatus = 500;
@@ -344,30 +345,10 @@ describe("Auth, Config, Uploads, Bark SSRF, WS Heartbeat & Graceful Shutdown", (
     const addr = mockHttpServer.address();
     assert.ok(addr && typeof addr === "object");
     const localBarkUrl = `http://127.0.0.1:${addr.port}/mykey`;
+    assert.equal(validateBarkUrl(localBarkUrl), localBarkUrl);
 
-    // Even when allowPrivate is true, cloud metadata is STILL blocked
-    assert.throws(
-      () => validateBarkUrl("http://169.254.169.254/latest", { allowPrivate: true }),
-      /not allowed/
-    );
-    assert.equal(validateBarkUrl(localBarkUrl, { allowPrivate: true }), localBarkUrl);
-
-    // Default server blocks localBarkUrl with 400
-    const strictServer = await createRelayServer(makeConfig(tmpDir, { allowPrivateBarkUrl: false }), []);
-    try {
-      const blocked = await strictServer.app.inject({
-        method: "PUT",
-        url: "/api/settings",
-        headers: { Authorization: "Bearer strong-test-token" },
-        payload: { barkUrl: localBarkUrl, testBark: true },
-      });
-      assert.equal(blocked.statusCode, 400);
-    } finally {
-      await strictServer.close();
-    }
-
-    // With allowPrivateBarkUrl: true, failed Bark returns 502 (testOk: false), succeeding Bark returns 200 (testOk: true)
-    server = await createRelayServer(makeConfig(tmpDir, { allowPrivateBarkUrl: true }), []);
+    // Works out of the box without requiring RELAY_ALLOW_PRIVATE_BARK, surfacing real 502/200 test results
+    server = await createRelayServer(makeConfig(tmpDir), []);
     const failRes = await server.app.inject({
       method: "PUT",
       url: "/api/settings",
@@ -387,8 +368,183 @@ describe("Auth, Config, Uploads, Bark SSRF, WS Heartbeat & Graceful Shutdown", (
     assert.equal(okRes.statusCode, 200);
     assert.equal((okRes.json() as { testOk?: boolean }).testOk, true);
 
-    const directFail = await sendBarkNotification("https://127.0.0.1/key", "t", "b");
-    assert.equal(directFail.ok, false);
+    const invalidProtoRes = await sendBarkNotification("file:///etc/passwd", "t", "b");
+    assert.equal(invalidProtoRes.ok, false);
+  });
+
+  it("strips RELAY_TOKEN from child process env, validates core route types with 400, and closes without deadlock during active swarm_wait", async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-hardening-reg-"));
+
+    // 1. Child env sanitization strips RELAY_TOKEN from both helper and live AcpClient child process
+    const prevToken = process.env.RELAY_TOKEN;
+    const prevMarker = process.env.RELAY_TEST_KEEP_ENV;
+    process.env.RELAY_TOKEN = "super-secret-master-token";
+    process.env.RELAY_TEST_KEEP_ENV = "keep-me";
+    const envScript = path.join(tmpDir, "env-check.cjs");
+    fs.writeFileSync(
+      envScript,
+      `
+      const readline = require("node:readline");
+      const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          process.stdout.write(JSON.stringify({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              hasRelayToken: Object.prototype.hasOwnProperty.call(process.env, "RELAY_TOKEN"),
+              relayTokenVal: process.env.RELAY_TOKEN ?? null,
+              keptMarker: process.env.RELAY_TEST_KEEP_ENV ?? null,
+            }
+          }) + "\\n");
+        }
+      });
+      `,
+      "utf8"
+    );
+
+    const sanitized = buildSanitizedChildEnv();
+    assert.equal(sanitized.RELAY_TOKEN, undefined);
+    assert.equal(sanitized.RELAY_TEST_KEEP_ENV, "keep-me");
+
+    const client = new AcpClient(process.execPath, [envScript]);
+    try {
+      client.start(tmpDir);
+      const initRes = (await client.initialize()) as {
+        hasRelayToken?: boolean;
+        relayTokenVal?: string | null;
+        keptMarker?: string | null;
+      };
+      assert.equal(initRes.hasRelayToken, false);
+      assert.equal(initRes.relayTokenVal, null);
+      assert.equal(initRes.keptMarker, "keep-me");
+    } finally {
+      await client.dispose();
+      if (prevToken === undefined) delete process.env.RELAY_TOKEN;
+      else process.env.RELAY_TOKEN = prevToken;
+      if (prevMarker === undefined) delete process.env.RELAY_TEST_KEEP_ENV;
+      else process.env.RELAY_TEST_KEEP_ENV = prevMarker;
+    }
+
+    // 2. Core REST routes return 400 (never 500) on malformed field types
+    const cfg = makeConfig(tmpDir);
+    server = await createRelayServer(cfg, [], { closeTimeoutMs: 1500 });
+    const { baseUrl } = await server.listen();
+    const authHeaders = { Authorization: `Bearer ${cfg.relayToken}` };
+
+    const invalidRequests: Array<{ method: "POST" | "PATCH" | "PUT"; url: string; payload: unknown }> = [
+      { method: "POST", url: "/api/sessions", payload: { agentId: 123 } },
+      { method: "POST", url: "/api/sessions", payload: { agentId: "agy", cwd: 123 } },
+      { method: "POST", url: "/api/sessions", payload: { agentId: "agy", title: 123 } },
+      { method: "PATCH", url: "/api/sessions/s1", payload: { title: 123 } },
+      { method: "PATCH", url: "/api/sessions/s1", payload: { pinned: "true" } },
+      { method: "POST", url: "/api/sessions/s1/config", payload: { kind: "model", value: 123 } },
+      { method: "POST", url: "/api/sessions/s1/config", payload: { kind: "config", configId: 123, value: "x" } },
+      { method: "POST", url: "/api/sessions/s1/prompt", payload: { text: 123 } },
+      { method: "POST", url: "/api/sessions/s1/prompt", payload: { text: "hi", attachmentIds: [{}] } },
+      { method: "POST", url: "/api/swarms", payload: { title: 123 } },
+      { method: "PATCH", url: "/api/swarms/sw1", payload: { title: 123 } },
+      { method: "POST", url: "/api/swarms/sw1/workers", payload: { name: 123, brief: "work" } },
+      { method: "POST", url: "/api/swarms/sw1/board", payload: { text: 123 } },
+      { method: "POST", url: "/api/swarms/sw1/workers/w1/kill", payload: { removeWorktree: "yes" } },
+      { method: "PUT", url: "/api/settings", payload: { barkUrl: 123 } },
+      { method: "PUT", url: "/api/settings", payload: { barkUrl: "", testBark: "yes" } },
+    ];
+    const srv = server;
+    for (const testReq of invalidRequests) {
+      const injectRes = await srv.app.inject({
+        method: testReq.method,
+        url: testReq.url,
+        headers: authHeaders,
+        payload: testReq.payload as Record<string, unknown>,
+      });
+      assert.equal(
+        injectRes.statusCode,
+        400,
+        `Expected 400 for ${testReq.method} ${testReq.url} ${JSON.stringify(testReq.payload)}, got ${injectRes.statusCode}: ${injectRes.body}`
+      );
+    }
+
+    // 3. Graceful shutdown does NOT deadlock when an MCP swarm_wait long-poll is active
+    const now = Date.now();
+    server.db.createSession({
+      id: "coord-sd-1",
+      agentId: "agy",
+      acpSessionId: null,
+      title: "Shutdown Swarm",
+      cwd: cfg.defaultCwd,
+      currentModelId: null,
+      currentModeId: null,
+      availableModels: [],
+      availableModes: [],
+      configOptions: [],
+      availableCommands: [],
+      swarmId: "swarm-sd-1",
+      swarmRole: "coordinator",
+      swarmMemberName: "coordinator",
+      now,
+    });
+    server.db.createSwarm({
+      id: "swarm-sd-1",
+      title: "Shutdown Swarm",
+      cwd: cfg.defaultCwd,
+      coordinatorSessionId: "coord-sd-1",
+      coordinatorAgentId: "agy",
+      defaultWorkerAgentId: "codebuddy",
+      defaultWorkerModelId: null,
+      now,
+    });
+    server.db.addSwarmMember({
+      swarmId: "swarm-sd-1",
+      name: "coordinator",
+      role: "coordinator",
+      sessionId: "coord-sd-1",
+      agentId: "agy",
+      modelId: null,
+      now,
+    });
+    const scopedTok = server.swarmManager.issueMemberToken("swarm-sd-1", "coordinator");
+    const waitPromise = fetch(`${baseUrl}/internal/mcp/swarms/swarm-sd-1/members/coordinator`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-relay-internal-token": scopedTok,
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "swarm_wait", arguments: { since: 0, timeoutSeconds: 60 } },
+      }),
+    }).then(async (r) => ({ status: r.status, text: await r.text() }));
+
+    // Wait until swarm_wait waiter is registered
+    const startWait = Date.now();
+    while (!server.swarmManager.hasActiveWaiter("swarm-sd-1", "coordinator")) {
+      if (Date.now() - startWait > 3000) {
+        throw new Error("Timed out waiting for swarm_wait waiter registration");
+      }
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    const closeStart = Date.now();
+    await server.close();
+    const closeElapsedMs = Date.now() - closeStart;
+    server = null;
+
+    assert.ok(closeElapsedMs < 2000, `Expected server.close() without deadlock, took ${closeElapsedMs}ms`);
+    const waitRes = await waitPromise;
+    assert.equal(waitRes.status, 200);
+    const waitRpc = JSON.parse(waitRes.text) as {
+      result?: { content?: Array<{ text?: string }> };
+    };
+    const waitPayload = JSON.parse(waitRpc.result?.content?.[0]?.text || "{}") as {
+      reason?: string;
+    };
+    assert.equal(waitPayload.reason, "closed");
   });
 
   it("terminates dead WS connections via server heartbeat and closes idempotently", async () => {

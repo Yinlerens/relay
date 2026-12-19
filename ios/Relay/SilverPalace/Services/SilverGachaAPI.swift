@@ -31,6 +31,7 @@ enum SilverGachaAPI {
         "happyelement.com",
         "elementagames.com",
         "leyuansu.com",
+        "silverpalacegame.com",
     ]
 
     private static let maxPages = 500
@@ -67,18 +68,27 @@ enum SilverGachaAPI {
         }
     }
 
-    static func parseRedirectURL(_ raw: String) -> SilverRedirectTarget? {
-        let cleaned = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: ".,;\"'<>()[]"))
-        guard let url = URL(string: cleaned),
-              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+    static func isAllowedEndpoint(_ url: URL) -> Bool {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
               comps.scheme?.lowercased() == "https",
               comps.user == nil,
               comps.password == nil,
               comps.port == nil || comps.port == 443,
               let host = comps.host,
-              isAllowedHost(host),
+              isAllowedHost(host) else {
+            return false
+        }
+        return true
+    }
+
+    static func parseRedirectURL(_ raw: String) -> SilverRedirectTarget? {
+        let cleaned = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: ".,;\"'<>()[]"))
+            .replacingOccurrences(of: "&amp;", with: "&")
+        guard let url = URL(string: cleaned),
+              isAllowedEndpoint(url),
+              let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
               comps.path.contains("/gacha/redirect") else {
             return nil
         }
@@ -162,9 +172,7 @@ enum SilverGachaAPI {
         )?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "/server/index.php/gacha/get_list"
 
         guard let listURL = URL(string: listPath, relativeTo: finalURL)?.absoluteURL,
-              let host = listURL.host,
-              listURL.scheme?.lowercased() == "https",
-              isAllowedHost(host) else {
+              isAllowedEndpoint(listURL) else {
             throw SilverGachaAPIError.invalidURL("破幕记录列表地址不在官方域名白名单内。")
         }
 
@@ -186,13 +194,73 @@ enum SilverGachaAPI {
         var total_page: SilverFlexString?
         var next_cursor: SilverFlexString?
         var log_data: [RawLogRow]?
+
+        private enum CodingKeys: String, CodingKey {
+            case total_page, next_cursor, log_data
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            total_page = try? c.decodeIfPresent(SilverFlexString.self, forKey: .total_page)
+            next_cursor = try? c.decodeIfPresent(SilverFlexString.self, forKey: .next_cursor)
+            log_data = c.flexArray(RawLogRow.self, .log_data)
+        }
     }
 
+    /// Resilient envelope decoder tolerating PHP error shapes such as `"data": []` and string `"code"`.
     private struct RawListEnvelope: Decodable {
         var code: Int?
         var desc: String?
         var message: String?
         var data: RawListData?
+
+        private enum CodingKeys: String, CodingKey {
+            case code, desc, message, data
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            if c.contains(.code) {
+                if let i = try? c.decodeIfPresent(Int.self, forKey: .code) {
+                    code = i
+                } else if let s = try? c.decodeIfPresent(String.self, forKey: .code),
+                          let parsed = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                    code = parsed
+                } else {
+                    code = nil
+                }
+            } else {
+                code = nil
+            }
+            let rawDesc = c.flexString(.desc)
+            desc = rawDesc.isEmpty ? nil : rawDesc
+            let rawMsg = c.flexString(.message)
+            message = rawMsg.isEmpty ? nil : rawMsg
+            // PHP `json_encode([])` emits `[]` for empty error payloads; treat non-object `data` as `nil`
+            // so friendly error keys (`invalid_ticket`, `gacha_login_expired`, etc.) surface cleanly.
+            data = try? c.decodeIfPresent(RawListData.self, forKey: .data)
+        }
+    }
+
+    /// Decodes a single `/gacha/get_list` JSON envelope and maps upstream error keys to user-facing messages.
+    static func decodeListPage(from data: Data) throws -> (totalPages: Int?, nextCursor: String, rows: [RawLogRow]) {
+        let envelope: RawListEnvelope
+        do {
+            envelope = try JSONDecoder().decode(RawListEnvelope.self, from: data)
+        } catch {
+            throw SilverGachaAPIError.decodeError("破幕记录接口返回了无法解析的数据。")
+        }
+
+        guard envelope.code == 0, let payload = envelope.data else {
+            let rawKey = (envelope.desc ?? envelope.message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let friendly = errorMessages[rawKey] ?? (rawKey.isEmpty ? "破幕记录接口返回异常。" : rawKey)
+            throw SilverGachaAPIError.upstreamError(friendly)
+        }
+
+        let parsedTotal = Int((payload.total_page?.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines))
+        let totalPages = (parsedTotal ?? 0) > 0 ? parsedTotal : nil
+        let nextCursor = (payload.next_cursor?.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (totalPages, nextCursor, payload.log_data ?? [])
     }
 
     /// Mirrors server-side `normalizeSilverRawRows` so PC node scans and iOS direct imports produce identical IDs.
@@ -270,10 +338,7 @@ enum SilverGachaAPI {
         guard (200...299).contains(http.statusCode) else {
             throw SilverGachaAPIError.httpStatus(http.statusCode)
         }
-        guard let finalURL = http.url,
-              let finalHost = finalURL.host,
-              finalURL.scheme?.lowercased() == "https",
-              isAllowedHost(finalHost) else {
+        guard let finalURL = http.url, isAllowedEndpoint(finalURL) else {
             throw SilverGachaAPIError.invalidURL("破幕记录重定向目标不在官方域名白名单内。")
         }
 
@@ -282,11 +347,15 @@ enum SilverGachaAPI {
 
         var allRows: [RawLogRow] = []
         var page = 1
-        var totalPages = 1
+        var totalPages: Int? = nil
         var cursor = ""
         var seenCursors: Set<String> = []
 
-        while page <= totalPages && page <= maxPages {
+        while page <= maxPages {
+            try Task.checkCancellation()
+            if let knownTotal = totalPages, page > knownTotal {
+                break
+            }
             guard var comps = URLComponents(url: listEndpoint, resolvingAgainstBaseURL: false) else {
                 throw SilverGachaAPIError.invalidURL("无法构造分页查询地址。")
             }
@@ -303,33 +372,38 @@ enum SilverGachaAPI {
             apiReq.setValue("application/json", forHTTPHeaderField: "Accept")
 
             let (apiData, apiResp) = try await session.data(for: apiReq)
-            if let apiHttp = apiResp as? HTTPURLResponse, !(200...299).contains(apiHttp.statusCode) {
-                throw SilverGachaAPIError.httpStatus(apiHttp.statusCode)
+            if let apiHttp = apiResp as? HTTPURLResponse {
+                guard (200...299).contains(apiHttp.statusCode) else {
+                    throw SilverGachaAPIError.httpStatus(apiHttp.statusCode)
+                }
+                if let respURL = apiHttp.url, !isAllowedEndpoint(respURL) {
+                    throw SilverGachaAPIError.invalidURL("破幕记录接口重定向目标不在官方域名白名单内。")
+                }
             }
 
-            let envelope = try JSONDecoder().decode(RawListEnvelope.self, from: apiData)
-            guard envelope.code == 0, let payload = envelope.data else {
-                let rawKey = (envelope.desc ?? envelope.message ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let friendly = errorMessages[rawKey] ?? (rawKey.isEmpty ? "破幕记录接口返回异常。" : rawKey)
-                throw SilverGachaAPIError.upstreamError(friendly)
-            }
-
-            let rows = payload.log_data ?? []
-            if page == 1, let parsedTotal = Int(payload.total_page?.value ?? "1"), parsedTotal > 0 {
+            let decodedPage = try decodeListPage(from: apiData)
+            if page == 1, let parsedTotal = decodedPage.totalPages {
                 totalPages = parsedTotal
             }
-            allRows.append(contentsOf: rows)
-            if rows.isEmpty || page >= totalPages {
+            allRows.append(contentsOf: decodedPage.rows)
+            if decodedPage.rows.isEmpty {
+                break
+            }
+            if let knownTotal = totalPages, page >= knownTotal {
                 break
             }
 
-            let nextCursor = (payload.next_cursor?.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let nextCursor = decodedPage.nextCursor
+            if totalPages == nil && nextCursor.isEmpty {
+                break
+            }
             if !nextCursor.isEmpty {
                 if seenCursors.contains(nextCursor) { break }
                 seenCursors.insert(nextCursor)
             }
             cursor = nextCursor
             page += 1
+            try await Task.sleep(for: .milliseconds(80))
         }
 
         return normalizeRawRows(allRows, roleId: target.roleId, poolId: target.poolId)

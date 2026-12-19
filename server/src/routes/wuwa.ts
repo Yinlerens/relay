@@ -267,7 +267,10 @@ export function registerWuwaRoutes(app: FastifyInstance, db: RelayDatabase): voi
         return reply.code(400).send({ error: validated.error });
       }
       const { added, total } = db.mergeWuwaResonatorHistory(validated.histories);
-      return { ok: true, added, total };
+      const scopedTotal = parsedRole.value
+        ? db.countWuwaResonatorHistory(parsedRole.value)
+        : total;
+      return { ok: true, added, total: scopedTotal };
     }
   );
 
@@ -302,18 +305,25 @@ export function registerWuwaRoutes(app: FastifyInstance, db: RelayDatabase): voi
         validHistories = validated.histories;
       }
 
+      // Both payloads are fully validated before persistence; totals consistently follow optional gameRoleId scope
       const pullsResult = validPulls
         ? db.mergeWuwaPulls(validPulls)
-        : { added: 0, total: db.countWuwaPulls() };
+        : { added: 0, total: db.countWuwaPulls(parsedRole.value) };
       const historiesResult = validHistories
         ? db.mergeWuwaResonatorHistory(validHistories)
-        : { added: 0, total: db.countWuwaResonatorHistory() };
+        : { added: 0, total: db.countWuwaResonatorHistory(parsedRole.value) };
+      const pullsTotal = parsedRole.value
+        ? db.countWuwaPulls(parsedRole.value)
+        : pullsResult.total;
+      const historiesTotal = parsedRole.value
+        ? db.countWuwaResonatorHistory(parsedRole.value)
+        : historiesResult.total;
       return {
         ok: true,
         pullsAdded: pullsResult.added,
-        pullsTotal: pullsResult.total,
+        pullsTotal,
         historiesAdded: historiesResult.added,
-        historiesTotal: historiesResult.total,
+        historiesTotal,
       };
     }
   );

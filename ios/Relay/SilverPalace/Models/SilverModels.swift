@@ -73,24 +73,16 @@ enum SilverStyle {
         }
     }
 
-    /// Cleans in-game rich text tags such as `<img id="..."/>`, `<TextMask ...>`, `<color=...>`.
+    /// Cleans in-game rich text tags such as `<img id="..."/>`, `<TextMask ...>`, `<color=...>`,
+    /// while preserving mathematical comparisons like `< 50%`.
     static func cleanRichText(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
-        var out = trimmed
-        // Strip self-closing or paired angle-bracket tags used by UE rich text
-        while let open = out.firstIndex(of: "<"),
-              let close = out[open...].firstIndex(of: ">") {
-            let tag = String(out[open...close])
-            if tag.lowercased().hasPrefix("<br") {
-                out.replaceSubrange(open...close, with: "\n")
-            } else {
-                out.replaceSubrange(open...close, with: "")
-            }
-        }
-        return out
+        let out = trimmed
             .replacingOccurrences(of: "\r\n", with: "\n")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+            .replacingOccurrences(of: #"</?[A-Za-z][^>]*>"#, with: "", options: .regularExpression)
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     static func cleanIdentityName(_ raw: String) -> String {

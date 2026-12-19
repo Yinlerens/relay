@@ -7,24 +7,16 @@ struct TavernChatView: View {
     let characterId: Int
 
     @Environment(AppStore.self) private var store
-    @State private var isSending = false
     @State private var isAtBottom = true
     @State private var userInteractedWithScroll = false
     @State private var showHistory = false
     @State private var editingMessage: TavernMessage? = nil
     @State private var deletingMessage: TavernMessage? = nil
     @State private var viewerImage: TavernImageItem? = nil
-    @FocusState private var composerFocused: Bool
+    @State private var focusComposerTrigger = 0
     @Namespace private var tavernImageNamespace
 
     private let bottomID = "tavern-bottom"
-
-    private var draftBinding: Binding<String> {
-        Binding(
-            get: { store.tavernDraft(for: characterId) },
-            set: { store.setTavernDraft($0, for: characterId) }
-        )
-    }
 
     private var state: TavernChatState? {
         store.tavernState(for: characterId)
@@ -58,10 +50,6 @@ struct TavernChatView: View {
 
     private var generationError: TavernGenerationError? {
         store.tavernGenerationError(for: characterId)
-    }
-
-    private var canSend: Bool {
-        !isSending && !store.tavernDraft(for: characterId).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
@@ -126,9 +114,10 @@ struct TavernChatView: View {
                             onFillDraft: { text in
                                 store.setTavernDraft(text, for: characterId)
                                 Haptics.selection()
-                                composerFocused = true
+                                focusComposerTrigger += 1
                             }
                         )
+                        .equatable()
                         .id(message.mesId)
                     }
 
@@ -162,7 +151,8 @@ struct TavernChatView: View {
                 }
             }
             .onScrollGeometryChange(for: Bool.self) { geo in
-                geo.visibleRect.maxY >= geo.contentSize.height - 90
+                geo.contentSize.height <= geo.containerSize.height + 1
+                    || geo.visibleRect.maxY >= geo.contentSize.height - 90
             } action: { _, atBottom in
                 if atBottom != isAtBottom {
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
@@ -192,7 +182,11 @@ struct TavernChatView: View {
             }
             .onChange(of: messages.last?.mesId) { oldLast, newLast in
                 guard newLast != nil else { return }
-                scrollToBottom(proxy, animated: oldLast != nil)
+                if oldLast == nil && !userInteractedWithScroll {
+                    scrollToBottom(proxy, animated: false)
+                } else if isAtBottom {
+                    scrollToBottom(proxy, animated: oldLast != nil)
+                }
             }
             .onChange(of: isGenerating) { _, active in
                 if active && isAtBottom {
@@ -220,7 +214,11 @@ struct TavernChatView: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                composerBar
+                TavernComposerBar(
+                    characterId: characterId,
+                    characterName: characterName,
+                    focusTrigger: focusComposerTrigger
+                )
             }
         }
         .background(AmbientBackground(tint: TavernTheme.glow))
@@ -288,7 +286,10 @@ struct TavernChatView: View {
                     }
                     .disabled(store.isReloadingTavern)
 
-                    if let publicURL = store.tavernStatus?.publicURL {
+                    if let publicURL = store.tavernStatus?.publicURL,
+                       let scheme = publicURL.scheme?.lowercased(),
+                       (scheme == "http" || scheme == "https"),
+                       let host = publicURL.host, !host.isEmpty {
                         Link(destination: publicURL) {
                             Label("在浏览器打开原版网页", systemImage: "safari")
                         }
@@ -614,17 +615,42 @@ struct TavernChatView: View {
         }
         .frame(maxWidth: .infinity)
     }
+}
 
-    // MARK: Bottom Liquid Glass composer
+// MARK: - Isolated Liquid Glass composer bar
 
-    private var composerBar: some View {
+private struct TavernComposerBar: View {
+    let characterId: Int
+    let characterName: String
+    var focusTrigger: Int = 0
+
+    @Environment(AppStore.self) private var store
+    @State private var isSending = false
+    @FocusState private var focused: Bool
+
+    private var draftBinding: Binding<String> {
+        Binding(
+            get: { store.tavernDraft(for: characterId) },
+            set: { store.setTavernDraft($0, for: characterId) }
+        )
+    }
+
+    private var isGenerating: Bool {
+        store.isTavernGenerating(characterId: characterId)
+    }
+
+    private var canSend: Bool {
+        !isSending && !store.tavernDraft(for: characterId).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
         let active = isGenerating || canSend
-        return GlassGroup(spacing: 10) {
+        GlassGroup(spacing: 10) {
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("对 \(characterName) 说点什么…", text: draftBinding, axis: .vertical)
                     .font(RelayFont.body)
                     .lineLimit(1...6)
-                    .focused($composerFocused)
+                    .focused($focused)
                     .padding(.leading, 12)
                     .padding(.vertical, 9)
                     .tint(TavernTheme.tint)
@@ -663,12 +689,18 @@ struct TavernChatView: View {
             }
             .padding(.horizontal, 7)
             .padding(.vertical, 6)
-            .glassRounded(26, tint: composerFocused ? TavernTheme.glow : nil)
+            .glassRounded(26, tint: focused ? TavernTheme.glow : nil)
         }
         .padding(.horizontal, 12)
         .padding(.top, 6)
         .padding(.bottom, 8)
-        .animation(.easeInOut(duration: 0.2), value: composerFocused)
+        .animation(.easeInOut(duration: 0.2), value: focused)
+        .onChange(of: focusTrigger) { _, _ in
+            focused = true
+        }
+        .onChange(of: characterId) { _, _ in
+            isSending = false
+        }
     }
 
     private func primaryAction() {
@@ -677,14 +709,17 @@ struct TavernChatView: View {
             return
         }
         guard canSend else { return }
-        let outgoing = store.tavernDraft(for: characterId)
-        store.setTavernDraft("", for: characterId)
+        let targetCharacterId = characterId
+        let outgoing = store.tavernDraft(for: targetCharacterId)
+        store.setTavernDraft("", for: targetCharacterId)
         isSending = true
         Task {
-            let ok = await store.sendTavernMessage(text: outgoing, characterId: characterId)
-            isSending = false
-            if !ok && store.tavernDraft(for: characterId).isEmpty {
-                store.setTavernDraft(outgoing, for: characterId)
+            let ok = await store.sendTavernMessage(text: outgoing, characterId: targetCharacterId)
+            if characterId == targetCharacterId {
+                isSending = false
+            }
+            if !ok && store.tavernDraft(for: targetCharacterId).isEmpty {
+                store.setTavernDraft(outgoing, for: targetCharacterId)
             }
         }
     }

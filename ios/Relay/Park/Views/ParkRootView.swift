@@ -8,6 +8,11 @@ struct ParkRootView: View {
     @State private var showSiteManager = false
     @State private var webVerificationRequest: ParkWebSheetRequest?
     @State private var librarySegment: Int = 0 // 0 = 书架收藏, 1 = 阅读播放历史
+    @State private var showDisableLockConfirm = false
+
+    private var isLocked: Bool {
+        parkStore.faceIdLockEnabled && !parkStore.isUnlocked
+    }
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 12, alignment: .top),
@@ -21,27 +26,28 @@ struct ParkRootView: View {
             ZStack {
                 Palette.canvas.ignoresSafeArea()
 
-                if parkStore.faceIdLockEnabled && !parkStore.isUnlocked {
+                if isLocked {
                     biometricLockGate
                 } else {
                     mainUnlockedContent
+                        .searchable(
+                            text: $bindablePark.searchText,
+                            placement: .automatic,
+                            prompt: searchPlaceholder
+                        )
+                        .onSubmit(of: .search) {
+                            guard !isLocked else { return }
+                            parkStore.executeSearch()
+                        }
+                        .onChange(of: parkStore.searchText) { _, newValue in
+                            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && parkStore.hasActiveSearch {
+                                parkStore.clearSearch()
+                            }
+                        }
                 }
             }
-            .navigationTitle(navigationHeaderTitle)
+            .navigationTitle(isLocked ? "隐私保护" : navigationHeaderTitle)
             .navigationBarTitleDisplayMode(.inline)
-            .searchable(
-                text: $bindablePark.searchText,
-                placement: .automatic,
-                prompt: searchPlaceholder
-            )
-            .onSubmit(of: .search) {
-                parkStore.executeSearch()
-            }
-            .onChange(of: parkStore.searchText) { _, newValue in
-                if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && parkStore.hasActiveSearch {
-                    parkStore.clearSearch()
-                }
-            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
@@ -52,25 +58,27 @@ struct ParkRootView: View {
                     }
                 }
 
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        Haptics.selection()
-                        parkStore.coverBlurEnabled.toggle()
-                    } label: {
-                        Image(systemName: parkStore.coverBlurEnabled ? "eye.slash.fill" : "eye")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(parkStore.coverBlurEnabled ? ParkTheme.tint : Palette.textPrimary)
-                    }
-                    .accessibilityLabel("封面防窥模糊")
+                if !isLocked {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            Haptics.selection()
+                            parkStore.coverBlurEnabled.toggle()
+                        } label: {
+                            Image(systemName: parkStore.coverBlurEnabled ? "eye.slash.fill" : "eye")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(parkStore.coverBlurEnabled ? ParkTheme.tint : Palette.textPrimary)
+                        }
+                        .accessibilityLabel("封面防窥模糊")
 
-                    Button {
-                        showSiteManager = true
-                    } label: {
-                        Image(systemName: parkStore.incognitoMode ? "theatermasks.fill" : "slider.horizontal.3")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(parkStore.incognitoMode ? ParkTheme.accentGold : Palette.textPrimary)
+                        Button {
+                            showSiteManager = true
+                        } label: {
+                            Image(systemName: parkStore.incognitoMode ? "theatermasks.fill" : "slider.horizontal.3")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(parkStore.incognitoMode ? ParkTheme.accentGold : Palette.textPrimary)
+                        }
+                        .accessibilityLabel("隐私与站点管理")
                     }
-                    .accessibilityLabel("隐私与站点管理")
                 }
             }
             .navigationDestination(item: $selectedWork) { work in
@@ -78,6 +86,13 @@ struct ParkRootView: View {
             }
             .onChange(of: parkStore.searchGeneration) { _, _ in
                 selectedWork = nil
+            }
+            .onChange(of: parkStore.isUnlocked) { _, unlocked in
+                if !unlocked && parkStore.faceIdLockEnabled {
+                    selectedWork = nil
+                    showSiteManager = false
+                    webVerificationRequest = nil
+                }
             }
             .sheet(isPresented: $showSiteManager) {
                 ParkSiteManagerSheet()
@@ -90,6 +105,14 @@ struct ParkRootView: View {
                         parkStore.reloadCurrentFeed()
                     }
                 }
+            }
+            .alert("关闭面容 ID 锁？", isPresented: $showDisableLockConfirm) {
+                Button("确认关闭并进入", role: .destructive) {
+                    parkStore.disableFaceIdLockAfterWarning()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("当前设备未开启系统锁屏密码或生物识别，关闭后将不再在进入搜索与书架前验证身份。")
             }
             .task {
                 await parkStore.bootstrapIfNeeded()
@@ -145,6 +168,13 @@ struct ParkRootView: View {
                     .font(.system(size: 14))
                     .foregroundStyle(Palette.textSecondary)
                     .multilineTextAlignment(.center)
+                if let errText = parkStore.biometricUnlockError, !errText.isEmpty {
+                    Text(errText)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(ParkTheme.tint)
+                        .multilineTextAlignment(.center)
+                        .padding(.top, 4)
+                }
             }
 
             Button {
@@ -163,6 +193,17 @@ struct ParkRootView: View {
                 .background(ParkTheme.tint, in: Capsule())
             }
             .buttonStyle(.pressable)
+
+            if parkStore.biometricUnavailable {
+                Button(role: .destructive) {
+                    showDisableLockConfirm = true
+                } label: {
+                    Text("设备未设锁屏密码，关闭面容 ID 锁")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Palette.textSecondary)
+                }
+                .buttonStyle(.plain)
+            }
         }
         .padding(32)
         .cardSurface(radius: 26)

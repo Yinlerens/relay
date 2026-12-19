@@ -192,7 +192,11 @@ struct TavernAssetImageView: View {
                 failed = false
                 return
             }
-            guard let api = store.api else { return }
+            guard let api = store.api else {
+                image = nil
+                failed = true
+                return
+            }
             failed = false
             let loaded = await TavernAssetCache.shared.image(for: cleanKey, api: api)
             withAnimation(.easeOut(duration: 0.22)) {
@@ -224,6 +228,8 @@ struct TavernImageViewer: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
+    @State private var failed = false
+    @State private var retryNonce = 0
     @State private var scale: CGFloat = 1
     @State private var baseScale: CGFloat = 1
     @State private var offset: CGSize = .zero
@@ -259,6 +265,25 @@ struct TavernImageViewer: View {
                     }
                     .ignoresSafeArea()
                     .transition(.opacity)
+            } else if failed {
+                VStack(spacing: 14) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.system(size: 36, weight: .light))
+                        .foregroundStyle(.white.opacity(0.72))
+                    Text("图片加载失败")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.8))
+                    Button("重试") {
+                        Haptics.tap(.soft)
+                        failed = false
+                        retryNonce &+= 1
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 8)
+                    .glassCapsule(interactive: true)
+                }
             } else {
                 ProgressView()
                     .tint(.white)
@@ -311,14 +336,22 @@ struct TavernImageViewer: View {
         }
         .environment(\.colorScheme, .dark)
         .statusBarHidden(!chromeVisible)
-        .task(id: item.url) {
+        .task(id: "\(item.url)|\(retryNonce)") {
+            image = nil
+            failed = false
             if let cached = TavernAssetCache.shared.cached(item.url) {
                 image = cached
                 return
             }
-            guard let api = store.api else { return }
+            guard let api = store.api else {
+                failed = true
+                return
+            }
             let loaded = await TavernAssetCache.shared.image(for: item.url, api: api)
-            withAnimation(.easeOut(duration: 0.25)) { image = loaded }
+            withAnimation(.easeOut(duration: 0.25)) {
+                image = loaded
+                failed = loaded == nil
+            }
         }
     }
 
@@ -356,14 +389,16 @@ struct TavernImageViewer: View {
     }
 }
 
-// MARK: - WKURLSchemeHandler for `relay-st://asset?path=...`
+// MARK: - WKURLSchemeHandler for `relay-st://card/<nonce>` and `relay-st://asset?path=...`
 
-/// Proxies SillyTavern assets inside `WKWebView` using Bearer auth without ever embedding tokens in HTML.
-/// Enforces same-origin access (no wildcard CORS) and accepts live `RelayAPI` updates across token/server switches.
+/// Serves Tavern card main documents with HTTP-level `Content-Security-Policy` headers via
+/// `relay-st://card/<nonce>` and proxies SillyTavern assets via `relay-st://asset?path=...`
+/// using Bearer auth without ever embedding tokens in HTML.
 @MainActor
 final class TavernAssetSchemeHandler: NSObject, WKURLSchemeHandler {
     private var api: RelayAPI
     private var activeTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var cardDocuments: [String: Data] = [:]
 
     init(api: RelayAPI) {
         self.api = api
@@ -373,9 +408,65 @@ final class TavernAssetSchemeHandler: NSObject, WKURLSchemeHandler {
         self.api = newAPI
     }
 
+    /// Registers a card HTML document under a fresh one-time nonce route (`relay-st://card/__card__/<nonce>`),
+    /// replacing any previous document for this WebView instance.
+    func registerCardDocument(html: String) -> URL {
+        let nonce = UUID().uuidString.lowercased()
+        cardDocuments = [nonce: Data(html.utf8)]
+        return URL(string: "relay-st://card/__card__/\(nonce)")!
+    }
+
+    func clearCardDocuments() {
+        cardDocuments.removeAll()
+        let tasks = Array(activeTasks.values)
+        activeTasks.removeAll()
+        for task in tasks { task.cancel() }
+    }
+
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         let key = ObjectIdentifier(urlSchemeTask)
         let requestURL = urlSchemeTask.request.url ?? URL(string: "relay-st://asset")!
+
+        // Main card document route: enforce CSP via HTTP response header (cannot be bypassed by HTML comments or body-first tags).
+        if requestURL.host?.lowercased() == "card",
+           requestURL.path.hasPrefix("/__card__/") {
+            let nonce = String(requestURL.path.dropFirst("/__card__/".count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                .lowercased()
+            guard !nonce.isEmpty, let docData = cardDocuments[nonce] else {
+                urlSchemeTask.didFailWithError(
+                    NSError(
+                        domain: "TavernAssetSchemeHandler",
+                        code: 404,
+                        userInfo: [NSLocalizedDescriptionKey: "Card document not found"]
+                    )
+                )
+                return
+            }
+            let headers: [String: String] = [
+                "Content-Type": "text/html; charset=utf-8",
+                "Content-Length": "\(docData.count)",
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": TavernHTMLSandboxPolicy.cspContent,
+            ]
+            let response: URLResponse = HTTPURLResponse(
+                url: requestURL,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            ) ?? URLResponse(
+                url: requestURL,
+                mimeType: "text/html",
+                expectedContentLength: docData.count,
+                textEncodingName: "utf-8"
+            )
+            urlSchemeTask.didReceive(response)
+            urlSchemeTask.didReceive(docData)
+            urlSchemeTask.didFinish()
+            return
+        }
+
         let rawURL = requestURL.absoluteString
         let currentAPI = self.api
 
@@ -391,6 +482,8 @@ final class TavernAssetSchemeHandler: NSObject, WKURLSchemeHandler {
                     "Content-Length": "\(data.count)",
                     "Cache-Control": "private, max-age=3600",
                     "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": TavernHTMLSandboxPolicy.assetCSPContent,
+                    "Access-Control-Allow-Origin": "relay-st://card",
                 ]
                 let response: URLResponse = HTTPURLResponse(
                     url: requestURL,
@@ -421,10 +514,15 @@ final class TavernAssetSchemeHandler: NSObject, WKURLSchemeHandler {
         activeTasks.removeValue(forKey: key)?.cancel()
     }
 
-    private static func resolvedMime(serverMime: String?, rawURL: String) -> (mimeType: String, headerValue: String, isUTF8: Bool) {
+    static func resolvedMime(serverMime: String?, rawURL: String) -> (mimeType: String, headerValue: String, isUTF8: Bool) {
         let target = URLComponents(string: rawURL)?.queryItems?.first(where: { $0.name == "path" })?.value ?? rawURL
         let pathOnly = target.split(separator: "?").first.map(String.init) ?? target
         let ext = (pathOnly as NSString).pathExtension.lowercased()
+
+        // Never render untrusted asset paths as HTML documents.
+        if ext == "html" || ext == "htm" || ext == "xhtml" {
+            return ("application/octet-stream", "application/octet-stream", false)
+        }
 
         // Enforce strict web MIME types by extension so scripts/styles/SVGs/fonts execute cleanly in WKWebView.
         switch ext {
@@ -446,6 +544,9 @@ final class TavernAssetSchemeHandler: NSObject, WKURLSchemeHandler {
 
         if let serverMime {
             let trimmed = serverMime.split(separator: ";").first.map { String($0).trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+            if trimmed == "text/html" || trimmed == "application/xhtml+xml" {
+                return ("application/octet-stream", "application/octet-stream", false)
+            }
             if !trimmed.isEmpty && trimmed != "application/octet-stream" && trimmed != "text/plain" {
                 let utf8 = trimmed.hasPrefix("text/") || trimmed.contains("javascript") || trimmed.contains("json") || trimmed.contains("xml")
                 return (trimmed, utf8 ? "\(trimmed); charset=utf-8" : trimmed, utf8)

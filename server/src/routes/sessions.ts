@@ -7,6 +7,10 @@ import type { AppConfig } from "../config.js";
 import type { RelayDatabase } from "../db.js";
 import type { SwarmManager } from "../swarm/manager.js";
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 export function registerSessionRoutes(
   app: FastifyInstance,
   config: AppConfig,
@@ -134,14 +138,23 @@ export function registerSessionRoutes(
   app.post<{
     Body: { agentId?: string; cwd?: string; title?: string };
   }>("/api/sessions", async (req, reply) => {
-    const agentId = req.body?.agentId?.trim();
-    if (!agentId) {
+    if (!isPlainObject(req.body)) {
+      return reply.code(400).send({ error: "Invalid request body" });
+    }
+    const body = req.body as Record<string, unknown>;
+    if (typeof body.agentId !== "string" || !body.agentId.trim()) {
       return reply.code(400).send({ error: "agentId is required" });
     }
+    if (body.cwd !== undefined && typeof body.cwd !== "string") {
+      return reply.code(400).send({ error: "cwd must be a string" });
+    }
+    if (body.title !== undefined && typeof body.title !== "string") {
+      return reply.code(400).send({ error: "title must be a string" });
+    }
     const session = await manager.createSession({
-      agentId,
-      cwd: req.body?.cwd,
-      title: req.body?.title,
+      agentId: body.agentId.trim(),
+      cwd: body.cwd,
+      title: body.title,
     });
     return reply.code(201).send({ session });
   });
@@ -158,17 +171,27 @@ export function registerSessionRoutes(
   app.patch<{ Params: { id: string }; Body: { title?: string; pinned?: boolean } }>(
     "/api/sessions/:id",
     async (req, reply) => {
+      if (!isPlainObject(req.body)) {
+        return reply.code(400).send({ error: "Invalid request body" });
+      }
+      const body = req.body as Record<string, unknown>;
+      if (body.title !== undefined && typeof body.title !== "string") {
+        return reply.code(400).send({ error: "title must be a string" });
+      }
+      if (body.pinned !== undefined && typeof body.pinned !== "boolean") {
+        return reply.code(400).send({ error: "pinned must be a boolean" });
+      }
       const session = db.getSession(req.params.id, manager.getRunningSessionIds());
       if (!session) {
         return reply.code(404).send({ error: "Session not found" });
       }
-      const hasTitle = req.body?.title !== undefined;
-      const hasPinned = typeof req.body?.pinned === "boolean";
+      const hasTitle = body.title !== undefined;
+      const hasPinned = typeof body.pinned === "boolean";
       if (!hasTitle && !hasPinned) {
         return reply.code(400).send({ error: "title or pinned is required" });
       }
       if (hasTitle) {
-        const title = req.body?.title?.trim();
+        const title = (body.title as string).trim();
         if (!title) {
           return reply.code(400).send({ error: "title cannot be empty" });
         }
@@ -179,13 +202,13 @@ export function registerSessionRoutes(
           db.updateSession(session.id, {
             title: cleanTitle,
             titleCustomized: true,
-            ...(hasPinned ? { pinned: req.body.pinned } : {}),
+            ...(hasPinned ? { pinned: body.pinned as boolean } : {}),
           });
         }
       }
       if (hasPinned && (!hasTitle || (session.swarmRole === "coordinator" && session.swarmId && swarmManager))) {
         db.updateSession(session.id, {
-          pinned: Boolean(req.body.pinned),
+          pinned: Boolean(body.pinned),
           touchUpdatedAt: false,
         });
       }
@@ -209,9 +232,22 @@ export function registerSessionRoutes(
     Params: { id: string };
     Body: { kind?: "model" | "mode" | "config"; configId?: string; value?: ConfigValue };
   }>("/api/sessions/:id/config", async (req, reply) => {
-    const { kind, configId, value } = req.body || {};
-    if (!kind || value === undefined) {
+    if (!isPlainObject(req.body)) {
+      return reply.code(400).send({ error: "Invalid request body" });
+    }
+    const body = req.body as Record<string, unknown>;
+    const { kind, configId, value } = body;
+    if (typeof kind !== "string" || value === undefined) {
       return reply.code(400).send({ error: "kind and value are required" });
+    }
+    if (kind !== "model" && kind !== "mode" && kind !== "config") {
+      return reply.code(400).send({ error: "Unsupported config kind" });
+    }
+    if (configId !== undefined && typeof configId !== "string") {
+      return reply.code(400).send({ error: "configId must be a string" });
+    }
+    if (typeof value !== "string" && typeof value !== "boolean") {
+      return reply.code(400).send({ error: "value must be a string or boolean" });
     }
     const updated = await manager.updateSessionConfig(req.params.id, {
       kind,
@@ -225,10 +261,22 @@ export function registerSessionRoutes(
     Params: { id: string };
     Body: { text?: string; attachmentIds?: string[] };
   }>("/api/sessions/:id/prompt", async (req, reply) => {
-    const text = req.body?.text ?? "";
-    const attachmentIds = Array.isArray(req.body?.attachmentIds)
-      ? req.body.attachmentIds
-      : [];
+    if (req.body !== undefined && req.body !== null && !isPlainObject(req.body)) {
+      return reply.code(400).send({ error: "Invalid request body" });
+    }
+    const body = isPlainObject(req.body) ? (req.body as Record<string, unknown>) : {};
+    if (body.text !== undefined && typeof body.text !== "string") {
+      return reply.code(400).send({ error: "text must be a string" });
+    }
+    if (
+      body.attachmentIds !== undefined &&
+      (!Array.isArray(body.attachmentIds) ||
+        !body.attachmentIds.every((item) => typeof item === "string"))
+    ) {
+      return reply.code(400).send({ error: "attachmentIds must be an array of strings" });
+    }
+    const text = (body.text as string | undefined) ?? "";
+    const attachmentIds = (body.attachmentIds as string[] | undefined) ?? [];
     const result = await manager.startPrompt(req.params.id, { text, attachmentIds });
     return reply.code(202).send(result);
   });

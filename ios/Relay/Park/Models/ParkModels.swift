@@ -380,49 +380,14 @@ struct ParkSourceManifest: Identifiable, Sendable {
 
     var id: String { key }
 
-    /// All host/domain patterns this plugin is authorized to send native HTTP requests to.
-    var allowedRequestDomains: [String] {
-        var result: [String] = []
-        func appendNormalized(_ raw: String?) {
-            guard let raw else { return }
-            var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard !cleaned.isEmpty else { return }
-            if cleaned.hasPrefix("*.") {
-                cleaned = String(cleaned.dropFirst(2))
-            }
-            if let colon = cleaned.firstIndex(of: ":"), !cleaned.contains("]") {
-                cleaned = String(cleaned[..<colon])
-            }
-            cleaned = cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "."))
-            guard !cleaned.isEmpty, !result.contains(cleaned) else { return }
-            result.append(cleaned)
-        }
-        func appendURLHost(_ rawURL: String?) {
-            guard let rawURL, let url = URL(string: rawURL), let host = url.host else { return }
-            appendNormalized(host)
-        }
-
-        for d in domains { appendNormalized(d) }
-        appendURLHost(homepage)
-        appendURLHost(networkOrigin)
-        appendURLHost(account?.loginUrl)
-        appendURLHost(account?.cookieUrl)
-        for d in account?.loginDomains ?? [] { appendNormalized(d) }
-        for d in chatDomains { appendNormalized(d) }
-        for d in mediaReferrerDomains { appendNormalized(d) }
-        return result
-    }
-
-    /// Strict host/domain list authorized to share or import site cookies.
+    /// Strict host/domain list authorized to share or import site cookies
+    /// (excludes third-party OAuth `loginDomains` such as Google/Apple/X).
     var allowedCookieDomains: [String] {
         var result: [String] = []
         func appendNormalized(_ raw: String?) {
             guard let raw else { return }
-            let cleaned = raw
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-                .trimmingCharacters(in: CharacterSet(charactersIn: "*."))
-            guard !cleaned.isEmpty, !result.contains(cleaned) else { return }
+            let cleaned = ParkNetworkSecurity.normalizeHost(raw)
+            guard !cleaned.isEmpty, cleaned.contains("."), !result.contains(cleaned) else { return }
             result.append(cleaned)
         }
         func appendURLHost(_ rawURL: String?) {
@@ -433,9 +398,7 @@ struct ParkSourceManifest: Identifiable, Sendable {
         for d in domains { appendNormalized(d) }
         appendURLHost(homepage)
         appendURLHost(networkOrigin)
-        appendURLHost(account?.loginUrl)
         appendURLHost(account?.cookieUrl)
-        for d in account?.loginDomains ?? [] { appendNormalized(d) }
         return result
     }
 
@@ -1298,7 +1261,8 @@ enum ParkSubtitleParser {
             let matches = regex.matches(in: str, range: nsRange)
             guard !matches.isEmpty else { continue }
             let lastMatch = matches[matches.count - 1]
-            let lyricStart = str.index(str.startIndex, offsetBy: lastMatch.range.location + lastMatch.range.length)
+            guard let lastRange = Range(lastMatch.range, in: str) else { continue }
+            let lyricStart = lastRange.upperBound
             let text = String(str[lyricStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
 

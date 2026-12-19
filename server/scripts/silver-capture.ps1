@@ -77,18 +77,31 @@ public sealed class RelaySilverGachaProxy : IDisposable {
 
     private static int _cleanupDone = 0;
     private static string _origAutoConfig = null;
+    private static string _pacBackupPath = null;
+    private static bool _cleanupOnlySafeMode = false;
     private static string[] _cleanupThumbprints = new string[0];
     private static RelaySilverGachaProxy _activeInstance = null;
     private static ConsoleCtrlDelegate _ctrlHandler = null;
     private static bool _handlerRegistered = false;
+    public static int LastCleanupRemainingCerts { get; private set; }
+
+    private static readonly Regex ReLoopbackPac = new Regex(@"^http://127\.0\.0\.1:\d+/proxy\.pac$", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+    private static readonly Regex ReValidHostPort = new Regex(@"^[a-zA-Z0-9.\[\]:-]+$", RegexOptions.Compiled);
 
     public static void RefreshWinInet() {
         InternetSetOption(IntPtr.Zero, 39, IntPtr.Zero, 0);
         InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0);
     }
 
-    public static void RegisterEmergencyCleanup(string origAutoConfig, string[] thumbprints, RelaySilverGachaProxy proxyInstance) {
+    public static void RegisterEmergencyCleanup(
+        string origAutoConfig,
+        string[] thumbprints,
+        RelaySilverGachaProxy proxyInstance,
+        string pacBackupPath = null,
+        bool cleanupOnlySafeMode = false) {
         _origAutoConfig = origAutoConfig;
+        _pacBackupPath = pacBackupPath;
+        _cleanupOnlySafeMode = cleanupOnlySafeMode;
         _cleanupThumbprints = thumbprints ?? new string[0];
         _activeInstance = proxyInstance;
         Interlocked.Exchange(ref _cleanupDone, 0);
@@ -112,25 +125,28 @@ public sealed class RelaySilverGachaProxy : IDisposable {
         _cleanupThumbprints = thumbprints ?? new string[0];
     }
 
-    public static void CleanupAllStaleCerts() {
-        foreach (string storeName in new[] { "Root", "My" }) {
+    private static bool IsTempCertMatch(X509Certificate2 c) {
+        if (c == null) return false;
+        if (_cleanupThumbprints != null) {
+            foreach (var tp in _cleanupThumbprints) {
+                if (!string.IsNullOrEmpty(tp) && string.Equals(c.Thumbprint, tp, StringComparison.OrdinalIgnoreCase)) {
+                    return true;
+                }
+            }
+        }
+        return (c.Subject != null && c.Subject.IndexOf("Relay Silver Palace Temp", StringComparison.OrdinalIgnoreCase) >= 0) ||
+               (c.Issuer != null && c.Issuer.IndexOf("Relay Silver Palace Temp", StringComparison.OrdinalIgnoreCase) >= 0);
+    }
+
+    public static int CleanupAllStaleCerts() {
+        // Delete private keys in "My" FIRST (no modal prompt), then trusted cert in "Root" SECOND
+        foreach (string storeName in new[] { "My", "Root" }) {
             try {
                 using (var st = new X509Store(storeName, StoreLocation.CurrentUser)) {
                     st.Open(OpenFlags.ReadWrite);
                     var toRemove = new List<X509Certificate2>();
                     foreach (var c in st.Certificates) {
-                        bool matchThumb = false;
-                        if (_cleanupThumbprints != null) {
-                            foreach (var tp in _cleanupThumbprints) {
-                                if (!string.IsNullOrEmpty(tp) && string.Equals(c.Thumbprint, tp, StringComparison.OrdinalIgnoreCase)) {
-                                    matchThumb = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (matchThumb ||
-                            (c.Subject != null && c.Subject.IndexOf("Relay Silver Palace Temp", StringComparison.OrdinalIgnoreCase) >= 0) ||
-                            (c.Issuer != null && c.Issuer.IndexOf("Relay Silver Palace Temp", StringComparison.OrdinalIgnoreCase) >= 0)) {
+                        if (IsTempCertMatch(c)) {
                             toRemove.Add(c);
                         }
                     }
@@ -141,6 +157,23 @@ public sealed class RelaySilverGachaProxy : IDisposable {
                 }
             } catch {}
         }
+
+        int remaining = 0;
+        foreach (string storeName in new[] { "My", "Root" }) {
+            try {
+                using (var st = new X509Store(storeName, StoreLocation.CurrentUser)) {
+                    st.Open(OpenFlags.ReadOnly);
+                    foreach (var c in st.Certificates) {
+                        if (IsTempCertMatch(c)) {
+                            remaining++;
+                        }
+                    }
+                    st.Close();
+                }
+            } catch {}
+        }
+        LastCleanupRemainingCerts = remaining;
+        return remaining;
     }
 
     public static bool RunCleanupOnce() {
@@ -153,16 +186,31 @@ public sealed class RelaySilverGachaProxy : IDisposable {
         } catch {}
 
         try {
+            bool touchedPac = false;
             using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings", true)) {
                 if (key != null) {
-                    if (string.IsNullOrEmpty(_origAutoConfig)) {
-                        try { key.DeleteValue("AutoConfigURL", false); } catch {}
-                    } else {
-                        key.SetValue("AutoConfigURL", _origAutoConfig, RegistryValueKind.String);
+                    string currentAutoConfig = key.GetValue("AutoConfigURL") as string;
+                    bool isOwnPac = !string.IsNullOrEmpty(currentAutoConfig) && ReLoopbackPac.IsMatch(currentAutoConfig.Trim());
+                    bool shouldRestore = _cleanupOnlySafeMode
+                        ? isOwnPac
+                        : (isOwnPac || string.IsNullOrEmpty(currentAutoConfig));
+
+                    if (shouldRestore) {
+                        if (string.IsNullOrEmpty(_origAutoConfig)) {
+                            try { key.DeleteValue("AutoConfigURL", false); } catch {}
+                        } else {
+                            key.SetValue("AutoConfigURL", _origAutoConfig, RegistryValueKind.String);
+                        }
+                        touchedPac = true;
                     }
                 }
             }
-            RefreshWinInet();
+            if (touchedPac) {
+                RefreshWinInet();
+            }
+            if (!string.IsNullOrEmpty(_pacBackupPath) && File.Exists(_pacBackupPath)) {
+                try { File.Delete(_pacBackupPath); } catch {}
+            }
         } catch {}
 
         CleanupAllStaleCerts();
@@ -193,15 +241,65 @@ public sealed class RelaySilverGachaProxy : IDisposable {
     private static readonly Regex ReReferer = new Regex(@"^Referer:\s*([^\r\n]+)", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
     private static readonly Regex ReContentLen = new Regex(@"^Content-Length:\s*(\d+)", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
 
+    public static string BuildFallbackPacDirective(string fallbackProxy) {
+        if (string.IsNullOrWhiteSpace(fallbackProxy)) return "DIRECT";
+        string cleaned = fallbackProxy
+            .Replace("\r", "")
+            .Replace("\n", "")
+            .Replace("\u2028", "")
+            .Replace("\u2029", "")
+            .Replace("\\", "")
+            .Replace("\"", "")
+            .Replace("'", "")
+            .Trim();
+        if (string.IsNullOrEmpty(cleaned)) return "DIRECT";
+
+        // Handle Windows per-protocol ProxyServer format: "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891"
+        if (cleaned.IndexOf('=') >= 0) {
+            string httpVal = null;
+            string httpsVal = null;
+            string socksVal = null;
+            foreach (string rawPart in cleaned.Split(';')) {
+                string part = rawPart.Trim();
+                int eq = part.IndexOf('=');
+                if (eq <= 0) continue;
+                string proto = part.Substring(0, eq).Trim().ToLowerInvariant();
+                string target = part.Substring(eq + 1).Trim();
+                if (target.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(7);
+                else if (target.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(8);
+                else if (target.StartsWith("socks5://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(9);
+                else if (target.StartsWith("socks://", StringComparison.OrdinalIgnoreCase)) target = target.Substring(8);
+                target = target.TrimEnd('/');
+                if (!ReValidHostPort.IsMatch(target)) continue;
+                if (proto == "https") httpsVal = target;
+                else if (proto == "http") httpVal = target;
+                else if (proto == "socks" || proto == "socks5") socksVal = target;
+            }
+            string chosenHttp = !string.IsNullOrEmpty(httpsVal) ? httpsVal : httpVal;
+            if (!string.IsNullOrEmpty(chosenHttp)) {
+                return "PROXY " + chosenHttp + "; DIRECT";
+            }
+            if (!string.IsNullOrEmpty(socksVal)) {
+                return "SOCKS5 " + socksVal + "; SOCKS " + socksVal + "; DIRECT";
+            }
+            return "DIRECT";
+        }
+
+        string single = cleaned;
+        if (single.StartsWith("http://", StringComparison.OrdinalIgnoreCase)) single = single.Substring(7);
+        else if (single.StartsWith("https://", StringComparison.OrdinalIgnoreCase)) single = single.Substring(8);
+        single = single.TrimEnd('/');
+        if (!ReValidHostPort.IsMatch(single)) return "DIRECT";
+        return "PROXY " + single + "; DIRECT";
+    }
+
     public RelaySilverGachaProxy(X509Certificate2 leafCert, string fallbackProxy) {
         _leafCert = leafCert;
         _listener = new TcpListener(IPAddress.Loopback, 0);
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
 
-        string fallbackReturn = string.IsNullOrWhiteSpace(fallbackProxy)
-            ? "DIRECT"
-            : "PROXY " + fallbackProxy.Replace("\\", "\\\\").Replace("\"", "").Replace("'", "") + "; DIRECT";
+        string fallbackReturn = BuildFallbackPacDirective(fallbackProxy);
 
         string pac =
             "function FindProxyForURL(url, host) {\n" +
@@ -227,7 +325,7 @@ public sealed class RelaySilverGachaProxy : IDisposable {
         try { _listener.Stop(); } catch {}
     }
 
-    private static bool IsTargetGachaHost(string host) {
+    public static bool IsTargetGachaHost(string host) {
         if (string.IsNullOrEmpty(host)) return false;
         string h = host.Trim().ToLowerInvariant();
         return h.EndsWith("gacha.happyelement.com.cn") ||
@@ -326,11 +424,17 @@ public sealed class RelaySilverGachaProxy : IDisposable {
         try { t1.Join(2000); } catch {}
     }
 
-    private void UpdateMetaFromText(string text) {
+    private void ExtractAndUpdateMeta(string text, ref string localPoolId, ref string localRoleId) {
         if (string.IsNullOrEmpty(text)) return;
         var mp = RePool.Match(text);
         var mr = ReRole.Match(text);
         var mu = ReUser.Match(text);
+        if (mp.Success) localPoolId = mp.Groups[1].Value;
+        if (mr.Success) {
+            localRoleId = Uri.UnescapeDataString(mr.Groups[1].Value);
+        } else if (mu.Success && string.IsNullOrEmpty(localRoleId)) {
+            localRoleId = Uri.UnescapeDataString(mu.Groups[1].Value);
+        }
         if (!mp.Success && !mr.Success && !mu.Success) return;
         lock (_metaLock) {
             if (mp.Success) _lastPoolId = mp.Groups[1].Value;
@@ -431,10 +535,12 @@ public sealed class RelaySilverGachaProxy : IDisposable {
             string origin = "https://" + host;
             DebugLogs.Enqueue("REQ " + rlParts[0] + " " + host + (reqPath.Length > 100 ? reqPath.Substring(0, 100) + "..." : reqPath));
 
-            // 1. Capture pool_id and role_id from query string or Referer
-            UpdateMetaFromText(reqPath);
+            // 1. Capture pool_id and role_id into per-request locals first (prevents concurrent pool cross-attribution)
+            string localPoolId = "";
+            string localRoleId = "";
             var mRef = ReReferer.Match(reqHdr);
-            if (mRef.Success) UpdateMetaFromText(mRef.Groups[1].Value);
+            if (mRef.Success) ExtractAndUpdateMeta(mRef.Groups[1].Value, ref localPoolId, ref localRoleId);
+            ExtractAndUpdateMeta(reqPath, ref localPoolId, ref localRoleId);
 
             // 2. Capture Authorization: Bearer <token> directly from /gacha/get_list request header
             if (reqPath.IndexOf("/gacha/get_list", StringComparison.OrdinalIgnoreCase) >= 0) {
@@ -443,8 +549,8 @@ public sealed class RelaySilverGachaProxy : IDisposable {
                     string tok = ma.Groups[1].Value.Trim();
                     string pid, rid, lp;
                     lock (_metaLock) {
-                        pid = _lastPoolId;
-                        rid = _lastRoleId;
+                        pid = !string.IsNullOrEmpty(localPoolId) ? localPoolId : _lastPoolId;
+                        rid = !string.IsNullOrEmpty(localRoleId) ? localRoleId : _lastRoleId;
                         lp = _lastListPath;
                     }
                     int qIdx = reqPath.IndexOf('?');
@@ -542,8 +648,8 @@ public sealed class RelaySilverGachaProxy : IDisposable {
                                 string pid, rid;
                                 lock (_metaLock) {
                                     _lastListPath = listPath;
-                                    pid = _lastPoolId;
-                                    rid = _lastRoleId;
+                                    pid = !string.IsNullOrEmpty(localPoolId) ? localPoolId : _lastPoolId;
+                                    rid = !string.IsNullOrEmpty(localRoleId) ? localRoleId : _lastRoleId;
                                 }
                                 if (!string.IsNullOrEmpty(tok)) {
                                     Captured.Enqueue(new RelaySilverCaptureItem {
@@ -571,11 +677,33 @@ if ($CheckOnly) {
     exit 0
 }
 
+$LocalRelayDir = Join-Path $env:USERPROFILE ".relay-local"
+$PacBackupPath = Join-Path $LocalRelayDir "silver-pac-backup.json"
+
+function Read-SavedOrigAutoConfig {
+    if (Test-Path $PacBackupPath) {
+        try {
+            $b = Get-Content $PacBackupPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($b -and $null -ne $b.origAutoConfig) {
+                return [string]$b.origAutoConfig
+            }
+        } catch {}
+    }
+    return $null
+}
+
 if ($CleanupOnly) {
-    [RelaySilverGachaProxy]::RegisterEmergencyCleanup($null, @(), $null)
+    $savedOrig = Read-SavedOrigAutoConfig
+    [RelaySilverGachaProxy]::RegisterEmergencyCleanup($savedOrig, @(), $null, $PacBackupPath, $true)
     [void][RelaySilverGachaProxy]::RunCleanupOnce()
-    Write-Host "[OK] 已清理所有临时 PAC 配置与 Relay 临时证书。" -ForegroundColor Green
-    exit 0
+    $rem = [RelaySilverGachaProxy]::LastCleanupRemainingCerts
+    if ($rem -eq 0) {
+        Write-Host "[OK] 已清理所有临时 PAC 配置与 Relay 临时证书（未修改非本工具的原有 PAC）。" -ForegroundColor Green
+        exit 0
+    } else {
+        Write-Host "[警告] 仍有 $rem 个 Relay 临时证书未能自动移除（可能取消了系统根证书删除弹窗），请重试 -CleanupOnly 或在 certmgr.msc 手动删除 'Relay Silver Palace Temp CA'。" -ForegroundColor Red
+        exit 1
+    }
 }
 
 $PoolNames = @{
@@ -594,8 +722,6 @@ $PoolIdByName = @{
     "首演剧目" = 4001
 }
 
-$LocalRelayDir = Join-Path $env:USERPROFILE ".relay-local"
-
 # Load optional local defaults from ~/.relay-local/silver-sync.json (keeps personal SSH/URL outside git)
 $SyncConfigPath = Join-Path $LocalRelayDir "silver-sync.json"
 if (Test-Path $SyncConfigPath) {
@@ -604,7 +730,7 @@ if (Test-Path $SyncConfigPath) {
         if (-not $SshHost -and $cfg.sshHost) { $SshHost = [string]$cfg.sshHost }
         if (-not $RelayUrl -and $cfg.relayUrl) { $RelayUrl = [string]$cfg.relayUrl }
         if (-not $RelayToken -and $cfg.relayToken) { $RelayToken = [string]$cfg.relayToken }
-        if (-not $LocalNodeUrl -and $cfg.localNodeUrl) { $LocalNodeUrl = [string]$cfg.localNodeUrl }
+        if (-not $PSBoundParameters.ContainsKey("LocalNodeUrl") -and $cfg.localNodeUrl) { $LocalNodeUrl = [string]$cfg.localNodeUrl }
         if (-not $LocalNodeToken -and $cfg.localNodeToken) { $LocalNodeToken = [string]$cfg.localNodeToken }
     } catch {}
 }
@@ -652,10 +778,14 @@ function Resolve-FallbackRoleId {
 }
 
 function Invoke-SshSilverSync([string]$hostAlias, [byte[]]$payloadBytes) {
+    $cleanAlias = if ($hostAlias) { $hostAlias.Trim() } else { "" }
+    if ($cleanAlias -notmatch '^[A-Za-z0-9][A-Za-z0-9._@:-]{0,127}$') {
+        throw "非法的 SSH 主机别名：$hostAlias"
+    }
     $singleCmd = 'set -euo pipefail; set -a; source /etc/relay/env; set +a; curl -fsS --max-time 30 -X POST -H "Authorization: Bearer ${RELAY_TOKEN}" -H "Content-Type: application/json" --data-binary @- "http://127.0.0.1:${PORT:-18660}/api/silver/sync"'
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "ssh"
-    $psi.Arguments = "-o ConnectTimeout=8 -o BatchMode=yes $hostAlias `"$($singleCmd.Replace('"','\"'))`""
+    $psi.Arguments = "-o ConnectTimeout=8 -o BatchMode=yes -- $cleanAlias `"$($singleCmd.Replace('"','\"'))`""
     $psi.UseShellExecute = $false
     $psi.RedirectStandardInput = $true
     $psi.RedirectStandardOutput = $true
@@ -693,7 +823,13 @@ function Fetch-PoolRecords([RelaySilverCaptureItem]$item, [string]$fallbackRoleI
     if ($item.PoolId) { [void][int]::TryParse($item.PoolId, [ref]$poolId) }
     $roleId = if ($item.RoleId -and $item.RoleId.Trim()) { $item.RoleId.Trim() } else { $fallbackRoleId }
     if (-not $roleId) { $roleId = "default" }
-    $listUrl = "$($item.Origin)$($item.ListPath)"
+    $baseUri = New-Object System.Uri($item.Origin)
+    $listUri = New-Object System.Uri($baseUri, $item.ListPath)
+    if ($listUri.Scheme -ne "https" -or -not [RelaySilverGachaProxy]::IsTargetGachaHost($listUri.Host)) {
+        throw "破幕记录列表接口不在官方域名白名单内：$($listUri.AbsoluteUri)"
+    }
+    $listUrl = $listUri.AbsoluteUri
+    $querySep = if ($listUrl.Contains("?")) { "&" } else { "?" }
     $allRows = New-Object System.Collections.Generic.List[object]
 
     $handler = New-Object System.Net.Http.HttpClientHandler
@@ -710,11 +846,15 @@ function Fetch-PoolRecords([RelaySilverCaptureItem]$item, [string]$fallbackRoleI
 
         while ($page -le $totalPages -and $page -le 500) {
             $tMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-            $reqUrl = "${listUrl}?page=${page}&cursor=$([Uri]::EscapeDataString($cursor))&t=${tMs}"
+            $reqUrl = "${listUrl}${querySep}page=${page}&cursor=$([Uri]::EscapeDataString($cursor))&t=${tMs}"
             $resp = $client.GetAsync($reqUrl).GetAwaiter().GetResult()
-            $bodyText = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            if (-not $resp.IsSuccessStatusCode) {
-                throw "HTTP $([int]$resp.StatusCode)"
+            try {
+                $bodyText = $resp.Content.ReadAsStringAsync().GetAwaiter().GetResult()
+                if (-not $resp.IsSuccessStatusCode) {
+                    throw "HTTP $([int]$resp.StatusCode)"
+                }
+            } finally {
+                $resp.Dispose()
             }
             $json = $bodyText | ConvertFrom-Json
             if ($json.code -ne 0 -or $null -eq $json.data) {
@@ -818,8 +958,17 @@ Write-Host ""
 $inetRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 $origInet = Get-ItemProperty -Path $inetRegPath -ErrorAction SilentlyContinue
 $rawAutoConfig = if ($origInet.PSObject.Properties["AutoConfigURL"]) { [string]$origInet.AutoConfigURL } else { $null }
-# Never preserve a stale loopback proxy.pac from an interrupted previous run
-$origAutoConfig = if ($rawAutoConfig -and $rawAutoConfig -match '^http://127\.0\.0\.1:\d+/proxy\.pac$') { $null } else { $rawAutoConfig }
+# If a previous run crashed leaving a stale loopback proxy.pac, recover original AutoConfigURL from backup file
+if ($rawAutoConfig -and $rawAutoConfig -match '^http://127\.0\.0\.1:\d+/proxy\.pac$') {
+    $origAutoConfig = Read-SavedOrigAutoConfig
+} else {
+    $origAutoConfig = $rawAutoConfig
+    try {
+        New-Item -ItemType Directory -Force -Path $LocalRelayDir | Out-Null
+        $pacBackupJson = ([PSCustomObject]@{ origAutoConfig = $origAutoConfig }) | ConvertTo-Json -Compress
+        [System.IO.File]::WriteAllText($PacBackupPath, $pacBackupJson, $Utf8NoBom)
+    } catch {}
+}
 $origProxyEnable = if ($origInet.PSObject.Properties["ProxyEnable"]) { [int]$origInet.ProxyEnable } else { 0 }
 $origProxyServer = if ($origInet.PSObject.Properties["ProxyServer"]) { [string]$origInet.ProxyServer } else { "" }
 $fallbackProxy = if ($origProxyEnable -eq 1 -and $origProxyServer) { $origProxyServer } else { "" }
@@ -833,13 +982,13 @@ $proxy = $null
 $capturedPullsByPool = @{}
 
 # Register native console close / Ctrl+C / ProcessExit emergency cleanup BEFORE modifying anything
-[RelaySilverGachaProxy]::RegisterEmergencyCleanup($origAutoConfig, @(), $null)
-[RelaySilverGachaProxy]::CleanupAllStaleCerts()
+[RelaySilverGachaProxy]::RegisterEmergencyCleanup($origAutoConfig, @(), $null, $PacBackupPath, $false)
+[void][RelaySilverGachaProxy]::CleanupAllStaleCerts()
 
 try {
     Write-Host "[1/4] 生成一次性临时 CA 与单域名证书（请在弹出的 Windows 安全窗口点「是」）..." -ForegroundColor Yellow
     $notBefore = (Get-Date).AddMinutes(-5)
-    $notAfter = (Get-Date).AddDays(1)
+    $notAfter = (Get-Date).AddHours(2)
 
     $tempCa = New-SelfSignedCertificate `
         -Type Custom `
@@ -847,7 +996,7 @@ try {
         -CertStoreLocation "Cert:\CurrentUser\My" `
         -KeyAlgorithm RSA `
         -KeyLength 2048 `
-        -KeyExportPolicy Exportable `
+        -KeyExportPolicy NonExportable `
         -HashAlgorithm SHA256 `
         -NotBefore $notBefore `
         -NotAfter $notAfter `
@@ -872,7 +1021,7 @@ try {
         -CertStoreLocation "Cert:\CurrentUser\My" `
         -KeyAlgorithm RSA `
         -KeyLength 2048 `
-        -KeyExportPolicy Exportable `
+        -KeyExportPolicy NonExportable `
         -HashAlgorithm SHA256 `
         -NotBefore $notBefore `
         -NotAfter $notAfter `
@@ -883,6 +1032,13 @@ try {
     [RelaySilverGachaProxy]::SetCleanupThumbprints(@($caThumbprint, $leafThumbprint))
 
     $caPubBytes = $tempCa.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
+    # Immediately destroy the CA private key from CurrentUser\My now that the leaf cert is signed
+    try {
+        Remove-Item -Path "Cert:\CurrentUser\My\$caThumbprint" -DeleteKey -Force -ErrorAction SilentlyContinue
+    } catch {}
+    try { $tempCa.Dispose() } catch {}
+    $tempCa = $null
+
     $caPubCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$caPubBytes)
     $rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root", "CurrentUser")
     $rootStore.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
@@ -964,7 +1120,12 @@ try {
     Write-Host ""
     Write-Host "[清理] 正在还原 PAC 配置并删除一次性临时证书..." -ForegroundColor Gray
     [void][RelaySilverGachaProxy]::RunCleanupOnce()
-    Write-Host "[清理] 完成：临时 CA/叶证书已清除，系统代理保持原状。" -ForegroundColor Green
+    $remCerts = [RelaySilverGachaProxy]::LastCleanupRemainingCerts
+    if ($remCerts -eq 0) {
+        Write-Host "[清理] 完成：临时 CA/叶证书已清除，系统代理已还原。" -ForegroundColor Green
+    } else {
+        Write-Host "[警告] 仍有 $remCerts 个 Relay 临时证书未能自动移除（可能取消了 Windows 根证书删除弹窗），请运行 -CleanupOnly 或在 certmgr.msc -> 受信任的根证书颁发机构 手动删除 'Relay Silver Palace Temp CA'！" -ForegroundColor Red
+    }
 }
 
 # Flatten all captured pulls

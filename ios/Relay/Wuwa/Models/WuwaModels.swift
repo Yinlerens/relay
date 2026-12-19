@@ -206,6 +206,38 @@ struct WuwaPullRecord: Codable, Sendable, Equatable, Identifiable {
     var languageCode: String
     var occurrence: Int
     var importedAt: String
+    /// Optional intra-second chronological index (1-based) preserving 10-pull order across merges and analytics.
+    var seq: Int?
+
+    init(
+        id: String,
+        playerId: String,
+        poolType: Int,
+        resourceId: Int,
+        qualityLevel: Int,
+        resourceType: String,
+        name: String,
+        count: Int,
+        pulledAt: String,
+        languageCode: String,
+        occurrence: Int,
+        importedAt: String,
+        seq: Int? = nil
+    ) {
+        self.id = id
+        self.playerId = playerId
+        self.poolType = poolType
+        self.resourceId = resourceId
+        self.qualityLevel = qualityLevel
+        self.resourceType = resourceType
+        self.name = name
+        self.count = count
+        self.pulledAt = pulledAt
+        self.languageCode = languageCode
+        self.occurrence = occurrence
+        self.importedAt = importedAt
+        self.seq = seq
+    }
 }
 
 struct WuwaCatalogState: Codable, Sendable, Equatable {

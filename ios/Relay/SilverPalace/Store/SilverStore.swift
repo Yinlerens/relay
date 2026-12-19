@@ -12,9 +12,12 @@ final class SilverStore {
     @ObservationIgnored var relayAPIProvider: (@MainActor () -> RelayAPI?)? = nil
     @ObservationIgnored var localAPIProvider: (@MainActor () -> RelayAPI?)? = nil
     @ObservationIgnored private let storage: SilverStorage
+    @ObservationIgnored private var ownershipSaveTask: Task<Void, Never>? = nil
 
     // MARK: - Codex (Characters, Skills, Motives, Equipments)
-    var codex: SilverCodexSnapshot = .empty
+    var codex: SilverCodexSnapshot = .empty {
+        didSet { rebuildCodexIndices() }
+    }
     var detailsByCharacterId: [String: SilverCharacterDetail] = [:]
     var loadingDetailIds: Set<String> = []
     var detailErrors: [String: String] = [:]
@@ -22,10 +25,17 @@ final class SilverStore {
     var codexError: String? = nil
 
     // MARK: - Gacha & Ownership
-    var pulls: [SilverPullRecord] = []
+    var pulls: [SilverPullRecord] = [] {
+        didSet { rebuildPullCountIndex() }
+    }
     var poolSummaries: [SilverPoolSummary] = []
     var selectedPoolId: Int = 2001
     var ownership: SilverOwnershipState = .empty
+
+    // Precomputed O(1) lookup indices kept in sync via `codex` / `pulls` property observers.
+    private var pullCountsByItemName: [String: Int] = [:]
+    private var charactersByMatchKey: [String: SilverCharacterSummary] = [:]
+    private var motivesByName: [String: SilverMotive] = [:]
 
     // MARK: - Sync & Local Scan State
     var isImportingGacha = false
@@ -48,18 +58,31 @@ final class SilverStore {
         guard !hasBootstrapped else { return }
         hasBootstrapped = true
 
-        async let cachedCodex = storage.loadCodex()
-        async let cachedDetails = storage.loadAllCharacterDetails()
-        async let cachedPulls = storage.loadPulls()
-        async let cachedOwnership = storage.loadOwnership()
-
-        if let loadedCodex = await cachedCodex {
-            codex = loadedCodex
+        var storageErrors: [String] = []
+        do {
+            if let loadedCodex = try await storage.loadCodex() {
+                codex = loadedCodex
+            }
+        } catch {
+            storageErrors.append(error.localizedDescription)
         }
-        detailsByCharacterId = await cachedDetails
-        pulls = await cachedPulls
-        ownership = await cachedOwnership
+        detailsByCharacterId = await storage.loadAllCharacterDetails()
+        do {
+            pulls = try await storage.loadPulls()
+        } catch {
+            pulls = []
+            storageErrors.append(error.localizedDescription)
+        }
+        do {
+            ownership = try await storage.loadOwnership()
+        } catch {
+            ownership = .empty
+            storageErrors.append(error.localizedDescription)
+        }
         rebuildGachaDerivedState()
+        if let firstErr = storageErrors.first {
+            onBanner?(firstErr, true)
+        }
 
         if codex.characters.isEmpty {
             await refreshCodex(force: true, silent: true)
@@ -99,15 +122,23 @@ final class SilverStore {
 
         do {
             let snapshot = try await SilverCodexAPI.fetchCatalog(knownVersion: knownVersion)
+            if snapshot.characters.isEmpty && !codex.characters.isEmpty {
+                let msg = "白银之城资料库返回空角色列表，已保留本地离线图鉴缓存。"
+                codexError = msg
+                if !silent {
+                    onBanner?(msg, true)
+                }
+                return
+            }
             codex = snapshot
-            await storage.saveCodex(snapshot)
+            try await storage.saveCodex(snapshot)
             if !silent {
                 let verTag = snapshot.gameVersion.isEmpty ? "" : "（v\(snapshot.gameVersion)）"
                 onBanner?("白银之城图鉴已更新\(verTag)：\(snapshot.characters.count) 名角色、\(snapshot.motives.count) 件动机", false)
             }
         } catch {
             codexError = error.localizedDescription
-            if !silent {
+            if !silent || error is SilverStorageError {
                 onBanner?(error.localizedDescription, true)
             }
         }
@@ -130,20 +161,25 @@ final class SilverStore {
                 gameVersion: codex.gameVersion
             )
             detailsByCharacterId[id] = detail
-            await storage.saveCharacterDetail(detail)
+            try await storage.saveCharacterDetail(detail)
         } catch {
             detailErrors[id] = error.localizedDescription
+            if (force && detailsByCharacterId[id] != nil) || error is SilverStorageError {
+                onBanner?(error.localizedDescription, true)
+            }
         }
     }
 
-    // MARK: - Ownership & Name Matching
+    // MARK: - Ownership & O(1) Name Matching
 
     func pullCount(forCharacter character: SilverCharacterSummary) -> Int {
-        let keys = Set(character.matchKeys)
+        let keys = character.matchKeys
         guard !keys.isEmpty else { return 0 }
-        return pulls.reduce(0) { count, pull in
-            count + (keys.contains(pull.itemName) ? 1 : 0)
+        var total = 0
+        for key in keys {
+            total += pullCountsByItemName[key] ?? 0
         }
+        return total
     }
 
     func isOwned(character: SilverCharacterSummary) -> Bool {
@@ -156,15 +192,12 @@ final class SilverStore {
         } else {
             ownership.manualCharacterIds.insert(characterId)
         }
-        let snapshot = ownership
-        Task { await storage.saveOwnership(snapshot) }
+        persistOwnershipSerially()
     }
 
     func pullCount(forMotive motive: SilverMotive) -> Int {
         guard !motive.name.isEmpty else { return 0 }
-        return pulls.reduce(0) { count, pull in
-            count + (pull.itemName == motive.name ? 1 : 0)
-        }
+        return pullCountsByItemName[motive.name] ?? 0
     }
 
     func isOwned(motive: SilverMotive) -> Bool {
@@ -177,20 +210,35 @@ final class SilverStore {
         } else {
             ownership.manualMotiveIds.insert(motiveId)
         }
+        persistOwnershipSerially()
+    }
+
+    private func persistOwnershipSerially() {
+        let previous = ownershipSaveTask
         let snapshot = ownership
-        Task { await storage.saveOwnership(snapshot) }
+        let storeRef = storage
+        ownershipSaveTask = Task { [weak self] in
+            _ = await previous?.value
+            do {
+                try await storeRef.saveOwnership(snapshot)
+            } catch {
+                await MainActor.run {
+                    self?.onBanner?(error.localizedDescription, true)
+                }
+            }
+        }
     }
 
     func character(matchingName rawName: String) -> SilverCharacterSummary? {
         let clean = SilverStyle.cleanRichText(rawName)
         guard !clean.isEmpty else { return nil }
-        return codex.characters.first { $0.matchKeys.contains(clean) }
+        return charactersByMatchKey[clean]
     }
 
     func motive(matchingName rawName: String) -> SilverMotive? {
         let clean = SilverStyle.cleanRichText(rawName)
         guard !clean.isEmpty else { return nil }
-        return codex.motives.first { $0.name == clean }
+        return motivesByName[clean]
     }
 
     func iconURL(forItemName name: String, typeName: String = "") -> String {
@@ -207,6 +255,7 @@ final class SilverStore {
 
     @discardableResult
     func importRedirectURLs(_ rawText: String) async -> Bool {
+        guard !isImportingGacha else { return false }
         let targets = SilverGachaAPI.extractRedirectTargets(from: rawText)
         guard !targets.isEmpty else {
             onBanner?("未识别到有效的官方 /gacha/redirect 破幕链接，请检查粘贴内容。", true)
@@ -236,20 +285,25 @@ final class SilverStore {
             return false
         }
 
-        let merged = await storage.mergePulls(fetchedAll)
-        pulls = merged.all
-        rebuildGachaDerivedState()
+        do {
+            let merged = try await storage.mergePulls(fetchedAll)
+            pulls = merged.all
+            rebuildGachaDerivedState()
 
-        if relayAPIProvider?() != nil {
-            await pushPullsToRelayServer(merged.all)
-        }
+            if relayAPIProvider?() != nil {
+                await pushPullsToRelayServer(fetchedAll)
+            }
 
-        if failedMessages.isEmpty {
-            onBanner?("已导入 \(succeededPools.joined(separator: "、"))，新增 \(merged.added) 条，共 \(merged.all.count) 条", false)
-        } else {
-            onBanner?("已导入新增 \(merged.added) 条；部分失败：\(failedMessages.first ?? "")", false)
+            if failedMessages.isEmpty {
+                onBanner?("已导入 \(succeededPools.joined(separator: "、"))，新增 \(merged.added) 条，共 \(merged.all.count) 条", false)
+            } else {
+                onBanner?("已导入新增 \(merged.added) 条；部分失败：\(failedMessages.first ?? "")", false)
+            }
+            return true
+        } catch {
+            onBanner?(error.localizedDescription, true)
+            return false
         }
-        return true
     }
 
     func refreshLocalNodeStatus() async {
@@ -291,13 +345,15 @@ final class SilverStore {
 
             var mergedAdded = 0
             if !resp.pulls.isEmpty {
-                let merged = await storage.mergePulls(resp.pulls)
+                let existingIds = Set(pulls.map(\.id))
+                let deltaForCloud = resp.pulls.filter { !existingIds.contains($0.id) }
+                let merged = try await storage.mergePulls(resp.pulls)
                 mergedAdded = merged.added
                 pulls = merged.all
                 rebuildGachaDerivedState()
 
-                if relayAPIProvider?() != nil {
-                    await pushPullsToRelayServer(merged.all)
+                if relayAPIProvider?() != nil, !deltaForCloud.isEmpty {
+                    await pushPullsToRelayServer(deltaForCloud)
                 }
             }
 
@@ -322,11 +378,12 @@ final class SilverStore {
             let errPools = resp.poolResults.filter { $0.status != "ok" }
             if okPools.isEmpty {
                 if !resp.pulls.isEmpty {
-                    let msg = "已同步电脑节点已抓取的 \(resp.pulls.count) 条记录（新增 \(mergedAdded) 条）；获取最新抽卡请先在电脑运行 silver-capture.ps1"
+                    let msg = "已同步电脑节点存档的 \(resp.pulls.count) 条记录（新增 \(mergedAdded) 条），但本次 \(errPools.count) 个卡池票据均已失效，请先在电脑运行 silver-capture.ps1"
                     localScanFeedback = msg
-                    localScanFeedbackIsError = false
-                    onBanner?(msg, false)
-                    return true
+                    localScanFeedbackIsError = true
+                    onBanner?(msg, true)
+                    // Return false so `SilverGachaImportSheet` stays open to display per-pool error details.
+                    return false
                 }
                 let firstErr = errPools.first
                 let msg = resp.message ?? "电脑节点抓取失败（\(firstErr?.poolName ?? "破幕")）：\(firstErr?.error ?? "官方票据为一次性用完即焚，请先在电脑运行 silver-capture.ps1 抓取")"
@@ -338,7 +395,7 @@ final class SilverStore {
 
             let summary = okPools.map { "\($0.poolName)(\($0.fetched))" }.joined(separator: "、")
             let suffix = errPools.isEmpty ? "" : "；\(errPools.count) 个池需重新点开"
-            let msg = "电脑节点同步完成：\(summary)，新增 \(resp.pullsAdded) 条\(suffix)"
+            let msg = "电脑节点同步完成：\(summary)，新增 \(mergedAdded) 条\(suffix)"
             localScanFeedback = msg
             localScanFeedbackIsError = false
             onBanner?(msg, false)
@@ -361,20 +418,29 @@ final class SilverStore {
 
         do {
             let remote = try await api.fetchSilverSync()
-            let merged = await storage.mergePulls(remote.pulls)
+            let merged = try await storage.mergePulls(remote.pulls)
             pulls = merged.all
             rebuildGachaDerivedState()
 
-            if !merged.all.isEmpty, merged.all.count > remote.pulls.count {
-                _ = try? await api.pushSilverSync(pulls: merged.all)
+            let remoteIds = Set(remote.pulls.map(\.id))
+            let missingPulls = merged.all.filter { !remoteIds.contains($0.id) }
+            var pushError: String? = nil
+            if !missingPulls.isEmpty {
+                do {
+                    _ = try await api.pushSilverSync(pulls: missingPulls)
+                } catch {
+                    pushError = error.localizedDescription
+                }
             }
 
             lastCloudSyncText = SharedDateFormatters.formatDate(Date(), format: "MM-dd HH:mm")
-            if showToast {
+            if let pushError {
+                onBanner?("云端拉取完成（新增 \(merged.added) 条），但本地记录回推失败：\(pushError)", true)
+            } else if showToast {
                 onBanner?("云端同步完成：新增 \(merged.added) 条，共 \(merged.all.count) 条破幕记录", false)
             }
         } catch {
-            if showToast {
+            if showToast || error is SilverStorageError {
                 onBanner?("云端同步失败：\(error.localizedDescription)", true)
             }
         }
@@ -382,8 +448,11 @@ final class SilverStore {
 
     private func pushPullsToRelayServer(_ records: [SilverPullRecord]) async {
         guard let api = relayAPIProvider?(), !records.isEmpty else { return }
-        if (try? await api.pushSilverSync(pulls: records)) != nil {
+        do {
+            _ = try await api.pushSilverSync(pulls: records)
             lastCloudSyncText = SharedDateFormatters.formatDate(Date(), format: "MM-dd HH:mm")
+        } catch {
+            onBanner?("破幕记录回推至 Relay 失败：\(error.localizedDescription)", true)
         }
     }
 
@@ -393,13 +462,18 @@ final class SilverStore {
 
     @discardableResult
     func importBackupJSON(_ data: Data) async -> Bool {
+        guard !isImportingGacha else { return false }
+        isImportingGacha = true
+        defer { isImportingGacha = false }
         do {
+            let existingIds = Set(pulls.map(\.id))
             let res = try await storage.importBackupData(data)
             pulls = res.all
             ownership = res.ownership
             rebuildGachaDerivedState()
-            if relayAPIProvider?() != nil, !res.all.isEmpty {
-                await pushPullsToRelayServer(res.all)
+            let delta = res.all.filter { !existingIds.contains($0.id) }
+            if relayAPIProvider?() != nil, !delta.isEmpty {
+                await pushPullsToRelayServer(delta)
             }
             onBanner?("备份导入完成：新增 \(res.added) 条，共 \(res.all.count) 条破幕记录", false)
             return true
@@ -410,6 +484,32 @@ final class SilverStore {
     }
 
     // MARK: - Helpers
+
+    private func rebuildCodexIndices() {
+        var charMap: [String: SilverCharacterSummary] = [:]
+        charMap.reserveCapacity(codex.characters.count * 2)
+        for ch in codex.characters {
+            for key in ch.matchKeys where charMap[key] == nil {
+                charMap[key] = ch
+            }
+        }
+        charactersByMatchKey = charMap
+
+        var motiveMap: [String: SilverMotive] = [:]
+        motiveMap.reserveCapacity(codex.motives.count)
+        for mv in codex.motives where !mv.name.isEmpty && motiveMap[mv.name] == nil {
+            motiveMap[mv.name] = mv
+        }
+        motivesByName = motiveMap
+    }
+
+    private func rebuildPullCountIndex() {
+        var counts: [String: Int] = [:]
+        for pull in pulls where !pull.itemName.isEmpty {
+            counts[pull.itemName, default: 0] += 1
+        }
+        pullCountsByItemName = counts
+    }
 
     private func rebuildGachaDerivedState() {
         let summaries = SilverGachaAnalyzer.summarizePools(from: pulls)

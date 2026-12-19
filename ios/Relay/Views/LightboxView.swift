@@ -17,6 +17,8 @@ struct LightboxView: View {
     @Environment(AppStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var image: UIImage?
+    @State private var failed = false
+    @State private var reloadToken = 0
     @State private var scale: CGFloat = 1
     @State private var baseScale: CGFloat = 1
     @State private var offset: CGSize = .zero
@@ -53,6 +55,28 @@ struct LightboxView: View {
                     }
                     .ignoresSafeArea()
                     .transition(.opacity)
+            } else if failed {
+                VStack(spacing: 14) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.system(size: 36, weight: .light))
+                        .foregroundStyle(.white.opacity(0.65))
+                    Text("图片加载失败")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.85))
+                    Button {
+                        Haptics.tap(.soft)
+                        reloadToken += 1
+                    } label: {
+                        Label("重试", systemImage: "arrow.clockwise")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                    }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                }
+                .padding(24)
             } else {
                 ProgressView()
                     .tint(.white)
@@ -133,17 +157,28 @@ struct LightboxView: View {
                 .transition(.opacity)
             }
         }
+        .relayBannerOverlay()
         .environment(\.colorScheme, .dark)
         .statusBarHidden(!chromeVisible)
-        .task(id: attachment.id) {
+        .task(id: "\(attachment.id)|\(reloadToken)") {
+            image = nil
+            failed = false
+            resetZoom()
             let resolvedAPI = sessionId.flatMap({ store.api(forSession: $0) }) ?? store.api
             if let cached = AttachmentImageCache.shared.cached(attachment.id, scopeKey: resolvedAPI?.cacheScopeKey) {
                 image = cached
                 return
             }
-            guard let api = resolvedAPI else { return }
+            guard let api = resolvedAPI else {
+                failed = true
+                return
+            }
             let loaded = await AttachmentImageCache.shared.image(for: attachment.id, api: api)
-            withAnimation(.easeOut(duration: 0.25)) { image = loaded }
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.25)) {
+                image = loaded
+                failed = loaded == nil
+            }
         }
     }
 
@@ -187,6 +222,7 @@ struct LightboxView: View {
         guard status == .authorized || status == .limited else {
             saveState = .failed
             Haptics.error()
+            store.showBanner("请在系统设置中允许 Relay 保存图片到相册")
             return
         }
         do {
@@ -202,6 +238,7 @@ struct LightboxView: View {
         } catch {
             saveState = .failed
             Haptics.error()
+            store.showBanner("保存图片失败：\(error.localizedDescription)")
         }
     }
 }

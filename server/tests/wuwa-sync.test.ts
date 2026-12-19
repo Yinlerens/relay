@@ -284,6 +284,20 @@ describe("wuwa sync routes and deduplication", () => {
     assert.equal(emptyBody.historiesAdded, 0);
     assert.equal(emptyBody.historiesTotal, 2);
 
+    // Top-level gameRoleId scopes both pullsTotal and historiesTotal consistently on POST /api/wuwa/sync
+    const scopedEmpty = await fetch(`${baseUrl}/api/wuwa/sync`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ gameRoleId: "acct-A" }),
+    });
+    assert.equal(scopedEmpty.status, 200);
+    const scopedEmptyBody = (await scopedEmpty.json()) as {
+      pullsTotal: number;
+      historiesTotal: number;
+    };
+    assert.equal(scopedEmptyBody.pullsTotal, 1);
+    assert.equal(scopedEmptyBody.historiesTotal, 1);
+
     // Fill resonator 2001 to 50 distinct entries, then push 2 newer transitions -> added must be 2, total stays capped
     const initial50: WuwaResonatorHistoryEntry[] = [];
     for (let i = 0; i < 50; i++) {

@@ -3,7 +3,7 @@ import UIKit
 
 // MARK: - Tavern message row
 
-struct TavernMessageRow: View {
+struct TavernMessageRow: View, Equatable {
     let message: TavernMessage
     let isLastAssistant: Bool
     let isBusy: Bool
@@ -19,8 +19,14 @@ struct TavernMessageRow: View {
     var onSendFromCard: (String) -> Void
     var onFillDraft: (String) -> Void
 
-    @Environment(AppStore.self) private var store
     @State private var copied = false
+
+    nonisolated static func == (lhs: TavernMessageRow, rhs: TavernMessageRow) -> Bool {
+        lhs.message == rhs.message
+            && lhs.isLastAssistant == rhs.isLastAssistant
+            && lhs.isBusy == rhs.isBusy
+            && lhs.variablesJSON == rhs.variablesJSON
+    }
 
     var body: some View {
         Group {
@@ -102,11 +108,14 @@ struct TavernMessageRow: View {
     // MARK: Character message (hybrid block rendering)
 
     private var characterRow: some View {
-        let parsed = TavernTextSplitter.split(
-            rawText: message.rawText,
-            explicitReasoning: message.reasoning,
-            isStreaming: message.isStreaming
-        )
+        let parsed: (reasoning: String, visible: String) =
+            (!message.isStreaming && !message.blocks.isEmpty && message.reasoning.isEmpty && !message.rawText.contains("<"))
+            ? (reasoning: "", visible: "")
+            : TavernTextSplitter.split(
+                rawText: message.rawText,
+                explicitReasoning: message.reasoning,
+                isStreaming: message.isStreaming
+            )
         let isThinkingPhase = message.isStreaming && parsed.visible.isEmpty && !parsed.reasoning.isEmpty
 
         return VStack(alignment: .leading, spacing: 12) {

@@ -183,7 +183,9 @@ enum MarkdownParser {
                     if !isTableSeparator(cells) { rows.append(cells) }
                     consumeLine()
                 }
-                blocks.append(.table(rows))
+                if !rows.isEmpty {
+                    blocks.append(.table(rows))
+                }
                 continue
             }
 
@@ -254,7 +256,23 @@ enum MarkdownParser {
         guard (1...6).contains(level) else { return nil }
         let rest = line.dropFirst(level)
         guard rest.first == " " else { return nil }
-        let text = rest.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "#")).trimmingCharacters(in: .whitespaces)
+        var text = rest.trimmingCharacters(in: .whitespaces)
+        if text.hasSuffix("#") {
+            var idx = text.endIndex
+            while idx > text.startIndex {
+                let prev = text.index(before: idx)
+                if text[prev] == "#" {
+                    idx = prev
+                } else {
+                    break
+                }
+            }
+            if idx == text.startIndex {
+                text = ""
+            } else if text[text.index(before: idx)].isWhitespace {
+                text = String(text[..<idx]).trimmingCharacters(in: .whitespaces)
+            }
+        }
         return (level, text)
     }
 
@@ -353,10 +371,13 @@ private final class MarkdownRenderCache {
     }
 
     private let nodesCache = NSCache<NSString, NodesBox>()
+    private let inlineCache = NSCache<NSString, AttributedBox>()
     private let highlightCache = NSCache<NSString, AttributedBox>()
 
     private init() {
         nodesCache.countLimit = 240
+        inlineCache.countLimit = 600
+        inlineCache.totalCostLimit = 8 * 1024 * 1024
         highlightCache.countLimit = 180
     }
 
@@ -371,6 +392,19 @@ private final class MarkdownRenderCache {
             return parsed
         }
         return MarkdownParser.parse(text)
+    }
+
+    func inline(_ text: String, tint: Color, tintKey: String, isStreaming: Bool) -> AttributedString {
+        guard !isStreaming, !tintKey.isEmpty else {
+            return MarkdownParser.inline(text, tint: tint)
+        }
+        let key = "\(tintKey)|\(text)" as NSString
+        if let hit = inlineCache.object(forKey: key) {
+            return hit.attributed
+        }
+        let parsed = MarkdownParser.inline(text, tint: tint)
+        inlineCache.setObject(AttributedBox(parsed), forKey: key, cost: max(1, text.utf8.count * 4))
+        return parsed
     }
 
     func highlightedCode(_ code: String, language: String, isStreaming: Bool) -> AttributedString {
@@ -410,18 +444,27 @@ struct MarkdownView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func inlineText(_ content: String) -> AttributedString {
+        MarkdownRenderCache.shared.inline(
+            content,
+            tint: style.tint,
+            tintKey: style.family.rawValue,
+            isStreaming: isStreaming
+        )
+    }
+
     @ViewBuilder
     private func blockView(_ block: MDBlock, isLast: Bool) -> some View {
         switch block {
         case .heading(let level, let content):
-            Text(MarkdownParser.inline(content, tint: style.tint))
+            Text(inlineText(content))
                 .font(headingFont(level))
                 .foregroundStyle(Palette.textPrimary)
                 .padding(.top, level <= 2 ? 6 : 2)
                 .textSelection(.enabled)
 
         case .paragraph(let content):
-            Text(MarkdownParser.inline(content, tint: style.tint))
+            Text(inlineText(content))
                 .font(RelayFont.body)
                 .lineSpacing(5)
                 .foregroundStyle(Palette.textPrimary)
@@ -434,7 +477,7 @@ struct MarkdownView: View {
                     let item = items[index]
                     HStack(alignment: .firstTextBaseline, spacing: 10) {
                         marker(item.marker)
-                        Text(MarkdownParser.inline(item.text, tint: style.tint))
+                        Text(inlineText(item.text))
                             .font(RelayFont.body)
                             .lineSpacing(4)
                             .foregroundStyle(Palette.textPrimary)
@@ -450,7 +493,7 @@ struct MarkdownView: View {
                 Capsule()
                     .fill(style.tint.opacity(0.55))
                     .frame(width: 3)
-                Text(MarkdownParser.inline(content, tint: style.tint))
+                Text(inlineText(content))
                     .font(.system(size: 15.5))
                     .italic()
                     .lineSpacing(4)
@@ -470,7 +513,14 @@ struct MarkdownView: View {
             }
 
         case .table(let rows):
-            TableBlock(rows: rows, tint: style.tint)
+            if !rows.isEmpty {
+                TableBlock(
+                    rows: rows,
+                    tint: style.tint,
+                    tintKey: style.family.rawValue,
+                    isStreaming: isStreaming
+                )
+            }
 
         case .rule:
             Rectangle()
@@ -516,6 +566,8 @@ struct MarkdownView: View {
 struct TableBlock: View {
     let rows: [[String]]
     let tint: Color
+    var tintKey: String = ""
+    var isStreaming: Bool = false
 
     var body: some View {
         let columns = rows.map(\.count).max() ?? 0
@@ -525,7 +577,14 @@ struct TableBlock: View {
                     let row = rows[index]
                     GridRow {
                         ForEach(0..<columns, id: \.self) { col in
-                            Text(MarkdownParser.inline(col < row.count ? row[col] : "", tint: tint))
+                            Text(
+                                MarkdownRenderCache.shared.inline(
+                                    col < row.count ? row[col] : "",
+                                    tint: tint,
+                                    tintKey: tintKey,
+                                    isStreaming: isStreaming
+                                )
+                            )
                                 .font(.system(size: 14, weight: index == 0 ? .semibold : .regular))
                                 .foregroundStyle(index == 0 ? Palette.textPrimary : Palette.textSecondary)
                                 .fixedSize()

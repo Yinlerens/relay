@@ -1,6 +1,25 @@
 import XCTest
 @testable import Relay
 
+private final class Upstream401MockProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        guard let url = request.url else { return }
+        let isUpstream = url.path.contains("/api/tavern/")
+        var headers = ["Content-Type": "application/json"]
+        if isUpstream {
+            headers["x-relay-upstream-error"] = "tavern-auth"
+        }
+        let body = Data(#"{"error":"SillyTavern 需要重新登录"}"#.utf8)
+        let response = HTTPURLResponse(url: url, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 final class RelayCoreSecurityAndNetworkingTests: XCTestCase {
     // MARK: - RelayAPI URL & encoding safety (P0-5 / P2-1)
 
@@ -87,8 +106,54 @@ final class RelayCoreSecurityAndNetworkingTests: XCTestCase {
         socket.ensureConnected()
         XCTAssertEqual(socket.state, .authFailed)
 
+        // Close code 1008 (policyViolation) and 4008 (server backpressure) must NOT halt permanently
+        let backpressureSocket = RelaySocket()
+        var backpressureAuthCode: Int?
+        backpressureSocket.onAuthFailure = { backpressureAuthCode = $0 }
+        backpressureSocket.handleCloseCode(1008)
+        XCTAssertNotEqual(backpressureSocket.state, .authFailed)
+        XCTAssertNil(backpressureAuthCode)
+
+        backpressureSocket.handleCloseCode(4008)
+        XCTAssertNotEqual(backpressureSocket.state, .authFailed)
+        XCTAssertNil(backpressureAuthCode)
+
+        // Explicit auth close codes 4001 / 4003 halt reconnect permanently
+        let authCloseSocket = RelaySocket()
+        var explicitAuthCode: Int?
+        authCloseSocket.onAuthFailure = { explicitAuthCode = $0 }
+        authCloseSocket.handleCloseCode(4003)
+        XCTAssertEqual(authCloseSocket.state, .authFailed)
+        XCTAssertEqual(explicitAuthCode, 403)
+
         XCTAssertEqual(RelaySocket.reconnectBaseDelay(attempt: 1), 1.0, accuracy: 0.001)
         XCTAssertEqual(RelaySocket.reconnectBaseDelay(attempt: 10), 30.0, accuracy: 0.001)
+    }
+
+    func testRelayAPIUpstream401HeaderDoesNotTriggerRelayUnauthorized() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Upstream401MockProtocol.self]
+        let mockSession = URLSession(configuration: config)
+        let baseURL = try XCTUnwrap(RelayAPI.normalizedBaseURL(from: "https://relay.example.com"))
+        let api = RelayAPI(baseURL: baseURL, token: "valid-relay-token", session: mockSession)
+
+        do {
+            _ = try await api.tavernStatus()
+            XCTFail("Expected upstream 401 error")
+        } catch let err as RelayAPIError {
+            guard case .server(let status, let message) = err else {
+                return XCTFail("Expected .server(401) for upstream tavern auth, got \(err)")
+            }
+            XCTAssertEqual(status, 401)
+            XCTAssertTrue(message.contains("SillyTavern"))
+        }
+
+        do {
+            _ = try await api.bootstrap()
+            XCTFail("Expected Relay .unauthorized for control-plane 401")
+        } catch let err as RelayAPIError {
+            XCTAssertEqual(err, .unauthorized)
+        }
     }
 
     // MARK: - Deep-link confirmation & LAN host detection (P0-8)
@@ -117,7 +182,16 @@ final class RelayCoreSecurityAndNetworkingTests: XCTestCase {
         XCTAssertTrue(ConnectionCoordinator.isPrivateNetworkHost("10.0.0.5"))
         XCTAssertTrue(ConnectionCoordinator.isPrivateNetworkHost("100.88.12.3"))
         XCTAssertTrue(ConnectionCoordinator.isPrivateNetworkHost("my-pc.local"))
+        XCTAssertTrue(ConnectionCoordinator.isPrivateNetworkHost("::1"))
+        XCTAssertTrue(ConnectionCoordinator.isPrivateNetworkHost("fc00::1"))
+        XCTAssertTrue(ConnectionCoordinator.isPrivateNetworkHost("fd12:3456:789a::1"))
+        XCTAssertTrue(ConnectionCoordinator.isPrivateNetworkHost("fe80::1%en0"))
+        XCTAssertTrue(ConnectionCoordinator.isPrivateNetworkHost("::ffff:192.168.1.10"))
         XCTAssertFalse(ConnectionCoordinator.isPrivateNetworkHost("8.8.8.8"))
+        // Public domains starting with `fc`/`fd` must NEVER be misclassified as IPv6 ULA
+        XCTAssertFalse(ConnectionCoordinator.isPrivateNetworkHost("fc2.com"))
+        XCTAssertFalse(ConnectionCoordinator.isPrivateNetworkHost("fdroid.org"))
+        XCTAssertFalse(ConnectionCoordinator.isPrivateNetworkHost("fd-evil.example.com"))
     }
 
     // MARK: - Dual-node collision namespace isolation & isLocal event blocking (P0-8)
@@ -152,6 +226,14 @@ final class RelayCoreSecurityAndNetworkingTests: XCTestCase {
         store.handleSocketData(localDelete, isLocal: true)
         XCTAssertNotNil(store.session("shared-id"))
         XCTAssertNil(store.session("local::shared-id"))
+
+        // Non-colliding local sessions also receive stable `local::` prefix and pre-initialize messages on session_created
+        let localCreated = Data(#"{"type":"session_created","sessionId":"unique-pc","payload":{"session":{"id":"unique-pc","agentId":"agy","title":"PC Only","cwd":"C:\\dev","swarmId":"sw-1","updatedAt":300}}}"#.utf8)
+        store.handleSocketData(localCreated, isLocal: true)
+        XCTAssertTrue(store.isLocalSession("local::unique-pc"))
+        XCTAssertNotNil(store.messages["local::unique-pc"])
+        XCTAssertNil(store.session("local::unique-pc")?.swarmId)
+        XCTAssertNil(store.swarm(forSessionId: "local::unique-pc"))
     }
 
     @MainActor
@@ -219,36 +301,108 @@ final class RelayCoreSecurityAndNetworkingTests: XCTestCase {
         XCTAssertEqual(store.sessions.map(\.id), ["keep-1"])
     }
 
-    // MARK: - Tavern HTML sandbox navigation whitelist & meta stripping (P0-7)
+    // MARK: - Tavern HTML sandbox navigation whitelist, HTTP CSP & native touch gate
 
-    func testTavernHTMLSandboxNavigationWhitelistAndMetaStripping() {
-        let stURL = URL(string: "relay-st://asset/")!
+    @MainActor
+    func testTavernHTMLSandboxNavigationWhitelistAndNativeTouchGate() {
+        let cardURL = URL(string: "relay-st://card/__card__/abc-123")!
+        let otherCardURL = URL(string: "relay-st://card/__card__/other-999")!
+        let assetURL = URL(string: "relay-st://asset?path=/evil.html")!
         let blankURL = URL(string: "about:blank")!
         let evilURL = URL(string: "https://evil.example.com/phish")!
 
-        // Main-frame document load on relay-st or about:blank is allowed
-        XCTAssertTrue(TavernHTMLSandboxPolicy.navigationDecision(url: stURL, isMainFrame: true, isLinkActivated: false).allowInWebView)
-        XCTAssertTrue(TavernHTMLSandboxPolicy.navigationDecision(url: blankURL, isMainFrame: true, isLinkActivated: false).allowInWebView)
+        // Main-frame document load allowed ONLY for the exact registered card URL or about:blank
+        XCTAssertTrue(
+            TavernHTMLSandboxPolicy.navigationDecision(
+                url: cardURL,
+                isMainFrame: true,
+                isLinkActivated: false,
+                allowedCardURL: cardURL
+            ).allowInWebView
+        )
+        XCTAssertTrue(
+            TavernHTMLSandboxPolicy.navigationDecision(
+                url: blankURL,
+                isMainFrame: true,
+                isLinkActivated: false,
+                allowedCardURL: cardURL
+            ).allowInWebView
+        )
+
+        // Different card nonce, arbitrary relay-st://asset navigation, and nil URL are rejected (fail-closed)
+        XCTAssertFalse(
+            TavernHTMLSandboxPolicy.navigationDecision(
+                url: otherCardURL,
+                isMainFrame: true,
+                isLinkActivated: false,
+                allowedCardURL: cardURL
+            ).allowInWebView
+        )
+        XCTAssertFalse(
+            TavernHTMLSandboxPolicy.navigationDecision(
+                url: assetURL,
+                isMainFrame: true,
+                isLinkActivated: false,
+                allowedCardURL: cardURL
+            ).allowInWebView
+        )
+        XCTAssertFalse(
+            TavernHTMLSandboxPolicy.navigationDecision(
+                url: nil,
+                isMainFrame: true,
+                isLinkActivated: false,
+                allowedCardURL: cardURL
+            ).allowInWebView
+        )
 
         // Programmatic window.location redirect to external site is blocked inside WebView
-        let redirect = TavernHTMLSandboxPolicy.navigationDecision(url: evilURL, isMainFrame: true, isLinkActivated: false)
+        let redirect = TavernHTMLSandboxPolicy.navigationDecision(
+            url: evilURL,
+            isMainFrame: true,
+            isLinkActivated: false,
+            allowedCardURL: cardURL
+        )
         XCTAssertFalse(redirect.allowInWebView)
         XCTAssertNil(redirect.openExternally)
 
         // Explicit user link tap opens externally in system browser and cancels inside WebView
-        let tap = TavernHTMLSandboxPolicy.navigationDecision(url: evilURL, isMainFrame: true, isLinkActivated: true)
+        let tap = TavernHTMLSandboxPolicy.navigationDecision(
+            url: evilURL,
+            isMainFrame: true,
+            isLinkActivated: true,
+            allowedCardURL: cardURL
+        )
         XCTAssertFalse(tap.allowInWebView)
         XCTAssertEqual(tap.openExternally, evilURL)
 
         // Subframe navigation is always blocked
-        let subframe = TavernHTMLSandboxPolicy.navigationDecision(url: stURL, isMainFrame: false, isLinkActivated: false)
+        let subframe = TavernHTMLSandboxPolicy.navigationDecision(
+            url: cardURL,
+            isMainFrame: false,
+            isLinkActivated: false,
+            allowedCardURL: cardURL
+        )
         XCTAssertFalse(subframe.allowInWebView)
 
-        // Unsafe meta refresh / conflicting CSP tags are stripped
-        let dirty = #"<head><meta http-equiv="refresh" content="0;url=https://evil.example.com"><meta http-equiv="Content-Security-Policy" content="default-src *"><p>ok</p></head>"#
-        let cleaned = TavernHTMLSandboxPolicy.stripUnsafeMetaTags(from: dirty)
-        XCTAssertFalse(cleaned.lowercased().contains("refresh"))
-        XCTAssertFalse(cleaned.lowercased().contains("content-security-policy"))
-        XCTAssertTrue(cleaned.contains("<p>ok</p>"))
+        // Asset scheme handler must never serve untrusted HTML as text/html
+        XCTAssertEqual(
+            TavernAssetSchemeHandler.resolvedMime(serverMime: "text/html", rawURL: "relay-st://asset?path=/x.html").mimeType,
+            "application/octet-stream"
+        )
+        XCTAssertEqual(
+            TavernAssetSchemeHandler.resolvedMime(serverMime: "text/html; charset=utf-8", rawURL: "relay-st://asset?path=/raw").mimeType,
+            "application/octet-stream"
+        )
+
+        // Native touch freshness gate & bridge preview length disclosure
+        let now = ContinuousClock.Instant.now
+        XCTAssertFalse(TavernHTMLSandboxPolicy.isNativeTouchRecent(lastTouch: nil, now: now))
+        XCTAssertTrue(TavernHTMLSandboxPolicy.isNativeTouchRecent(lastTouch: now, now: now))
+        XCTAssertFalse(TavernHTMLSandboxPolicy.isNativeTouchRecent(lastTouch: now, now: now.advanced(by: .seconds(3))))
+
+        let longCmd = String(repeating: "a", count: 700) + "| /delchat"
+        let preview = TavernHTMLSandboxPolicy.formatBridgePreview(longCmd)
+        XCTAssertTrue(preview.contains("共 \(longCmd.count) 字"))
+        XCTAssertTrue(preview.contains("/delchat"))
     }
 }

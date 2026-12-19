@@ -63,6 +63,7 @@ export interface SessionManagerOptions {
   eventBus?: RelayEventBus;
   cancelGraceMs?: number;
   onPermissionAudit?: (entry: AcpPermissionAuditEntry) => void;
+  onError?: (err: Error, context: { source: string; sessionId?: string; agentId?: string }) => void;
 }
 
 interface WorkerEntry {
@@ -559,6 +560,8 @@ export class SessionManager {
   readonly eventBus: RelayEventBus;
   private readonly workers = new Map<string, WorkerEntry>();
   private readonly pendingWorkers = new Map<string, Promise<WorkerEntry>>();
+  private readonly spawningClients = new Map<string, AcpClient>();
+  private readonly activeClients = new Set<AcpClient>();
   private readonly loadingSessions = new Set<string>();
   private readonly deletedSessions = new Set<string>();
   private readonly startingTurns = new Set<string>();
@@ -579,6 +582,10 @@ export class SessionManager {
   >();
   private readonly cancelGraceMs: number;
   private readonly onPermissionAudit?: (entry: AcpPermissionAuditEntry) => void;
+  private readonly onError?: (
+    err: Error,
+    context: { source: string; sessionId?: string; agentId?: string }
+  ) => void;
   private disposed = false;
 
   constructor(
@@ -593,6 +600,27 @@ export class SessionManager {
         ? options.cancelGraceMs
         : DEFAULT_CANCEL_GRACE_MS;
     this.onPermissionAudit = options?.onPermissionAudit;
+    this.onError = options?.onError;
+  }
+
+  private logError(
+    err: unknown,
+    context: { source: string; sessionId?: string; agentId?: string }
+  ): void {
+    const error = err instanceof Error ? err : new Error(String(err));
+    if (this.onError) {
+      try {
+        this.onError(error, context);
+        return;
+      } catch {
+        // fall through
+      }
+    }
+    console.warn(
+      `[SessionManager:${context.source}]`,
+      context.sessionId ?? context.agentId ?? "",
+      error.message
+    );
   }
 
   setAgents(agents: AgentProfile[]): void {
@@ -713,12 +741,12 @@ export class SessionManager {
       try {
         const res = hook(ev);
         if (res && typeof (res as Promise<void>).catch === "function") {
-          (res as Promise<void>).catch(() => {
-            // ignore hook failure
+          (res as Promise<void>).catch((err) => {
+            this.logError(err, { source: "turnFinishedHook", sessionId: ev.sessionId });
           });
         }
-      } catch {
-        // ignore hook failure
+      } catch (err) {
+        this.logError(err, { source: "turnFinishedHook", sessionId: ev.sessionId });
       }
     }
   }
@@ -790,10 +818,18 @@ export class SessionManager {
     }
 
     const probePromise = (async () => {
+      if (this.disposed) {
+        throw httpError(503, "SessionManager is disposed");
+      }
       const client = new AcpClient(agent.command, agent.args, agent.env, {
         permissionPolicy: this.config.acpPermissionPolicy,
         onPermissionAudit: this.onPermissionAudit,
+        onError: (err) => this.logError(err, { source: "acpProbe", agentId: agent.id }),
+        onExit: () => {
+          this.activeClients.delete(client);
+        },
       });
+      this.activeClients.add(client);
       client.start(this.config.defaultCwd);
       try {
         await client.initialize();
@@ -816,6 +852,7 @@ export class SessionManager {
           defaultModelId,
         };
       } finally {
+        this.activeClients.delete(client);
         await client.dispose();
       }
     })();
@@ -849,7 +886,9 @@ export class SessionManager {
       permissionPolicy: this.config.acpPermissionPolicy,
       onPermissionAudit: this.onPermissionAudit,
       onNotification: (msg) => this.handleNotification(sessionId, msg),
+      onError: (err) => this.logError(err, { source: "acpClient", sessionId, agentId: agent.id }),
       onExit: () => {
+        this.activeClients.delete(client);
         const w = this.workers.get(sessionId);
         if (w?.client === client) {
           if (w.idleTimer) clearTimeout(w.idleTimer);
@@ -857,6 +896,7 @@ export class SessionManager {
         }
       },
     });
+    this.activeClients.add(client);
     client.start(cwd);
     return client;
   }
@@ -930,6 +970,7 @@ export class SessionManager {
     const launchOptions = this.runSessionLaunchHooks(session, agent);
     const savedModelId = session.currentModelId;
     const client = this.spawnClient(session.id, agent, cwd);
+    this.spawningClients.set(session.id, client);
 
     try {
       await client.initialize();
@@ -1060,8 +1101,13 @@ export class SessionManager {
       this.refreshIdleTimer(entry);
       return entry;
     } catch (err) {
+      this.activeClients.delete(client);
       await client.dispose();
       throw err;
+    } finally {
+      if (this.spawningClients.get(session.id) === client) {
+        this.spawningClients.delete(session.id);
+      }
     }
   }
 
@@ -1076,6 +1122,9 @@ export class SessionManager {
     initialModelId?: string | null;
     launchOptions?: AcpSessionLaunchOptions;
   }): Promise<SessionSummary> {
+    if (this.disposed) {
+      throw httpError(503, "SessionManager is disposed");
+    }
     const agent = this.findAgent(input.agentId);
     const cwd = resolveAndValidateCwd(input.cwd, this.config);
     fs.mkdirSync(cwd, { recursive: true });
@@ -1089,7 +1138,13 @@ export class SessionManager {
     const client = this.spawnClient(id, agent, cwd);
     try {
       await client.initialize();
+      if (this.disposed) {
+        throw httpError(503, "SessionManager is disposed");
+      }
       const res = await client.newSession(cwd, input.launchOptions);
+      if (this.disposed) {
+        throw httpError(503, "SessionManager is disposed");
+      }
       const acpSessionId = String(res.sessionId || "");
       if (!acpSessionId) {
         throw new Error("ACP session/new missing sessionId");
@@ -1132,6 +1187,10 @@ export class SessionManager {
       }
       configOptions = syncModelConfigOption(configOptions, currentModelId);
 
+      if (this.disposed) {
+        throw httpError(503, "SessionManager is disposed");
+      }
+
       const created = this.db.createSession({
         id,
         agentId: agent.id,
@@ -1169,6 +1228,7 @@ export class SessionManager {
       this.emit("session_created", id, { session: latest });
       return latest;
     } catch (err) {
+      this.activeClients.delete(client);
       await client.dispose();
       throw err;
     }
@@ -1187,10 +1247,34 @@ export class SessionManager {
         this.activeTurns.delete(sessionId);
       }
     }
+
+    const spawning = this.spawningClients.get(sessionId);
+    if (spawning) {
+      this.spawningClients.delete(sessionId);
+      this.activeClients.delete(spawning);
+      await spawning.dispose();
+    }
+
+    const pendingWorker = this.pendingWorkers.get(sessionId);
+    if (pendingWorker) {
+      try {
+        const entry = await pendingWorker;
+        if (entry.idleTimer) clearTimeout(entry.idleTimer);
+        if (this.workers.get(sessionId) === entry) {
+          this.workers.delete(sessionId);
+        }
+        this.activeClients.delete(entry.client);
+        await entry.client.dispose();
+      } catch {
+        // spawnAndAttachWorker already disposed its client on abort
+      }
+    }
+
     const worker = this.workers.get(sessionId);
     if (worker) {
       if (worker.idleTimer) clearTimeout(worker.idleTimer);
       this.workers.delete(sessionId);
+      this.activeClients.delete(worker.client);
       await worker.client.dispose();
     }
   }
@@ -1216,6 +1300,13 @@ export class SessionManager {
       }
     }
 
+    const spawning = this.spawningClients.get(sessionId);
+    if (spawning) {
+      this.spawningClients.delete(sessionId);
+      this.activeClients.delete(spawning);
+      await spawning.dispose();
+    }
+
     const pendingWorker = this.pendingWorkers.get(sessionId);
     if (pendingWorker) {
       try {
@@ -1224,6 +1315,7 @@ export class SessionManager {
         if (this.workers.get(sessionId) === entry) {
           this.workers.delete(sessionId);
         }
+        this.activeClients.delete(entry.client);
         await entry.client.dispose();
       } catch {
         // spawnAndAttachWorker already disposed its client on abort
@@ -1234,6 +1326,7 @@ export class SessionManager {
     if (worker) {
       if (worker.idleTimer) clearTimeout(worker.idleTimer);
       this.workers.delete(sessionId);
+      this.activeClients.delete(worker.client);
       await worker.client.dispose();
     }
 
@@ -1880,11 +1973,14 @@ export class SessionManager {
 
   private tryReadOriginalLocalImage(
     candidatePaths: string[],
-    allowedRoots: string[]
+    allowedRoots: string[],
+    baseDir?: string
   ): { buffer: Buffer; mimeType: string; filename: string } | null {
     for (const candidate of candidatePaths) {
       try {
-        const realPath = fs.realpathSync(candidate);
+        const resolvedCandidate =
+          baseDir && !path.isAbsolute(candidate) ? path.resolve(baseDir, candidate) : candidate;
+        const realPath = fs.realpathSync(resolvedCandidate);
         const permitted = allowedRoots.some((root) => root && isPathInsideDir(realPath, root));
         if (!permitted) {
           continue;
@@ -1925,7 +2021,7 @@ export class SessionManager {
     let added = 0;
     const original =
       blocks.length === 1 && candidatePaths.length > 0
-        ? this.tryReadOriginalLocalImage(candidatePaths, allowedRoots)
+        ? this.tryReadOriginalLocalImage(candidatePaths, allowedRoots, turn.cwd)
         : null;
 
     for (let i = 0; i < blocks.length; i += 1) {
@@ -1971,14 +2067,14 @@ export class SessionManager {
   }
 
   private collectMarkdownTurnImages(turn: ActiveTurn, sessionId: string): void {
-    const paths = extractMarkdownLocalImagePaths(turn.content);
+    const paths = extractMarkdownLocalImagePaths(turn.content, turn.cwd);
     if (paths.length === 0) return;
 
     const allowedRoots = [turn.cwd, this.config.uploadsDir];
     let added = 0;
     for (const filePath of paths) {
       if (turn.attachments.length >= MAX_TURN_IMAGES) break;
-      const loaded = this.tryReadOriginalLocalImage([filePath], allowedRoots);
+      const loaded = this.tryReadOriginalLocalImage([filePath], allowedRoots, turn.cwd);
       if (!loaded) continue;
       if (this.persistTurnImage(turn, loaded)) {
         added += 1;
@@ -2218,9 +2314,21 @@ export class SessionManager {
     const disposals: Promise<void>[] = [];
     for (const [, worker] of this.workers) {
       if (worker.idleTimer) clearTimeout(worker.idleTimer);
+      this.activeClients.delete(worker.client);
       disposals.push(worker.client.dispose());
     }
     this.workers.clear();
+
+    for (const [, spawning] of this.spawningClients) {
+      this.activeClients.delete(spawning);
+      disposals.push(spawning.dispose());
+    }
+    this.spawningClients.clear();
+
+    for (const client of Array.from(this.activeClients)) {
+      disposals.push(client.dispose());
+    }
+    this.activeClients.clear();
 
     for (const [, pending] of this.pendingWorkers) {
       disposals.push(
@@ -2233,6 +2341,7 @@ export class SessionManager {
       );
     }
     this.pendingWorkers.clear();
+    this.deletedSessions.clear();
 
     await Promise.all(disposals);
   }
@@ -2339,7 +2448,7 @@ export function extractToolImagePaths(
   return out;
 }
 
-export function extractMarkdownLocalImagePaths(markdown: string): string[] {
+export function extractMarkdownLocalImagePaths(markdown: string, baseDir?: string): string[] {
   if (!markdown) return [];
   const out: string[] = [];
   const seen = new Set<string>();
@@ -2368,11 +2477,13 @@ export function extractMarkdownLocalImagePaths(markdown: string): string[] {
     }
     const ext = path.extname(fsPath).toLowerCase();
     if (!IMAGE_EXT_TO_MIME[ext]) continue;
+    const resolvedPath =
+      baseDir && !path.isAbsolute(fsPath) ? path.resolve(baseDir, fsPath) : fsPath;
     try {
-      if (!fs.existsSync(fsPath)) continue;
-      if (!seen.has(fsPath)) {
-        seen.add(fsPath);
-        out.push(fsPath);
+      if (!fs.existsSync(resolvedPath)) continue;
+      if (!seen.has(resolvedPath)) {
+        seen.add(resolvedPath);
+        out.push(resolvedPath);
       }
     } catch {
       // ignore invalid paths

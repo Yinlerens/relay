@@ -24,25 +24,38 @@ struct PendingAttachment: Identifiable, Equatable, Sendable {
 
 enum ImageProcessing {
     /// Redraws (normalizing orientation) and caps the longest edge in pixels.
-    static func resized(_ image: UIImage, maxEdge: CGFloat) -> UIImage {
+    /// When `opaque` is true, fills white first so transparent PNGs never turn black in JPEG output.
+    static func resized(_ image: UIImage, maxEdge: CGFloat, opaque: Bool = true) -> UIImage {
         let pixelWidth = image.size.width * image.scale
         let pixelHeight = image.size.height * image.scale
         let longest = max(pixelWidth, pixelHeight)
         guard longest > 0 else { return image }
         let ratio = longest > maxEdge ? maxEdge / longest : 1
-        let target = CGSize(width: (pixelWidth * ratio).rounded(), height: (pixelHeight * ratio).rounded())
+        let target = CGSize(
+            width: max(1, (pixelWidth * ratio).rounded()),
+            height: max(1, (pixelHeight * ratio).rounded())
+        )
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
-        format.opaque = true
-        return UIGraphicsImageRenderer(size: target, format: format).image { _ in
+        format.opaque = opaque
+        return UIGraphicsImageRenderer(size: target, format: format).image { ctx in
+            if opaque {
+                ctx.cgContext.setFillColor(CGColor(gray: 1, alpha: 1))
+                ctx.cgContext.fill(CGRect(origin: .zero, size: target))
+            }
             image.draw(in: CGRect(origin: .zero, size: target))
         }
     }
 
-    static func jpegPayload(from image: UIImage) -> (data: Data, image: UIImage)? {
-        let scaled = Self.resized(image, maxEdge: 2048)
+    static func previewThumbnail(from image: UIImage, maxEdge: CGFloat = 160) -> UIImage {
+        Self.resized(image, maxEdge: maxEdge, opaque: false)
+    }
+
+    static func jpegPayload(from image: UIImage) -> (data: Data, preview: UIImage)? {
+        let scaled = Self.resized(image, maxEdge: 2048, opaque: true)
         guard let data = scaled.jpegData(compressionQuality: 0.82) else { return nil }
-        return (data, scaled)
+        let preview = Self.previewThumbnail(from: scaled, maxEdge: 160)
+        return (data, preview)
     }
 }
 
@@ -57,6 +70,7 @@ struct ComposerView: View {
 
     @Environment(AppStore.self) private var store
     @State private var attachments: [PendingAttachment] = []
+    @State private var uploadTasks: [UUID: Task<Void, Never>] = [:]
     @State private var photoItems: [PhotosPickerItem] = []
     @State private var showPhotoPicker = false
     @State private var showFileImporter = false
@@ -71,8 +85,12 @@ struct ComposerView: View {
     private var isRunning: Bool { session?.isRunning ?? false }
     private var trimmedText: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var hasUploading: Bool { attachments.contains(where: \.isUploading) }
+    private var hasFailedAttachments: Bool { attachments.contains(where: \.failed) }
     private var canSend: Bool {
-        !isSending && !hasUploading && (!trimmedText.isEmpty || attachments.contains { $0.uploaded != nil })
+        !isSending
+            && !hasUploading
+            && !hasFailedAttachments
+            && (!trimmedText.isEmpty || attachments.contains { $0.uploaded != nil })
     }
 
     private var slashQuery: String? {
@@ -143,6 +161,14 @@ struct ComposerView: View {
         .onChange(of: focusTrigger) { _, _ in
             focused = true
         }
+        .onChange(of: sessionId) { _, _ in
+            cancelAllUploads(clearAttachments: true)
+            isSending = false
+        }
+        .onDisappear {
+            cancelAllUploads(clearAttachments: false)
+            attachments.removeAll(where: \.isUploading)
+        }
         .photosPicker(isPresented: $showPhotoPicker, selection: $photoItems, maxSelectionCount: 6, matching: .images)
         .onChange(of: photoItems) { _, items in
             guard !items.isEmpty else { return }
@@ -189,6 +215,7 @@ struct ComposerView: View {
             HStack(spacing: 8) {
                 ForEach(attachments) { item in
                     AttachmentChip(item: item) {
+                        uploadTasks.removeValue(forKey: item.id)?.cancel()
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                             attachments.removeAll { $0.id == item.id }
                         }
@@ -211,6 +238,7 @@ struct ComposerView: View {
             return
         }
         guard canSend else { return }
+        let targetSessionId = sessionId
         let outgoingText = text
         let outgoingAttachments = attachments
         let uploaded = attachments.compactMap(\.uploaded)
@@ -220,9 +248,11 @@ struct ComposerView: View {
         }
         isSending = true
         Task {
-            let ok = await store.send(sessionId: sessionId, text: outgoingText, attachments: uploaded)
-            isSending = false
-            if !ok {
+            let ok = await store.send(sessionId: targetSessionId, text: outgoingText, attachments: uploaded)
+            if sessionId == targetSessionId {
+                isSending = false
+            }
+            if !ok && sessionId == targetSessionId && text.isEmpty && attachments.isEmpty {
                 text = outgoingText
                 attachments = outgoingAttachments
             }
@@ -230,19 +260,23 @@ struct ComposerView: View {
     }
 
     private func importPhotos(_ items: [PhotosPickerItem]) async {
+        let targetSessionId = sessionId
         for (index, item) in items.enumerated() {
+            guard !Task.isCancelled, sessionId == targetSessionId else { return }
             guard let data = try? await item.loadTransferable(type: Data.self) else {
                 store.showBanner("无法读取所选照片")
                 continue
             }
+            guard !Task.isCancelled, sessionId == targetSessionId else { return }
             guard data.count <= Self.maxRawImageBytes else {
                 store.showBanner("所选照片过大，无法处理")
                 continue
             }
-            let payload: (data: Data, image: UIImage)? = await Task.detached(priority: .userInitiated) {
+            let payload: (data: Data, preview: UIImage)? = await Task.detached(priority: .userInitiated) {
                 guard let image = UIImage(data: data) else { return nil }
                 return ImageProcessing.jpegPayload(from: image)
             }.value
+            guard !Task.isCancelled, sessionId == targetSessionId else { return }
             guard let payload else {
                 store.showBanner("无法处理所选照片")
                 continue
@@ -257,7 +291,7 @@ struct ComposerView: View {
                 mimeType: "image/jpeg",
                 sizeBytes: payload.data.count,
                 isImage: true,
-                preview: payload.image
+                preview: payload.preview
             )
             startUpload(pending, data: payload.data)
         }
@@ -268,13 +302,16 @@ struct ComposerView: View {
         case .failure(let error):
             store.showBanner("无法打开文件：\(error.localizedDescription)")
         case .success(let urls):
+            let targetSessionId = sessionId
             let maxUpload = Self.maxUploadBytes
             let maxRawImage = Self.maxRawImageBytes
             Task {
                 for url in urls {
+                    guard !Task.isCancelled, sessionId == targetSessionId else { return }
                     let loaded: FileImportOutcome = await Task.detached(priority: .userInitiated) {
                         Self.readAndPrepareFile(url: url, maxUploadBytes: maxUpload, maxRawImageBytes: maxRawImage)
                     }.value
+                    guard !Task.isCancelled, sessionId == targetSessionId else { return }
                     switch loaded {
                     case .success(let pending, let payload):
                         startUpload(pending, data: payload)
@@ -332,7 +369,7 @@ struct ComposerView: View {
             }
             if let image = UIImage(data: data), let jpeg = ImageProcessing.jpegPayload(from: image) {
                 payload = jpeg.data
-                preview = jpeg.image
+                preview = jpeg.preview
                 mime = "image/jpeg"
                 filename = (filename as NSString).deletingPathExtension + ".jpg"
             }
@@ -352,22 +389,53 @@ struct ComposerView: View {
         return .success(pending, payload)
     }
 
+    private func cancelAllUploads(clearAttachments: Bool) {
+        let tasks = Array(uploadTasks.values)
+        uploadTasks.removeAll()
+        for task in tasks {
+            task.cancel()
+        }
+        if clearAttachments {
+            attachments.removeAll()
+        }
+    }
+
     private func startUpload(_ item: PendingAttachment, data: Data) {
+        let targetSessionId = sessionId
         withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
             attachments.append(item)
         }
         Haptics.tap(.soft)
-        let scopeKey = store.api(forSession: sessionId)?.cacheScopeKey ?? store.api?.cacheScopeKey
-        Task {
+        let scopeKey = store.api(forSession: targetSessionId)?.cacheScopeKey ?? store.api?.cacheScopeKey
+        let task = Task {
+            defer { uploadTasks.removeValue(forKey: item.id) }
             do {
-                let uploaded = try await store.upload(sessionId: sessionId, data: data, filename: item.filename, mimeType: item.mimeType)
-                if let preview = item.preview {
-                    AttachmentImageCache.shared.store(preview, for: uploaded.id, scopeKey: scopeKey)
+                let uploaded = try await store.upload(
+                    sessionId: targetSessionId,
+                    data: data,
+                    filename: item.filename,
+                    mimeType: item.mimeType
+                )
+                guard !Task.isCancelled, sessionId == targetSessionId else { return }
+                if item.isImage {
+                    let decoded: UIImage? = await Task.detached(priority: .utility) {
+                        guard !Task.isCancelled, let img = UIImage(data: data) else { return nil }
+                        return await img.byPreparingForDisplay() ?? img
+                    }.value
+                    if let decoded, !Task.isCancelled {
+                        AttachmentImageCache.shared.store(decoded, for: uploaded.id, scopeKey: scopeKey)
+                    }
                 }
+                guard !Task.isCancelled, sessionId == targetSessionId else { return }
                 if let idx = attachments.firstIndex(where: { $0.id == item.id }) {
                     attachments[idx].uploaded = uploaded
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                if Task.isCancelled { return }
+                if let urlError = error as? URLError, urlError.code == .cancelled { return }
+                guard sessionId == targetSessionId else { return }
                 if let idx = attachments.firstIndex(where: { $0.id == item.id }) {
                     attachments[idx].failed = true
                 }
@@ -375,6 +443,7 @@ struct ComposerView: View {
                 store.showBanner("上传失败：\(error.localizedDescription)")
             }
         }
+        uploadTasks[item.id] = task
     }
 }
 

@@ -193,7 +193,9 @@ struct TgProfileMediaSheet: View {
                 TgPhotoPreviewSheet(message: msg)
             }
             .sheet(item: $webSheetURL) { item in
-                TgSafariSheet(url: item.url)
+                if TgURLRouter.isHTTPURL(item.url) {
+                    TgSafariSheet(url: item.url)
+                }
             }
         }
     }
@@ -769,8 +771,18 @@ struct TgProfileMediaSheet: View {
             ))
         } else if msg.media?.kind == "photo" {
             photoPreview = msg
-        } else if let urlStr = msg.media?.webpage?.url, let url = URL(string: urlStr) {
-            webSheetURL = TgIdentifiableURL(url: url)
+        } else if let urlStr = msg.media?.webpage?.url,
+                  !urlStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let store = tg
+            TgURLRouter.open(
+                TgURLRouter.route(urlStr),
+                presentSafari: { safeURL in
+                    webSheetURL = TgIdentifiableURL(url: safeURL)
+                },
+                showBanner: { message, isError in
+                    store.onBanner(message, isError)
+                }
+            )
         } else if let onJumpToMessage {
             dismiss()
             onJumpToMessage(msg.id)
@@ -1253,9 +1265,47 @@ struct TgPhotoPreviewSheet: View {
     }
 }
 
-// MARK: - Safari / Bot WebView Sheet
+// MARK: - Safari / Bot WebView Sheet (Strict HTTP/HTTPS Guard)
 
-struct TgSafariSheet: UIViewControllerRepresentable {
+struct TgSafariSheet: View {
+    let url: URL
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        if TgURLRouter.isHTTPURL(url) {
+            TgSafariControllerRepresentable(url: url)
+                .ignoresSafeArea()
+        } else {
+            NavigationStack {
+                VStack(spacing: 14) {
+                    Image(systemName: "link.badge.plus")
+                        .font(.system(size: 32, weight: .semibold))
+                        .foregroundStyle(Palette.textTertiary)
+                    Text("无法在内置浏览器中打开该链接")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(Palette.textPrimary)
+                    Text(url.absoluteString)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Palette.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .padding(.horizontal, 24)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Palette.canvas)
+                .navigationTitle("不支持的链接")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("关闭") { dismiss() }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct TgSafariControllerRepresentable: UIViewControllerRepresentable {
     let url: URL
 
     func makeUIViewController(context: Context) -> SFSafariViewController {

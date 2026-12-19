@@ -1,6 +1,126 @@
 import Foundation
 import Observation
 import SwiftUI
+import UIKit
+
+// MARK: - Unified Safe URL Router (Prevents SFSafariViewController Non-HTTP(S) Crashes)
+
+enum TgURLRoute: Equatable, Sendable {
+    case safari(URL)
+    case externalApp(URL)
+    case unsupported(String)
+}
+
+enum TgURLRouter {
+    static let allowedTelegramActions: Set<String> = [
+        "resolve",
+        "join",
+        "user",
+        "login",
+        "proxy",
+        "socks",
+        "addstickers",
+        "addtheme",
+        "setlanguage",
+        "openmessage",
+        "privatepost",
+    ]
+
+    nonisolated static func route(_ rawString: String) -> TgURLRoute {
+        let trimmed = rawString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed) else {
+            return .unsupported(trimmed)
+        }
+        return route(url)
+    }
+
+    nonisolated static func route(_ url: URL) -> TgURLRoute {
+        guard let scheme = url.scheme?.lowercased(), !scheme.isEmpty else {
+            return .unsupported(url.absoluteString)
+        }
+
+        if scheme == "http" || scheme == "https" {
+            guard let host = url.host,
+                  !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return .unsupported(url.absoluteString)
+            }
+            return .safari(url)
+        }
+
+        if scheme == "tg" {
+            let action = (url.host ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !action.isEmpty, allowedTelegramActions.contains(action) else {
+                return .unsupported(url.absoluteString)
+            }
+            if action == "login" {
+                guard hasNonEmptyQueryItem(named: "token", in: url) else {
+                    return .unsupported(url.absoluteString)
+                }
+            }
+            return .externalApp(url)
+        }
+
+        return .unsupported(url.absoluteString)
+    }
+
+    nonisolated static func isHTTPURL(_ url: URL) -> Bool {
+        if case .safari = route(url) {
+            return true
+        }
+        return false
+    }
+
+    nonisolated static func validatedQRLoginURL(from rawString: String) -> URL? {
+        guard case .externalApp(let url) = route(rawString),
+              url.host?.lowercased() == "login",
+              hasNonEmptyQueryItem(named: "token", in: url) else {
+            return nil
+        }
+        return url
+    }
+
+    private nonisolated static func hasNonEmptyQueryItem(named name: String, in url: URL) -> Bool {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let value = comps.queryItems?.first(where: { $0.name == name })?.value else {
+            return false
+        }
+        return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    @MainActor
+    static func open(
+        _ rawString: String,
+        presentSafari: (URL) -> Void,
+        showBanner: @escaping @MainActor (String, Bool) -> Void
+    ) {
+        open(route(rawString), presentSafari: presentSafari, showBanner: showBanner)
+    }
+
+    @MainActor
+    static func open(
+        _ route: TgURLRoute,
+        presentSafari: (URL) -> Void,
+        showBanner: @escaping @MainActor (String, Bool) -> Void
+    ) {
+        switch route {
+        case .safari(let httpURL):
+            presentSafari(httpURL)
+        case .externalApp(let tgURL):
+            if UIApplication.shared.canOpenURL(tgURL) {
+                Task { @MainActor in
+                    let opened = await UIApplication.shared.open(tgURL)
+                    if !opened {
+                        showBanner("无法打开 Telegram 外部链接", true)
+                    }
+                }
+            } else {
+                showBanner("未检测到已安装的 Telegram 客户端，无法打开该链接", true)
+            }
+        case .unsupported:
+            showBanner("不支持打开该类型链接", true)
+        }
+    }
+}
 
 @MainActor
 @Observable
@@ -54,11 +174,18 @@ final class TgStore {
 
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let maxPlaybackEntries: Int
+    @ObservationIgnored private(set) var sessionGeneration: UInt64 = 0
+    @ObservationIgnored private var dialogsRequestGeneration: UInt64 = 0
+    @ObservationIgnored private var topicsRequestGenByChat: [Int: UInt64] = [:]
+    @ObservationIgnored private var messagesRequestGenByThread: [String: UInt64] = [:]
+    @ObservationIgnored private var olderMessagesRequestGenByThread: [String: UInt64] = [:]
     @ObservationIgnored private var bootstrappedServerScope: String? = nil
     @ObservationIgnored private var mediaTicketCache: [String: CachedMediaTicket] = [:]
     @ObservationIgnored private var seenMessageIdsByChat: [Int: Set<Int>] = [:]
     @ObservationIgnored private var prewarmLastTriggeredAt: [String: Date] = [:]
     @ObservationIgnored private var inFlightPrewarmKeys: Set<String> = []
+    @ObservationIgnored var activePiPCoordinator: TgVideoPlayerCoordinator? = nil
+    @ObservationIgnored var activePiPTarget: TgPlayingVideoTarget? = nil
 
     private static let resumeDefaultsKeyV1 = "relay.tg.playbackPositions.v1"
     private static let resumeDefaultsKeyV2 = "relay.tg.playbackPositions.v2"
@@ -77,11 +204,17 @@ final class TgStore {
         if let rawData = userDefaults.data(forKey: Self.resumeDefaultsKeyV2),
            let decoded = try? JSONDecoder().decode([String: TgPlaybackPositionEntry].self, from: rawData) {
             playbackEntries = decoded
+            if userDefaults.object(forKey: Self.resumeDefaultsKeyV1) != nil {
+                userDefaults.removeObject(forKey: Self.resumeDefaultsKeyV1)
+            }
         } else if let legacy = userDefaults.dictionary(forKey: Self.resumeDefaultsKeyV1) as? [String: Double],
                   !legacy.isEmpty {
             let nowTs = Date().timeIntervalSince1970
             playbackEntries = legacy.mapValues { TgPlaybackPositionEntry(seconds: $0, updatedAt: nowTs) }
             persistPlaybackEntries()
+            userDefaults.removeObject(forKey: Self.resumeDefaultsKeyV1)
+        } else if userDefaults.object(forKey: Self.resumeDefaultsKeyV1) != nil {
+            userDefaults.removeObject(forKey: Self.resumeDefaultsKeyV1)
         }
 
         if registerCacheCoordinator {
@@ -93,6 +226,80 @@ final class TgStore {
     }
 
     var api: RelayAPI? { relayAPIProvider() }
+
+    /// Resets all in-memory Telegram session state, stops any hosted PiP player,
+    /// and increments `sessionGeneration` so late in-flight responses are discarded.
+    func resetState() {
+        sessionGeneration &+= 1
+        dialogsRequestGeneration &+= 1
+        topicsRequestGenByChat.removeAll()
+        messagesRequestGenByThread.removeAll()
+        olderMessagesRequestGenByThread.removeAll()
+
+        stopHostedPiPPlayer()
+
+        status = nil
+        folders = []
+        dialogs = []
+        selectedFolderId = nil
+        showArchived = false
+        isLoadingDialogs = false
+        isAuthenticating = false
+        messagesByThread = [:]
+        hasMoreByThread = [:]
+        loadingThreads = []
+        loadingOlderThreads = []
+        topicsByChat = [:]
+        draftsByThread = [:]
+        pendingCallbackButtons = []
+        mediaTicketCache.removeAll()
+        seenMessageIdsByChat.removeAll()
+        prewarmLastTriggeredAt.removeAll()
+        inFlightPrewarmKeys.removeAll()
+        activeVideo = nil
+        hasBootstrapped = false
+        bootstrappedServerScope = nil
+        errorMessage = nil
+        activeChatId = nil
+        activeTopicId = nil
+    }
+
+    // MARK: - Hosted PiP Player Lifecycle
+
+    func hostPiPPlayer(_ coordinator: TgVideoPlayerCoordinator, target: TgPlayingVideoTarget) {
+        if let existing = activePiPCoordinator, existing !== coordinator {
+            existing.stop()
+        }
+        activePiPCoordinator = coordinator
+        activePiPTarget = target
+    }
+
+    func takeHostedPiPCoordinator(for target: TgPlayingVideoTarget) -> TgVideoPlayerCoordinator? {
+        guard let hosted = activePiPCoordinator, activePiPTarget?.id == target.id else {
+            return nil
+        }
+        activePiPCoordinator = nil
+        activePiPTarget = nil
+        return hosted
+    }
+
+    func stopHostedPiPPlayer() {
+        if let hosted = activePiPCoordinator {
+            activePiPCoordinator = nil
+            activePiPTarget = nil
+            hosted.stop()
+        } else {
+            activePiPTarget = nil
+        }
+    }
+
+    private nonisolated static func isCancellationError(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return true }
+        return false
+    }
 
     static func threadKey(chatId: Int, topicId: Int? = nil) -> String {
         "\(chatId):\(topicId ?? 0)"
@@ -302,8 +509,13 @@ final class TgStore {
             ? "/api/tg/remux/\(chatId)/\(messageId)"
             : "/api/tg/stream/\(chatId)/\(messageId)"
         var items: [URLQueryItem] = []
-        if forceRemux && startSeconds > 0.05 {
-            items.append(URLQueryItem(name: "start", value: String(format: "%.2f", startSeconds)))
+        if forceRemux && startSeconds.isFinite && startSeconds > 0.05 {
+            let formattedStart = String(
+                format: "%.2f",
+                locale: Locale(identifier: "en_US_POSIX"),
+                startSeconds
+            )
+            items.append(URLQueryItem(name: "start", value: formattedStart))
         }
         if let sig, !sig.isEmpty {
             items.append(URLQueryItem(name: "sig", value: sig))
@@ -490,26 +702,44 @@ final class TgStore {
 
     func bootstrapIfNeeded() async {
         TgImageCache.registerWithSharedCoordinator()
-        guard let api else { return }
-        if hasBootstrapped && bootstrappedServerScope == api.cacheScopeKey {
+        guard let api else {
+            resetState()
             return
         }
+        let scope = api.cacheScopeKey
+        if let previousScope = bootstrappedServerScope, previousScope != scope {
+            resetState()
+        }
+        if hasBootstrapped && bootstrappedServerScope == scope {
+            return
+        }
+        let capturedSessionGen = sessionGeneration
         let reachedServer = await loadDialogs(refresh: false)
+        guard sessionGeneration == capturedSessionGen, self.api?.cacheScopeKey == scope else {
+            return
+        }
         if reachedServer {
             hasBootstrapped = true
-            bootstrappedServerScope = api.cacheScopeKey
+            bootstrappedServerScope = scope
         }
     }
 
     @discardableResult
     func loadStatus() async -> Bool {
         guard api != nil else { return false }
+        let capturedSessionGen = sessionGeneration
         do {
             let env = try await request("/api/tg/status", as: TgStatusEnvelope.self)
+            guard sessionGeneration == capturedSessionGen, !Task.isCancelled else { return false }
             status = env.status
             errorMessage = nil
             return true
         } catch {
+            guard sessionGeneration == capturedSessionGen,
+                  !Task.isCancelled,
+                  !Self.isCancellationError(error) else {
+                return false
+            }
             errorMessage = error.localizedDescription
             return false
         }
@@ -518,11 +748,19 @@ final class TgStore {
     @discardableResult
     func loadDialogs(refresh: Bool = false) async -> Bool {
         guard api != nil else { return false }
+        let capturedSessionGen = sessionGeneration
+        dialogsRequestGeneration &+= 1
+        let capturedReqGen = dialogsRequestGeneration
+        let requestedArchived = showArchived
         isLoadingDialogs = true
-        defer { isLoadingDialogs = false }
+        defer {
+            if sessionGeneration == capturedSessionGen && dialogsRequestGeneration == capturedReqGen {
+                isLoadingDialogs = false
+            }
+        }
         do {
             let queryItems = [
-                URLQueryItem(name: "archived", value: showArchived ? "1" : "0"),
+                URLQueryItem(name: "archived", value: requestedArchived ? "1" : "0"),
                 URLQueryItem(name: "refresh", value: refresh ? "1" : "0"),
             ]
             let res = try await request(
@@ -530,12 +768,23 @@ final class TgStore {
                 queryItems: queryItems,
                 as: TgDialogsResponse.self
             )
+            guard sessionGeneration == capturedSessionGen,
+                  dialogsRequestGeneration == capturedReqGen,
+                  !Task.isCancelled else {
+                return false
+            }
             status = res.status
             folders = res.folders
             dialogs = res.dialogs
             errorMessage = nil
             return true
         } catch {
+            guard sessionGeneration == capturedSessionGen,
+                  dialogsRequestGeneration == capturedReqGen,
+                  !Task.isCancelled,
+                  !Self.isCancellationError(error) else {
+                return false
+            }
             errorMessage = error.localizedDescription
             return await loadStatus()
         }
@@ -674,16 +923,35 @@ final class TgStore {
     func logout() async {
         do {
             let env = try await request("/api/tg/auth/logout", method: "POST", as: TgStatusEnvelope.self)
+            sessionGeneration &+= 1
+            dialogsRequestGeneration &+= 1
+            topicsRequestGenByChat.removeAll()
+            messagesRequestGenByThread.removeAll()
+            olderMessagesRequestGenByThread.removeAll()
+            stopHostedPiPPlayer()
+            activeVideo = nil
             status = env.status
             dialogs = []
             folders = []
+            selectedFolderId = nil
+            showArchived = false
+            isLoadingDialogs = false
             messagesByThread = [:]
             hasMoreByThread = [:]
+            loadingThreads = []
+            loadingOlderThreads = []
             topicsByChat = [:]
+            draftsByThread = [:]
+            pendingCallbackButtons = []
+            playbackEntries = [:]
+            userDefaults.removeObject(forKey: Self.resumeDefaultsKeyV1)
+            userDefaults.removeObject(forKey: Self.resumeDefaultsKeyV2)
             activeChatId = nil
             activeTopicId = nil
             mediaTicketCache.removeAll()
             seenMessageIdsByChat.removeAll()
+            prewarmLastTriggeredAt.removeAll()
+            inFlightPrewarmKeys.removeAll()
             await TgImageCache.shared.clear()
             onBanner("已退出 Telegram 登录", false)
         } catch {
@@ -706,10 +974,25 @@ final class TgStore {
     // MARK: - Topics, Messages, Shared Media & Discussion Comments
 
     func loadTopics(chatId: Int) async {
+        guard api != nil else { return }
+        let capturedSessionGen = sessionGeneration
+        let nextReqGen = (topicsRequestGenByChat[chatId] ?? 0) &+ 1
+        topicsRequestGenByChat[chatId] = nextReqGen
         do {
             let res = try await request("/api/tg/chats/\(chatId)/topics", as: TgTopicsResponse.self)
+            guard sessionGeneration == capturedSessionGen,
+                  topicsRequestGenByChat[chatId] == nextReqGen,
+                  !Task.isCancelled else {
+                return
+            }
             topicsByChat[chatId] = res.topics
         } catch {
+            guard sessionGeneration == capturedSessionGen,
+                  topicsRequestGenByChat[chatId] == nextReqGen,
+                  !Task.isCancelled,
+                  !Self.isCancellationError(error) else {
+                return
+            }
             onBanner(error.localizedDescription, true)
         }
     }
@@ -754,9 +1037,17 @@ final class TgStore {
     }
 
     func loadMessages(chatId: Int, topicId: Int? = nil, force: Bool = false) async {
+        guard api != nil else { return }
         let key = Self.threadKey(chatId: chatId, topicId: topicId)
+        let capturedSessionGen = sessionGeneration
+        let nextReqGen = (messagesRequestGenByThread[key] ?? 0) &+ 1
+        messagesRequestGenByThread[key] = nextReqGen
         loadingThreads.insert(key)
-        defer { loadingThreads.remove(key) }
+        defer {
+            if sessionGeneration == capturedSessionGen && messagesRequestGenByThread[key] == nextReqGen {
+                loadingThreads.remove(key)
+            }
+        }
 
         var queryItems = [URLQueryItem(name: "limit", value: "45")]
         if let topicId, topicId > 0 {
@@ -768,6 +1059,11 @@ final class TgStore {
                 queryItems: queryItems,
                 as: TgHistoryResponse.self
             )
+            guard sessionGeneration == capturedSessionGen,
+                  messagesRequestGenByThread[key] == nextReqGen,
+                  !Task.isCancelled else {
+                return
+            }
             let existing = messagesByThread[key] ?? []
             let merged = Self.mergeRefreshedMessages(
                 existing: existing,
@@ -784,22 +1080,36 @@ final class TgStore {
             if let d = res.dialog {
                 upsertDialog(d)
             }
-            if let lastId = merged.messages.last?.id {
+            if let lastId = merged.messages.last?.id, lastId > 0 {
                 markReadSilently(chatId: chatId, maxId: lastId)
             }
         } catch {
+            guard sessionGeneration == capturedSessionGen,
+                  messagesRequestGenByThread[key] == nextReqGen,
+                  !Task.isCancelled,
+                  !Self.isCancellationError(error) else {
+                return
+            }
             onBanner(error.localizedDescription, true)
         }
     }
 
     func loadOlderMessages(chatId: Int, topicId: Int? = nil) async {
+        guard api != nil else { return }
         let key = Self.threadKey(chatId: chatId, topicId: topicId)
         guard hasMoreByThread[key] == true,
               !loadingOlderThreads.contains(key),
               let oldestId = messagesByThread[key]?.first?.id else { return }
 
+        let capturedSessionGen = sessionGeneration
+        let nextReqGen = (olderMessagesRequestGenByThread[key] ?? 0) &+ 1
+        olderMessagesRequestGenByThread[key] = nextReqGen
         loadingOlderThreads.insert(key)
-        defer { loadingOlderThreads.remove(key) }
+        defer {
+            if sessionGeneration == capturedSessionGen && olderMessagesRequestGenByThread[key] == nextReqGen {
+                loadingOlderThreads.remove(key)
+            }
+        }
 
         var queryItems = [
             URLQueryItem(name: "limit", value: "45"),
@@ -814,6 +1124,11 @@ final class TgStore {
                 queryItems: queryItems,
                 as: TgHistoryResponse.self
             )
+            guard sessionGeneration == capturedSessionGen,
+                  olderMessagesRequestGenByThread[key] == nextReqGen,
+                  !Task.isCancelled else {
+                return
+            }
             var current = messagesByThread[key] ?? []
             var existingIds = Set(current.map(\.id))
             for m in res.messages where existingIds.insert(m.id).inserted {
@@ -824,7 +1139,7 @@ final class TgStore {
             hasMoreByThread[key] = res.hasMore
             recordSeenMessages(res.messages, chatId: chatId)
         } catch {
-            // ignore transient pagination error
+            // Silently ignore cancellation & transient pagination error
         }
     }
 
@@ -1101,9 +1416,9 @@ final class TgStore {
         }
     }
 
-    func clickInlineButton(chatId: Int, messageId: Int, button: TgInlineButton) async -> URL? {
-        if let urlStr = button.url, let url = URL(string: urlStr) {
-            return url
+    func clickInlineButton(chatId: Int, messageId: Int, button: TgInlineButton) async -> TgURLRoute? {
+        if let urlStr = button.url, !urlStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return TgURLRouter.route(urlStr)
         }
         guard let cb = button.callbackDataBase64 else { return nil }
         let lockKey = "\(chatId):\(messageId):\(button.id)"
@@ -1122,11 +1437,13 @@ final class TgStore {
             if let msg = ans.message, !msg.isEmpty {
                 onBanner(msg, false)
             }
-            if let urlStr = ans.url, let url = URL(string: urlStr) {
-                return url
+            if let urlStr = ans.url, !urlStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return TgURLRouter.route(urlStr)
             }
         } catch {
-            onBanner(error.localizedDescription, true)
+            if !Self.isCancellationError(error) {
+                onBanner(error.localizedDescription, true)
+            }
         }
         return nil
     }
@@ -1157,11 +1474,17 @@ final class TgStore {
             }
         }
         guard api != nil else { return }
+        let capturedSessionGen = sessionGeneration
         Task {
+            guard sessionGeneration == capturedSessionGen else { return }
+            var body: [String: Any] = [:]
+            if maxId > 0 {
+                body["maxId"] = maxId
+            }
             _ = try? await request(
                 "/api/tg/chats/\(chatId)/read",
                 method: "POST",
-                body: ["maxId": maxId],
+                body: body,
                 timeout: 15,
                 as: TgOkResponse.self
             )
@@ -1247,9 +1570,23 @@ final class TgStore {
     }
 
     func removeMessagesLocally(chatId: Int?, messageIds: [Int]) {
+        guard !messageIds.isEmpty else { return }
         let idSet = Set(messageIds)
-        for key in messagesByThread.keys {
-            if let chatId, !key.hasPrefix("\(chatId):") { continue }
+
+        func shouldSkipChatWhenUnscoped(_ cid: Int) -> Bool {
+            guard chatId == nil else { return false }
+            guard let d = dialog(for: cid) else { return false }
+            return d.peerType == "channel" || d.peerType == "supergroup"
+        }
+
+        for key in Array(messagesByThread.keys) {
+            let keyChatId = key.split(separator: ":", maxSplits: 1).first.flatMap { Int($0) }
+            if let chatId {
+                guard keyChatId == chatId else { continue }
+            } else if let keyChatId, shouldSkipChatWhenUnscoped(keyChatId) {
+                continue
+            }
+
             guard var list = messagesByThread[key] else { continue }
             let before = list.count
             list.removeAll { idSet.contains($0.id) }
@@ -1257,11 +1594,38 @@ final class TgStore {
                 messagesByThread[key] = list
             }
         }
+
         if let chatId {
             seenMessageIdsByChat[chatId]?.subtract(idSet)
         } else {
-            for cid in seenMessageIdsByChat.keys {
+            for cid in Array(seenMessageIdsByChat.keys) {
+                guard !shouldSkipChatWhenUnscoped(cid) else { continue }
                 seenMessageIdsByChat[cid]?.subtract(idSet)
+            }
+        }
+
+        for idx in dialogs.indices {
+            let cid = dialogs[idx].chatId
+            if let chatId, cid != chatId { continue }
+            if chatId == nil && shouldSkipChatWhenUnscoped(cid) { continue }
+            guard let lastMsg = dialogs[idx].lastMessage, idSet.contains(lastMsg.id) else {
+                continue
+            }
+
+            let baseKey = Self.threadKey(chatId: cid, topicId: nil)
+            let fallbackMessage: TgMessageSummary?
+            if let baseLast = messagesByThread[baseKey]?.max(by: { $0.id < $1.id }) {
+                fallbackMessage = baseLast
+            } else {
+                fallbackMessage = messagesByThread
+                    .filter { $0.key.split(separator: ":", maxSplits: 1).first.flatMap { Int($0) } == cid }
+                    .values
+                    .compactMap { $0.max(by: { $0.id < $1.id }) }
+                    .max(by: { $0.id < $1.id })
+            }
+            dialogs[idx].lastMessage = fallbackMessage
+            if let fallbackMessage {
+                dialogs[idx].updatedAt = fallbackMessage.date
             }
         }
     }

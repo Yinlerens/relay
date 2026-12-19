@@ -15,6 +15,7 @@ struct NewSwarmSheet: View {
     @State private var loadingModels = false
     @State private var expandAllModels = false
     @State private var workspaces: [String] = []
+    @State private var isLoadingWorkspaces = false
     @State private var selectedCwd = ""
     @State private var customCwd = ""
     @State private var creating = false
@@ -120,6 +121,7 @@ struct NewSwarmSheet: View {
                 }
             }
         }
+        .relayBannerOverlay()
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .task {
@@ -132,11 +134,7 @@ struct NewSwarmSheet: View {
                     ?? pool.first(where: { $0.id != coordinatorAgentId })?.id
                     ?? pool.first?.id
             }
-            if selectedCwd.isEmpty { selectedCwd = store.defaultCwd }
-            let list = await store.fetchWorkspaces(forAgent: coordinatorAgentId)
-            withAnimation(.easeOut(duration: 0.25)) {
-                workspaces = list.isEmpty ? [store.defaultCwd].filter { !$0.isEmpty } : list
-            }
+            await reloadWorkspaces()
         }
         .task(id: workerAgentId) {
             guard let agentId = workerAgentId else { return }
@@ -144,12 +142,27 @@ struct NewSwarmSheet: View {
             workerModels = []
             workerDefaultModelId = nil
             let res = await store.fetchAgentModels(agentId: agentId)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled && workerAgentId == agentId else { return }
             withAnimation(.easeOut(duration: 0.25)) {
                 workerModels = res?.models ?? []
                 workerDefaultModelId = res?.defaultModelId
                 loadingModels = false
             }
+        }
+    }
+
+    private func reloadWorkspaces() async {
+        let targetCoordinator = coordinatorAgentId
+        if selectedCwd.isEmpty { selectedCwd = store.defaultCwd }
+        isLoadingWorkspaces = true
+        let list = await store.fetchWorkspaces(forAgent: targetCoordinator)
+        guard !Task.isCancelled else { return }
+        withAnimation(.easeOut(duration: 0.25)) {
+            workspaces = list.isEmpty ? [store.defaultCwd].filter { !$0.isEmpty } : list
+            if selectedCwd.isEmpty, let first = workspaces.first {
+                selectedCwd = first
+            }
+            isLoadingWorkspaces = false
         }
     }
 
@@ -289,14 +302,38 @@ struct NewSwarmSheet: View {
                     }
                 }
                 if workspaces.isEmpty {
-                    HStack {
-                        ProgressView().controlSize(.small)
-                        Text("正在读取工作区…")
-                            .font(.system(size: 13.5))
-                            .foregroundStyle(Palette.textSecondary)
+                    if isLoadingWorkspaces {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在读取工作区…")
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(Palette.textSecondary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 18)
+                    } else {
+                        VStack(spacing: 10) {
+                            Text("暂无可用工作区，可在下方输入自定义路径")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Palette.textSecondary)
+                                .multilineTextAlignment(.center)
+                            Button {
+                                Haptics.tap(.soft)
+                                Task { await reloadWorkspaces() }
+                            } label: {
+                                Label("重新读取", systemImage: "arrow.clockwise")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(SwarmTheme.style.tint)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Capsule().fill(SwarmTheme.style.wash))
+                            }
+                            .buttonStyle(.pressable)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 16)
+                        .padding(.horizontal, 12)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 18)
                 }
             }
             .cardSurface(radius: 20)

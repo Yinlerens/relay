@@ -54,14 +54,30 @@ extension AppStore {
     }
 
     func hydrateDraftsIfEmpty() async {
-        let sk = primaryServerKey
-        guard agentDrafts.isEmpty && tavernDrafts.isEmpty,
-              let cached = await RelayDiskCache.shared.loadDrafts(serverKey: sk) else { return }
-        if agentDrafts.isEmpty {
-            agentDrafts = cached.agent.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if isPaired {
+            let sk = primaryServerKey
+            if let cached = await RelayDiskCache.shared.loadDrafts(serverKey: sk) {
+                for (sid, text) in cached.agent where !isLocalSession(sid) && agentDrafts[sid] == nil {
+                    if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        agentDrafts[sid] = text
+                    }
+                }
+                if tavernDrafts.isEmpty {
+                    tavernDrafts = cached.tavern.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                }
+            }
         }
-        if tavernDrafts.isEmpty {
-            tavernDrafts = cached.tavern.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        await hydrateLocalDraftsIfMissing()
+    }
+
+    func hydrateLocalDraftsIfMissing() async {
+        guard isLocalNodeConfigured else { return }
+        let localKey = localServerKey
+        guard let cached = await RelayDiskCache.shared.loadDrafts(serverKey: localKey) else { return }
+        for (sid, text) in cached.agent where isLocalSession(sid) && agentDrafts[sid] == nil {
+            if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                agentDrafts[sid] = text
+            }
         }
     }
 
@@ -72,17 +88,46 @@ extension AppStore {
         tavernDrafts = [:]
     }
 
+    func clearPrimaryDraftsState() {
+        draftsSaveTask?.cancel()
+        draftsSaveTask = nil
+        agentDrafts = agentDrafts.filter { isLocalSession($0.key) }
+        tavernDrafts = [:]
+    }
+
     private func scheduleDraftsPersist() {
         draftsSaveTask?.cancel()
-        let sk = primaryServerKey
-        let snapshot = CachedDrafts(
-            agent: agentDrafts.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty },
-            tavern: tavernDrafts.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-        )
+        let paired = isPaired
+        let primaryKey = primaryServerKey
+        let hasLocal = isLocalNodeConfigured
+        let localKey = localServerKey
+        let nonEmptyAgent = agentDrafts.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let primaryAgent = nonEmptyAgent.filter { !isLocalSession($0.key) }
+        let localAgent = nonEmptyAgent.filter { isLocalSession($0.key) }
+        let cleanTavern = tavernDrafts.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
         draftsSaveTask = Task {
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
-            await RelayDiskCache.shared.saveDrafts(snapshot, serverKey: sk)
+            if paired && hasLocal && primaryKey == localKey {
+                await RelayDiskCache.shared.saveDrafts(
+                    CachedDrafts(agent: nonEmptyAgent, tavern: cleanTavern),
+                    serverKey: primaryKey
+                )
+            } else {
+                if paired {
+                    await RelayDiskCache.shared.saveDrafts(
+                        CachedDrafts(agent: primaryAgent, tavern: cleanTavern),
+                        serverKey: primaryKey
+                    )
+                }
+                if hasLocal {
+                    await RelayDiskCache.shared.saveDrafts(
+                        CachedDrafts(agent: localAgent, tavern: [:]),
+                        serverKey: localKey
+                    )
+                }
+            }
         }
     }
 }

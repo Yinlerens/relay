@@ -107,6 +107,7 @@ extension AppStore {
         tavernError = nil
         activeTavernCharacterId = nil
         tavernConversationMemory.removeAll()
+        tavernConversationMemoryOrder.removeAll()
         latestChatByChar.removeAll()
         latestChatHydrated = false
         TavernAssetCache.shared.clear()
@@ -261,6 +262,18 @@ extension AppStore {
         return tavernConversationMemory[key]
     }
 
+    private static let maxTavernConversationMemoryCount = 8
+
+    func cacheTavernConversationInMemory(_ conversation: CachedTavernConversation, forKey memKey: String) {
+        tavernConversationMemory[memKey] = conversation
+        tavernConversationMemoryOrder.removeAll { $0 == memKey }
+        tavernConversationMemoryOrder.append(memKey)
+        while tavernConversationMemoryOrder.count > Self.maxTavernConversationMemoryCount {
+            let evicted = tavernConversationMemoryOrder.removeFirst()
+            tavernConversationMemory.removeValue(forKey: evicted)
+        }
+    }
+
     func cachedTavernConversation(characterId: Int, chatFile: String?) async -> CachedTavernConversation? {
         let sk = primaryServerKey
         if !latestChatHydrated {
@@ -271,10 +284,12 @@ extension AppStore {
         guard let targetChat, !RelayDiskCache.normalizeChatFile(targetChat).isEmpty else { return nil }
         let memKey = RelayDiskCache.conversationMemoryKey(characterId: characterId, chatFile: targetChat)
         if let hit = tavernConversationMemory[memKey] {
+            tavernConversationMemoryOrder.removeAll { $0 == memKey }
+            tavernConversationMemoryOrder.append(memKey)
             return hit
         }
         if let disk = await RelayDiskCache.shared.loadTavernConversation(characterId: characterId, chatFile: targetChat, serverKey: sk) {
-            tavernConversationMemory[memKey] = disk
+            cacheTavernConversationInMemory(disk, forKey: memKey)
             return disk
         }
         return nil
@@ -302,7 +317,7 @@ extension AppStore {
             updatedAt: Date().timeIntervalSince1970 * 1000
         )
         let memKey = RelayDiskCache.conversationMemoryKey(characterId: charId, chatFile: chatFile)
-        tavernConversationMemory[memKey] = cached
+        cacheTavernConversationInMemory(cached, forKey: memKey)
         latestChatByChar[charId] = chatFile
         let latestMap = latestChatByChar
         let sk = primaryServerKey
@@ -401,6 +416,7 @@ extension AppStore {
             tavernCharacters = res.characters
             TavernAssetCache.shared.clear()
             tavernConversationMemory.removeAll()
+            tavernConversationMemoryOrder.removeAll()
             let overview = CachedTavernOverview(
                 status: res.status,
                 characters: res.characters,
@@ -437,13 +453,14 @@ extension AppStore {
         }
     }
 
+    @discardableResult
     func selectTavernCharacter(
         id: Int,
         chatFile: String? = nil,
         createNew: Bool = false,
         forceFull: Bool = false
-    ) async {
-        guard let api else { return }
+    ) async -> Bool {
+        guard let api else { return false }
         let seq = (tavernSelectSeqByChar[id] ?? 0) + 1
         tavernSelectSeqByChar[id] = seq
         if createNew || forceFull {
@@ -460,7 +477,7 @@ extension AppStore {
         if !createNew && !forceFull && !liveMatchesChat {
             cached = await cachedTavernConversation(characterId: id, chatFile: chatFile)
         }
-        guard tavernSelectSeqByChar[id] == seq else { return }
+        guard tavernSelectSeqByChar[id] == seq else { return true }
 
         let baselineForMerge: CachedTavernConversation?
         if liveMatchesChat {
@@ -521,7 +538,7 @@ extension AppStore {
                 knownChatFile: knownChatFile,
                 knownHashes: knownHashes
             )
-            guard tavernSelectSeqByChar[id] == seq else { return }
+            guard tavernSelectSeqByChar[id] == seq else { return true }
             let merged = mergeTavernState(
                 incoming: res.state,
                 existing: baselineForMerge,
@@ -532,12 +549,14 @@ extension AppStore {
                 Haptics.success()
                 trackTask { await self.loadTavernChats(characterId: id) }
             }
+            return true
         } catch {
-            guard tavernSelectSeqByChar[id] == seq else { return }
+            guard tavernSelectSeqByChar[id] == seq else { return false }
             Haptics.error()
             if baselineForMerge == nil || createNew || forceFull || tavernStatus?.ready == false {
                 showBanner("切换角色聊天失败：\(error.localizedDescription)")
             }
+            return false
         }
     }
 

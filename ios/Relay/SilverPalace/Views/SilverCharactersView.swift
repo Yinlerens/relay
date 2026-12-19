@@ -234,7 +234,7 @@ struct SilverCharactersView: View {
         let elemColor = SilverStyle.elementColor(ch.elementName)
         let rarityColor = SilverStyle.rarityColor(ch.rarity)
         let pulls = silver.pullCount(forCharacter: ch)
-        let owned = silver.isOwned(character: ch)
+        let owned = pulls > 0 || silver.ownership.manualCharacterIds.contains(ch.id)
         let artUrl = !ch.portraitUrl.isEmpty ? ch.portraitUrl : ch.teamHeadIconUrl
 
         return VStack(alignment: .leading, spacing: 0) {

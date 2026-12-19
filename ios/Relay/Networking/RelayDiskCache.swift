@@ -334,7 +334,13 @@ actor RelayDiskCache {
 
     func clearLocalNodeCache(serverKey key: String) {
         guard !key.isEmpty else { return }
+        clearGeneration &+= 1
         try? fm.removeItem(at: agentDir(for: key, scope: .local))
+        // If local node uses a distinct server directory from the primary server, also clear its isolated assets & drafts.
+        if key != serverKey {
+            try? fm.removeItem(at: assetsDir(for: key))
+            try? fm.removeItem(at: serverDir(for: key).appendingPathComponent("drafts.json"))
+        }
     }
 
     func loadAgentSession(

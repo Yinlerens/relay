@@ -117,6 +117,7 @@ struct ZzzLoginSheet: View {
     @State private var mode: LoginMode = .web
     @State private var targetURL = URL(string: "https://user.mihoyo.com/")!
     @State private var reloadTrigger = UUID()
+    @State private var webSessionId = UUID()
     @State private var cookieBridge = ZzzWebViewBridge()
     @State private var extractingWebCookie = false
 
@@ -151,16 +152,24 @@ struct ZzzLoginSheet: View {
                     ToolbarItem(placement: .topBarTrailing) {
                         Menu {
                             Button("米游社通行证 (user.mihoyo.com)") {
+                                let regionChanged = isOverseas
+                                isOverseas = false
                                 targetURL = URL(string: "https://user.mihoyo.com/")!
+                                if regionChanged { webSessionId = UUID() }
                                 reloadTrigger = UUID()
                             }
                             Button("米游社绝区零战绩页 (m.miyoushe.com)") {
+                                let regionChanged = isOverseas
+                                isOverseas = false
                                 targetURL = URL(string: "https://m.miyoushe.com/zzz/")!
+                                if regionChanged { webSessionId = UUID() }
                                 reloadTrigger = UUID()
                             }
                             Button("HoYoLAB 国际服 (hoyolab.com)") {
+                                let regionChanged = !isOverseas
                                 isOverseas = true
                                 targetURL = URL(string: "https://www.hoyolab.com/home")!
+                                if regionChanged { webSessionId = UUID() }
                                 reloadTrigger = UUID()
                             }
                         } label: {
@@ -180,6 +189,7 @@ struct ZzzLoginSheet: View {
                 reloadTrigger: reloadTrigger,
                 bridge: cookieBridge
             )
+            .id(webSessionId)
 
             VStack(spacing: 8) {
                 Text("在上方完成短信/密码登录后，点击下方按钮即可自动提取凭证并绑定。")
@@ -258,43 +268,111 @@ struct ZzzLoginSheet: View {
         defer { extractingWebCookie = false }
 
         var cookies = await cookieBridge.readCookies()
-        var overseasDetected = cookies.contains { $0.domain.contains("hoyolab.com") || $0.domain.contains("hoyoverse.com") }
+        var filtered = ZzzAuthCookieFilter.filterAndAssemble(cookies, isOverseasHint: isOverseas)
 
-        let hasLtoken = cookies.contains { ["ltoken_v2", "ltoken"].contains($0.name) && !$0.value.isEmpty }
-        let hasCookieToken = cookies.contains { ["cookie_token_v2", "cookie_token"].contains($0.name) && !$0.value.isEmpty }
+        let activeCookies = cookies.filter { ZzzAuthCookieFilter.isUnexpired($0) }
+        let hasLtoken = activeCookies.contains {
+            ["ltoken_v2", "ltoken"].contains($0.name)
+                && !$0.value.isEmpty
+                && ZzzAuthCookieFilter.domainMatches($0.domain, suffixes: ZzzAuthCookieFilter.cnDomainSuffixes)
+        }
+        let hasCookieToken = activeCookies.contains {
+            ["cookie_token_v2", "cookie_token"].contains($0.name)
+                && !$0.value.isEmpty
+                && ZzzAuthCookieFilter.domainMatches($0.domain, suffixes: ZzzAuthCookieFilter.cnDomainSuffixes)
+        }
 
         // If user logged into user.mihoyo.com (got cookie_token_v2) without visiting m.miyoushe.com yet,
         // nudge WebView once to m.miyoushe.com/zzz/ so BBS sets ltoken_v2 automatically.
-        if !hasLtoken && hasCookieToken && !overseasDetected {
+        if !hasLtoken && hasCookieToken && !filtered.overseasDetected {
             cookieBridge.load(url: URL(string: "https://m.miyoushe.com/zzz/")!)
             try? await Task.sleep(for: .milliseconds(2200))
             cookies = await cookieBridge.readCookies()
-            overseasDetected = cookies.contains { $0.domain.contains("hoyolab.com") || $0.domain.contains("hoyoverse.com") }
+            filtered = ZzzAuthCookieFilter.filterAndAssemble(cookies, isOverseasHint: isOverseas)
         }
 
-        let relevant = cookies.filter {
-            $0.domain.contains("mihoyo.com")
-                || $0.domain.contains("miyoushe.com")
-                || $0.domain.contains("hoyolab.com")
-                || $0.domain.contains("hoyoverse.com")
-        }
-        var seen: Set<String> = []
-        var pairs: [String] = []
-        for item in relevant where !item.name.isEmpty && !item.value.isEmpty && !seen.contains(item.name) {
-            seen.insert(item.name)
-            pairs.append("\(item.name)=\(item.value)")
-        }
-        let assembled = pairs.joined(separator: "; ")
-
-        guard !assembled.isEmpty else {
+        guard !filtered.cookieHeader.isEmpty else {
             zzz.onBanner?("尚未检测到米游社登录态，请先在网页中完成登录。", true)
             return
         }
 
-        let label = overseasDetected ? "HoYoLAB 网页登录" : "米游社网页登录"
-        if await zzz.loginWithCookie(assembled, isOverseas: isOverseas || overseasDetected, loginLabel: label) {
+        let label = filtered.overseasDetected ? "HoYoLAB 网页登录" : "米游社网页登录"
+        if await zzz.loginWithCookie(
+            filtered.cookieHeader,
+            isOverseas: filtered.overseasDetected,
+            loginLabel: label
+        ) {
             dismiss()
         }
+    }
+}
+
+/// Strict dot-boundary domain matching and expiry filtering for Miyoushe / HoYoLAB WebView cookies.
+enum ZzzAuthCookieFilter: Sendable {
+    static let cnDomainSuffixes = ["mihoyo.com", "miyoushe.com"]
+    static let osDomainSuffixes = ["hoyolab.com", "hoyoverse.com"]
+
+    static func domainMatches(_ rawDomain: String, suffixes: [String]) -> Bool {
+        let normalized = rawDomain
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !normalized.isEmpty else { return false }
+        return suffixes.contains { suffix in
+            normalized == suffix || normalized.hasSuffix(".\(suffix)")
+        }
+    }
+
+    static func isUnexpired(_ cookie: HTTPCookie, now: Date = Date()) -> Bool {
+        if let exp = cookie.expiresDate {
+            return exp > now
+        }
+        return true
+    }
+
+    static func filterAndAssemble(
+        _ cookies: [HTTPCookie],
+        isOverseasHint: Bool,
+        now: Date = Date()
+    ) -> (cookieHeader: String, overseasDetected: Bool) {
+        let valid = cookies.filter {
+            !$0.name.isEmpty && !$0.value.isEmpty && isUnexpired($0, now: now)
+        }
+        let cnCookies = valid.filter { domainMatches($0.domain, suffixes: cnDomainSuffixes) }
+        let osCookies = valid.filter { domainMatches($0.domain, suffixes: osDomainSuffixes) }
+
+        let useOverseas: Bool
+        if isOverseasHint {
+            useOverseas = true
+        } else if !cnCookies.isEmpty {
+            useOverseas = false
+        } else {
+            useOverseas = !osCookies.isEmpty
+        }
+
+        let selected = useOverseas ? osCookies : cnCookies
+        // Prefer more-specific domain and later expiry when duplicate cookie names exist.
+        var bestByName: [String: HTTPCookie] = [:]
+        var order: [String] = []
+        for item in selected {
+            if let prev = bestByName[item.name] {
+                let prevExp = prev.expiresDate ?? .distantFuture
+                let curExp = item.expiresDate ?? .distantFuture
+                let curMoreSpecific = item.domain.count > prev.domain.count
+                if curExp > prevExp || (curExp == prevExp && curMoreSpecific) {
+                    bestByName[item.name] = item
+                }
+            } else {
+                bestByName[item.name] = item
+                order.append(item.name)
+            }
+        }
+        let header = order.compactMap { name -> String? in
+            guard let c = bestByName[name] else { return nil }
+            return "\(c.name)=\(c.value)"
+        }.joined(separator: "; ")
+
+        return (header, useOverseas)
     }
 }
 
@@ -328,6 +406,7 @@ private struct ZzzLoginWebView: UIViewRepresentable {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.navigationDelegate = context.coordinator
         webView.customUserAgent =
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1"
         bridge.webView = webView
@@ -343,11 +422,31 @@ private struct ZzzLoginWebView: UIViewRepresentable {
         }
     }
 
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.navigationDelegate = nil
+        uiView.stopLoading()
+        uiView.loadHTMLString("", baseURL: nil)
+    }
+
     @MainActor
-    final class Coordinator {
+    final class Coordinator: NSObject, WKNavigationDelegate {
         var lastTrigger: UUID
         init(lastTrigger: UUID) {
             self.lastTrigger = lastTrigger
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction
+        ) async -> WKNavigationActionPolicy {
+            guard let url = navigationAction.request.url else {
+                return .cancel
+            }
+            let scheme = url.scheme?.lowercased() ?? ""
+            if scheme == "https" || url.absoluteString.lowercased() == "about:blank" {
+                return .allow
+            }
+            return .cancel
         }
     }
 }

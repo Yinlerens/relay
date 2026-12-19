@@ -89,6 +89,11 @@ struct RelayApp: App {
         )
         TgImageCache.registerWithSharedCoordinator()
         ParkImageLoader.registerWithCacheCoordinator()
+        SharedCacheCoordinator.shared.register(
+            id: "core.previews",
+            usageBytes: { await AttachmentFileCache.shared.diskUsageBytes() },
+            clear: { await AttachmentFileCache.shared.clearAndWait() }
+        )
 
         _store = State(initialValue: appStore)
         _wuwaStore = State(initialValue: wuwa)
@@ -136,23 +141,8 @@ struct RootView: View {
     var body: some View {
         // Super-app shell is always accessible so local modules (Games / Park) work without requiring server pairing.
         SessionListView()
-            .overlay(alignment: .top) {
-                if let banner = store.banner {
-                    BannerView(banner: banner)
-                        .padding(.top, 4)
-                        .padding(.horizontal, 20)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                        .onTapGesture {
-                            if let cid = banner.tavernCharacterId {
-                                store.pendingOpenTavernCharacterId = cid
-                            } else if let sid = banner.sessionId {
-                                store.requestOpenSession(sid)
-                            }
-                            withAnimation(.easeOut(duration: 0.2)) { store.banner = nil }
-                        }
-                }
-            }
-            .task(id: "\(store.isPaired)|\(store.isLocalNodeConfigured)") {
+            .relayBannerOverlay()
+            .task(id: "\(store.isPaired)|\(store.serverURLString)|\(store.isLocalNodeConfigured)|\(store.localServerURLString)") {
                 await store.start()
                 if store.isPaired {
                     if wuwaStore.hasBootstrapped {
@@ -216,6 +206,36 @@ struct RootView: View {
                     Text("\(request.serverURL)\n令牌将安全保存在系统钥匙串中。")
                 }
             }
+    }
+}
+
+struct BannerOverlayModifier: ViewModifier {
+    @Environment(AppStore.self) private var store
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: .top) {
+            if let banner = store.banner {
+                BannerView(banner: banner)
+                    .padding(.top, 4)
+                    .padding(.horizontal, 20)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .onTapGesture {
+                        if let cid = banner.tavernCharacterId {
+                            store.pendingOpenTavernCharacterId = cid
+                        } else if let sid = banner.sessionId {
+                            store.requestOpenSession(sid)
+                        }
+                        withAnimation(.easeOut(duration: 0.2)) { store.banner = nil }
+                    }
+            }
+        }
+    }
+}
+
+extension View {
+    /// Mounts the shared top toast/error banner inside root views and modal sheets so errors are never obscured.
+    func relayBannerOverlay() -> some View {
+        modifier(BannerOverlayModifier())
     }
 }
 

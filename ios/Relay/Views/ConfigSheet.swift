@@ -100,6 +100,7 @@ struct ConfigSheet: View {
                 }
             }
         }
+        .relayBannerOverlay()
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .presentationContentInteraction(.scrolls)

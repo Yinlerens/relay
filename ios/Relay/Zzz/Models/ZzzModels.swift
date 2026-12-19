@@ -774,7 +774,7 @@ struct ZzzDiscScoreItem: Hashable, Sendable, Identifiable {
     var grade: String
     var allHit: Bool
 
-    var id: Int { disc.slot * 100000 + disc.id }
+    var id: String { "\(disc.slot)-\(disc.id)" }
 }
 
 struct ZzzSetBonusSummary: Hashable, Sendable, Identifiable {

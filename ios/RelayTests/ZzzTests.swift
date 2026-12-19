@@ -265,10 +265,10 @@ final class ZzzTests: XCTestCase {
         XCTAssertNotEqual(ZzzStorage.computeFingerprint(for: detailA), ZzzStorage.computeFingerprint(for: detailB))
 
         // Save A -> A (deduped) -> B -> A (preserved A->B->A)
-        _ = await storage.saveDetail(gameRoleId: "123456", detail: detailA, recordedAt: "2026-12-01T10:00:00Z")
-        _ = await storage.saveDetail(gameRoleId: "123456", detail: detailA, recordedAt: "2026-12-01T11:00:00Z")
-        _ = await storage.saveDetail(gameRoleId: "123456", detail: detailB, recordedAt: "2026-12-02T10:00:00Z")
-        let hist = await storage.saveDetail(gameRoleId: "123456", detail: detailA, recordedAt: "2026-12-03T10:00:00Z")
+        _ = try await storage.saveDetail(gameRoleId: "123456", detail: detailA, recordedAt: "2026-12-01T10:00:00Z")
+        _ = try await storage.saveDetail(gameRoleId: "123456", detail: detailA, recordedAt: "2026-12-01T11:00:00Z")
+        _ = try await storage.saveDetail(gameRoleId: "123456", detail: detailB, recordedAt: "2026-12-02T10:00:00Z")
+        let hist = try await storage.saveDetail(gameRoleId: "123456", detail: detailA, recordedAt: "2026-12-03T10:00:00Z")
 
         XCTAssertEqual(hist.count, 3)
         XCTAssertEqual(hist[0].recordedAt, "2026-12-03T10:00:00Z")
@@ -293,7 +293,7 @@ final class ZzzTests: XCTestCase {
             discs: [discB],
             detail: nil
         )
-        let merged = await storage.mergeHistories(gameRoleId: "123456", incoming: [incomingDupB])
+        let merged = try await storage.mergeHistories(gameRoleId: "123456", incoming: [incomingDupB])
         let mergedList = merged.byAgentId[1021] ?? []
         XCTAssertEqual(mergedList.count, 3)
         XCTAssertEqual(mergedList[1].recordedAt, "2026-12-02T10:00:00Z")
@@ -614,7 +614,7 @@ final class ZzzTests: XCTestCase {
                 detail: nil
             )
         }
-        let seeded = await storage.mergeHistories(gameRoleId: "80000001", incoming: seedEntries)
+        let seeded = try await storage.mergeHistories(gameRoleId: "80000001", incoming: seedEntries)
         XCTAssertEqual(seeded.byAgentId[1021]?.count, 50)
         XCTAssertEqual(seeded.added, 50)
 
@@ -658,15 +658,192 @@ final class ZzzTests: XCTestCase {
             ),
         ]
 
-        let merged = await storage.mergeHistories(gameRoleId: "80000001", incoming: incomingNew)
+        let merged = try await storage.mergeHistories(gameRoleId: "80000001", incoming: incomingNew)
         XCTAssertEqual(merged.byAgentId[1021]?.count, 50)
         XCTAssertEqual(merged.added, 3)
         XCTAssertEqual(merged.byAgentId[1021]?.first?.fingerprint, "fp-new-53")
 
         // Merging a duplicate of the newest entry again must report netAdded == 0.
-        let dupAgain = await storage.mergeHistories(gameRoleId: "80000001", incoming: [incomingNew[3]])
+        let dupAgain = try await storage.mergeHistories(gameRoleId: "80000001", incoming: [incomingNew[3]])
         XCTAssertEqual(dupAgain.byAgentId[1021]?.count, 50)
         XCTAssertEqual(dupAgain.added, 0)
+    }
+
+    func testLv0DiscSingleValidSubstatIsNotAllHitAndDiscScoreIdUsesString() {
+        let lv0Disc = ZzzDriveDisc(
+            id: 9_000_000_001,
+            level: 0,
+            subProperties: [
+                ZzzEquipProperty(propertyName: "暴击率", propertyId: 20103, base: "2.4%", level: 1, valid: true, add: 0),
+                ZzzEquipProperty(propertyName: "生命值", propertyId: 11101, base: "112", level: 1, valid: false, add: 0),
+                ZzzEquipProperty(propertyName: "防御力", propertyId: 13101, base: "15", level: 1, valid: false, add: 0),
+                ZzzEquipProperty(propertyName: "攻击力", propertyId: 12101, base: "19", level: 1, valid: false, add: 0),
+            ],
+            slot: 5,
+            invalidPropertyCnt: 0,
+            allHit: false
+        )
+        let detail = ZzzAgentDetail(
+            id: 1021,
+            name: "艾莲",
+            profession: 1,
+            discs: [lv0Disc],
+            equipPlanInfo: nil
+        )
+        let scored = ZzzDiscScorer.score(detail: detail)
+        XCTAssertEqual(scored.discs.count, 1)
+        XCTAssertEqual(scored.discs[0].validHits, 1)
+        XCTAssertFalse(scored.discs[0].allHit)
+        XCTAssertEqual(scored.discs[0].id, "5-9000000001")
+    }
+
+    func testTimelineStatDiffPreservesDecimalsAndThousandsComma() {
+        let prevEntry = ZzzAgentHistoryEntry(
+            id: 1,
+            gameRoleId: "80000001",
+            agentId: 1021,
+            fingerprint: "fp-prev",
+            recordedAt: "2026-12-01T10:00:00Z",
+            level: 60,
+            rank: 0,
+            weaponName: "深海访客",
+            weaponLevel: 60,
+            weaponStar: 1,
+            validHits: 20,
+            equipRating: "A",
+            properties: [
+                ZzzPanelProperty(propertyName: "攻击力", propertyId: 12101, final: "2,800"),
+                ZzzPanelProperty(propertyName: "暴击率", propertyId: 20103, final: "75.0%"),
+                ZzzPanelProperty(propertyName: "能量自动回复", propertyId: 30501, final: "1.20"),
+            ],
+            discs: [],
+            detail: nil
+        )
+        let curEntry = ZzzAgentHistoryEntry(
+            id: 2,
+            gameRoleId: "80000001",
+            agentId: 1021,
+            fingerprint: "fp-cur",
+            recordedAt: "2026-12-02T10:00:00Z",
+            level: 60,
+            rank: 0,
+            weaponName: "深海访客",
+            weaponLevel: 60,
+            weaponStar: 1,
+            validHits: 22,
+            equipRating: "S",
+            properties: [
+                ZzzPanelProperty(propertyName: "攻击力", propertyId: 12101, final: "2,960"),
+                ZzzPanelProperty(propertyName: "暴击率", propertyId: 20103, final: "80.0%"),
+                ZzzPanelProperty(propertyName: "能量自动回复", propertyId: 30501, final: "1.56"),
+            ],
+            discs: [],
+            detail: nil
+        )
+
+        let timeline = ZzzDiscScorer.buildTimeline(
+            entries: [curEntry, prevEntry],
+            profession: 1,
+            cachedEffectiveIds: nil
+        )
+        XCTAssertEqual(timeline.count, 2)
+        let statsByLabel = Dictionary(uniqueKeysWithValues: timeline[0].stats.map { ($0.label, $0) })
+        XCTAssertEqual(statsByLabel["能量自动回复"]?.diffText, "+0.36")
+        XCTAssertEqual(statsByLabel["能量自动回复"]?.diffDir, "up")
+        XCTAssertEqual(statsByLabel["攻击力"]?.diffText, "+160")
+        XCTAssertEqual(statsByLabel["暴击率"]?.diffText, "+5.0%")
+    }
+
+    func testAuthCookieFilterDomainBoundaryExpiryAndRegionSwitch() throws {
+        XCTAssertTrue(ZzzAuthCookieFilter.domainMatches(".mihoyo.com", suffixes: ZzzAuthCookieFilter.cnDomainSuffixes))
+        XCTAssertTrue(ZzzAuthCookieFilter.domainMatches("bbs.miyoushe.com", suffixes: ZzzAuthCookieFilter.cnDomainSuffixes))
+        XCTAssertFalse(ZzzAuthCookieFilter.domainMatches("mihoyo.com.evil.com", suffixes: ZzzAuthCookieFilter.cnDomainSuffixes))
+        XCTAssertFalse(ZzzAuthCookieFilter.domainMatches("evilmihoyo.com", suffixes: ZzzAuthCookieFilter.cnDomainSuffixes))
+
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        func makeCookie(name: String, value: String, domain: String, expires: Date?) throws -> HTTPCookie {
+            var props: [HTTPCookiePropertyKey: Any] = [
+                .name: name,
+                .value: value,
+                .domain: domain,
+                .path: "/",
+            ]
+            if let expires { props[.expires] = expires }
+            return try XCTUnwrap(HTTPCookie(properties: props))
+        }
+
+        let cookies = try [
+            makeCookie(name: "ltoken_v2", value: "evil_tok", domain: "mihoyo.com.evil.com", expires: now.addingTimeInterval(3600)),
+            makeCookie(name: "cookie_token_v2", value: "expired_cn", domain: ".mihoyo.com", expires: now.addingTimeInterval(-60)),
+            makeCookie(name: "ltoken_v2", value: "cn_valid", domain: ".mihoyo.com", expires: now.addingTimeInterval(3600)),
+            makeCookie(name: "account_id_v2", value: "1001", domain: ".miyoushe.com", expires: nil),
+            makeCookie(name: "ltoken_v2", value: "os_valid", domain: ".hoyolab.com", expires: now.addingTimeInterval(3600)),
+            makeCookie(name: "account_id_v2", value: "2002", domain: ".hoyoverse.com", expires: nil),
+        ]
+
+        let cnResult = ZzzAuthCookieFilter.filterAndAssemble(cookies, isOverseasHint: false, now: now)
+        XCTAssertFalse(cnResult.overseasDetected)
+        XCTAssertTrue(cnResult.cookieHeader.contains("ltoken_v2=cn_valid"))
+        XCTAssertTrue(cnResult.cookieHeader.contains("account_id_v2=1001"))
+        XCTAssertFalse(cnResult.cookieHeader.contains("evil_tok"))
+        XCTAssertFalse(cnResult.cookieHeader.contains("expired_cn"))
+        XCTAssertFalse(cnResult.cookieHeader.contains("os_valid"))
+
+        let osResult = ZzzAuthCookieFilter.filterAndAssemble(cookies, isOverseasHint: true, now: now)
+        XCTAssertTrue(osResult.overseasDetected)
+        XCTAssertTrue(osResult.cookieHeader.contains("ltoken_v2=os_valid"))
+        XCTAssertTrue(osResult.cookieHeader.contains("account_id_v2=2002"))
+        XCTAssertFalse(osResult.cookieHeader.contains("cn_valid"))
+        XCTAssertFalse(osResult.cookieHeader.contains("evil_tok"))
+    }
+
+    func testStorageCorruptHistoryQuarantinedWithoutOverwrite() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("zzz-corrupt-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let roleHistoryDir = tmp.appendingPathComponent("history/123456", isDirectory: true)
+        try FileManager.default.createDirectory(at: roleHistoryDir, withIntermediateDirectories: true)
+        let historyFile = roleHistoryDir.appendingPathComponent("1021.json")
+        let corruptPayload = "{broken-zzz-history"
+        try Data(corruptPayload.utf8).write(to: historyFile)
+
+        let storage = ZzzStorage(directory: tmp)
+        let incoming = ZzzAgentHistoryEntry(
+            id: 1,
+            gameRoleId: "123456",
+            agentId: 1021,
+            fingerprint: "fp-1",
+            recordedAt: "2026-12-01T10:00:00Z",
+            level: 60,
+            rank: 0,
+            weaponName: "深海访客",
+            weaponLevel: 60,
+            weaponStar: 1,
+            validHits: 20,
+            equipRating: "A",
+            properties: [],
+            discs: [],
+            detail: nil
+        )
+
+        do {
+            _ = try await storage.mergeHistories(gameRoleId: "123456", incoming: [incoming])
+            XCTFail("Expected mergeHistories to throw ZzzStorageError.corruptedFile")
+        } catch let err as ZzzStorageError {
+            guard case .corruptedFile(let fileName, let backupName) = err else {
+                XCTFail("Unexpected ZzzStorageError: \(err)")
+                return
+            }
+            XCTAssertEqual(fileName, "1021.json")
+            XCTAssertTrue(backupName.hasPrefix("1021.json.corrupt."))
+            XCTAssertTrue(backupName.hasSuffix(".bak"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: historyFile.path))
+
+            let backupURL = roleHistoryDir.appendingPathComponent(backupName)
+            let backupText = try String(contentsOf: backupURL, encoding: .utf8)
+            XCTAssertEqual(backupText, corruptPayload)
+        }
     }
 }
 

@@ -67,8 +67,20 @@ actor SharedImageDiskCache {
 
     private struct LoadOutcome: Sendable {
         let image: UIImage
+        let tempFileURL: URL?
         let writtenBytes: Int64
     }
+
+    /// Dedicated URLSession with `URLCache` and cookies disabled so authenticated/private images
+    /// never leak into `URLCache.shared`.
+    static let defaultSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        return URLSession(configuration: config)
+    }()
 
     private let memory: SendableImageMemoryCache
     private let diskDirectory: URL
@@ -80,7 +92,7 @@ actor SharedImageDiskCache {
     private let session: URLSession
 
     private var generation: UInt64 = 0
-    private var inFlight: [String: Task<LoadOutcome, Error>] = [:]
+    private var inFlight: [String: (id: UUID, task: Task<UIImage, Error>)] = [:]
     private var bytesWrittenSincePrune: Int64 = 0
     private var writesSincePrune: Int = 0
     private var isPruning = false
@@ -95,7 +107,7 @@ actor SharedImageDiskCache {
         pruneWriteBytesThreshold: Int64 = 4 * 1024 * 1024,
         maxDownloadBytes: Int = 25 * 1024 * 1024,
         fileExtension: String = "img",
-        session: URLSession = .shared
+        session: URLSession = SharedImageDiskCache.defaultSession
     ) {
         self.memory = SendableImageMemoryCache(countLimit: memoryCountLimit, costLimit: memoryCostLimit)
         if let customDirectory {
@@ -146,19 +158,63 @@ actor SharedImageDiskCache {
         guard let rawData, !rawData.isEmpty else { return }
         let fileURL = diskFileURL(forKey: key)
         let dir = diskDirectory
+        let tempURL = dir.appendingPathComponent(".tmp-\(UUID().uuidString).part")
         await Task.detached(priority: .utility) {
-            Self.writeDiskFile(rawData, to: fileURL, directory: dir)
+            Self.writeDiskFile(rawData, to: tempURL, directory: dir)
         }.value
         guard generation == capturedGen else {
-            try? FileManager.default.removeItem(at: fileURL)
+            try? FileManager.default.removeItem(at: tempURL)
             return
         }
+        Self.promoteTempFile(tempURL, to: fileURL, directory: dir)
         recordDiskWrite(bytes: Int64(rawData.count))
     }
 
     // MARK: - Standard URL fetch
 
-    /// Loads an image from L1 memory -> L2 disk -> HTTP `URLRequest` with custom headers and size guard.
+    /// Streams an image download with incremental `maxBytes` enforcement to prevent oversized response OOM.
+    nonisolated static func downloadBoundedData(
+        for request: URLRequest,
+        using session: URLSession,
+        maxBytes: Int
+    ) async throws -> (data: Data, http: HTTPURLResponse) {
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw SharedImageCacheError.httpStatus(0)
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw SharedImageCacheError.httpStatus(http.statusCode)
+        }
+        if http.expectedContentLength > Int64(maxBytes) {
+            throw SharedImageCacheError.payloadTooLarge(limitBytes: maxBytes)
+        }
+
+        var data = Data()
+        if http.expectedContentLength > 0 {
+            data.reserveCapacity(Int(min(http.expectedContentLength, Int64(min(maxBytes, 2 * 1024 * 1024)))))
+        }
+        var chunk: [UInt8] = []
+        chunk.reserveCapacity(16_384)
+        for try await byte in asyncBytes {
+            chunk.append(byte)
+            if chunk.count >= 16_384 {
+                if data.count + chunk.count > maxBytes {
+                    throw SharedImageCacheError.payloadTooLarge(limitBytes: maxBytes)
+                }
+                data.append(contentsOf: chunk)
+                chunk.removeAll(keepingCapacity: true)
+            }
+        }
+        if !chunk.isEmpty {
+            if data.count + chunk.count > maxBytes {
+                throw SharedImageCacheError.payloadTooLarge(limitBytes: maxBytes)
+            }
+            data.append(contentsOf: chunk)
+        }
+        return (data, http)
+    }
+
+    /// Loads an image from L1 memory -> L2 disk -> HTTP `URLRequest` with custom headers and streaming size guard.
     func image(
         for url: URL,
         cacheKey: String? = nil,
@@ -171,19 +227,11 @@ actor SharedImageDiskCache {
         return try? await load(cacheKey: key) {
             var request = URLRequest(url: url)
             request.timeoutInterval = timeout
+            request.cachePolicy = .reloadIgnoringLocalCacheData
             for (header, value) in headers {
                 request.setValue(value, forHTTPHeaderField: header)
             }
-            let (data, response) = try await session.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                throw SharedImageCacheError.httpStatus(0)
-            }
-            guard (200..<300).contains(http.statusCode) else {
-                throw SharedImageCacheError.httpStatus(http.statusCode)
-            }
-            if http.expectedContentLength > Int64(maxBytes) || data.count > maxBytes {
-                throw SharedImageCacheError.payloadTooLarge(limitBytes: maxBytes)
-            }
+            let (data, _) = try await Self.downloadBoundedData(for: request, using: session, maxBytes: maxBytes)
             guard let decoded = await Self.decodeImageForDisplay(data) else {
                 throw SharedImageCacheError.decodeFailed
             }
@@ -194,7 +242,8 @@ actor SharedImageDiskCache {
     // MARK: - Generic deduplicated load with custom fetcher/decoder
 
     /// Deduplicates concurrent loads for `cacheKey`, performs disk read & custom fetch off-actor,
-    /// and validates `generation` + `!Task.isCancelled` before writing back to L1/L2.
+    /// writes to a unique temp file, and atomically commits to L1/L2 only if `generation` still matches.
+    /// Single-caller cancellation never deletes a valid cached file or breaks other joined callers.
     func load(
         cacheKey: String,
         fetcher: @escaping @Sendable () async throws -> LoadedImage
@@ -203,73 +252,94 @@ actor SharedImageDiskCache {
             return hit
         }
         if let existing = inFlight[cacheKey] {
-            return try await existing.value.image
+            return try await existing.task.value
         }
 
         let capturedGen = generation
         let fileURL = diskFileURL(forKey: cacheKey)
         let dir = diskDirectory
+        let flightId = UUID()
 
-        let task = Task.detached(priority: .userInitiated) { () async throws -> LoadOutcome in
-            try Task.checkCancellation()
-            if let diskData = Self.readDiskFile(at: fileURL),
-               let decoded = await Self.decodeImageForDisplay(diskData) {
-                return LoadOutcome(image: decoded, writtenBytes: 0)
-            }
-            try Task.checkCancellation()
-            let loaded = try await fetcher()
-            try Task.checkCancellation()
-            var written: Int64 = 0
-            if let raw = loaded.diskData, !raw.isEmpty {
-                Self.writeDiskFile(raw, to: fileURL, directory: dir)
-                written = Int64(raw.count)
-            }
-            return LoadOutcome(image: loaded.image, writtenBytes: written)
-        }
-
-        inFlight[cacheKey] = task
-
-        do {
-            let outcome = try await task.value
-            if inFlight[cacheKey] == task {
-                inFlight.removeValue(forKey: cacheKey)
-            }
-            if generation == capturedGen && !Task.isCancelled {
-                memory.setObject(outcome.image, forKey: cacheKey, cost: Self.imageMemoryCost(outcome.image))
-                if outcome.writtenBytes > 0 {
-                    recordDiskWrite(bytes: outcome.writtenBytes)
+        let workTask = Task<UIImage, Error> {
+            defer {
+                if self.inFlight[cacheKey]?.id == flightId {
+                    self.inFlight.removeValue(forKey: cacheKey)
                 }
-            } else if outcome.writtenBytes > 0 {
-                // `clear()` happened while this task was in flight: delete the stale file written after clear.
-                try? FileManager.default.removeItem(at: fileURL)
+            }
+
+            let detached = Task.detached(priority: .userInitiated) { () async throws -> LoadOutcome in
+                try Task.checkCancellation()
+                if let diskData = Self.readDiskFile(at: fileURL),
+                   let decoded = await Self.decodeImageForDisplay(diskData) {
+                    return LoadOutcome(image: decoded, tempFileURL: nil, writtenBytes: 0)
+                }
+                try Task.checkCancellation()
+                let loaded = try await fetcher()
+                try Task.checkCancellation()
+                if let raw = loaded.diskData, !raw.isEmpty {
+                    let tempURL = dir.appendingPathComponent(".tmp-\(UUID().uuidString).part")
+                    Self.writeDiskFile(raw, to: tempURL, directory: dir)
+                    return LoadOutcome(image: loaded.image, tempFileURL: tempURL, writtenBytes: Int64(raw.count))
+                }
+                return LoadOutcome(image: loaded.image, tempFileURL: nil, writtenBytes: 0)
+            }
+
+            let outcome = try await withTaskCancellationHandler {
+                try await detached.value
+            } onCancel: {
+                detached.cancel()
+            }
+
+            if self.generation == capturedGen {
+                self.memory.setObject(outcome.image, forKey: cacheKey, cost: Self.imageMemoryCost(outcome.image))
+                if let tempURL = outcome.tempFileURL {
+                    Self.promoteTempFile(tempURL, to: fileURL, directory: dir)
+                    self.recordDiskWrite(bytes: outcome.writtenBytes)
+                }
+            } else if let tempURL = outcome.tempFileURL {
+                // `clear()` bumped generation while in flight: remove ONLY our own unique temp file.
+                try? FileManager.default.removeItem(at: tempURL)
             }
             return outcome.image
-        } catch {
-            if inFlight[cacheKey] == task {
-                inFlight.removeValue(forKey: cacheKey)
-            }
-            throw error
         }
+
+        inFlight[cacheKey] = (id: flightId, task: workTask)
+        return try await workTask.value
     }
 
     // MARK: - Maintenance, stats & LRU pruning
 
     /// Invalidates all in-flight tasks, increments `generation` to prevent late write-backs,
+    /// atomically swaps the disk directory so new generation writes never race with old deletion,
     /// and clears both memory and disk caches.
     func clear() async {
         generation &+= 1
         memory.removeAllObjects()
-        let tasks = Array(inFlight.values)
+        let entries = Array(inFlight.values)
         inFlight.removeAll()
-        for t in tasks { t.cancel() }
+        for entry in entries { entry.task.cancel() }
         bytesWrittenSincePrune = 0
         writesSincePrune = 0
+
         let dir = diskDirectory
-        await Task.detached(priority: .utility) {
-            let fm = FileManager.default
-            try? fm.removeItem(at: dir)
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }.value
+        let fm = FileManager.default
+        let trashURL = dir.deletingLastPathComponent()
+            .appendingPathComponent("\(dir.lastPathComponent).trash-\(UUID().uuidString)", isDirectory: true)
+        var movedToTrash = false
+        if fm.fileExists(atPath: dir.path) {
+            if (try? fm.moveItem(at: dir, to: trashURL)) != nil {
+                movedToTrash = true
+            } else {
+                try? fm.removeItem(at: dir)
+            }
+        }
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        if movedToTrash {
+            await Task.detached(priority: .utility) {
+                try? FileManager.default.removeItem(at: trashURL)
+            }.value
+        }
     }
 
     /// Computes total disk bytes used by this cache directory off-actor.
@@ -330,6 +400,25 @@ actor SharedImageDiskCache {
             try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
         }
         try? data.write(to: url, options: [.atomic])
+    }
+
+    private nonisolated static func promoteTempFile(_ tempURL: URL, to destURL: URL, directory: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: tempURL.path) else { return }
+        if !fm.fileExists(atPath: directory.path) {
+            try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
+        }
+        if fm.fileExists(atPath: destURL.path) {
+            if (try? fm.replaceItemAt(destURL, withItemAt: tempURL)) == nil {
+                try? fm.removeItem(at: destURL)
+                try? fm.moveItem(at: tempURL, to: destURL)
+            }
+        } else {
+            try? fm.moveItem(at: tempURL, to: destURL)
+        }
+        if fm.fileExists(atPath: tempURL.path) {
+            try? fm.removeItem(at: tempURL)
+        }
     }
 
     private nonisolated static func computeDirectoryBytes(at dir: URL) -> Int64 {

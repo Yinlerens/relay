@@ -1209,6 +1209,10 @@ rl.on("line", (line) => {
     );
     assert.deepEqual(parsedPaths, [originalPngPath]);
     assert.deepEqual(extractMarkdownLocalImagePaths(`![x](<${originalPngPath}>)`), [originalPngPath]);
+    assert.deepEqual(
+      extractMarkdownLocalImagePaths("![rel](./original-art.png)", config.defaultCwd),
+      [originalPngPath]
+    );
 
     server = await createRelayServer(config, [imgAgent]);
     const { baseUrl } = await server.listen();
