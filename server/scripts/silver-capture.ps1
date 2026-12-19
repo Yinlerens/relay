@@ -19,6 +19,7 @@ param(
     [switch]$SkipLocalSync,
     [switch]$SkipCloudSync,
     [switch]$VerboseCapture,
+    [switch]$CleanupOnly,
     [switch]$CheckOnly
 )
 
@@ -55,6 +56,7 @@ using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
+using Microsoft.Win32;
 
 public sealed class RelaySilverCaptureItem {
     public string PoolId;
@@ -68,9 +70,103 @@ public sealed class RelaySilverGachaProxy : IDisposable {
     [DllImport("wininet.dll", SetLastError = true)]
     private static extern bool InternetSetOption(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
 
+    private delegate bool ConsoleCtrlDelegate(int ctrlType);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handler, bool add);
+
+    private static int _cleanupDone = 0;
+    private static string _origAutoConfig = null;
+    private static string[] _cleanupThumbprints = new string[0];
+    private static RelaySilverGachaProxy _activeInstance = null;
+    private static ConsoleCtrlDelegate _ctrlHandler = null;
+    private static bool _handlerRegistered = false;
+
     public static void RefreshWinInet() {
         InternetSetOption(IntPtr.Zero, 39, IntPtr.Zero, 0);
         InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0);
+    }
+
+    public static void RegisterEmergencyCleanup(string origAutoConfig, string[] thumbprints, RelaySilverGachaProxy proxyInstance) {
+        _origAutoConfig = origAutoConfig;
+        _cleanupThumbprints = thumbprints ?? new string[0];
+        _activeInstance = proxyInstance;
+        Interlocked.Exchange(ref _cleanupDone, 0);
+
+        if (!_handlerRegistered) {
+            _handlerRegistered = true;
+            _ctrlHandler = new ConsoleCtrlDelegate((ctrlType) => {
+                RunCleanupOnce();
+                return false;
+            });
+            try { SetConsoleCtrlHandler(_ctrlHandler, true); } catch {}
+            AppDomain.CurrentDomain.ProcessExit += (s, e) => RunCleanupOnce();
+        }
+    }
+
+    public static void SetActiveProxy(RelaySilverGachaProxy proxyInstance) {
+        _activeInstance = proxyInstance;
+    }
+
+    public static void SetCleanupThumbprints(string[] thumbprints) {
+        _cleanupThumbprints = thumbprints ?? new string[0];
+    }
+
+    public static void CleanupAllStaleCerts() {
+        foreach (string storeName in new[] { "Root", "My" }) {
+            try {
+                using (var st = new X509Store(storeName, StoreLocation.CurrentUser)) {
+                    st.Open(OpenFlags.ReadWrite);
+                    var toRemove = new List<X509Certificate2>();
+                    foreach (var c in st.Certificates) {
+                        bool matchThumb = false;
+                        if (_cleanupThumbprints != null) {
+                            foreach (var tp in _cleanupThumbprints) {
+                                if (!string.IsNullOrEmpty(tp) && string.Equals(c.Thumbprint, tp, StringComparison.OrdinalIgnoreCase)) {
+                                    matchThumb = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (matchThumb ||
+                            (c.Subject != null && c.Subject.IndexOf("Relay Silver Palace Temp", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                            (c.Issuer != null && c.Issuer.IndexOf("Relay Silver Palace Temp", StringComparison.OrdinalIgnoreCase) >= 0)) {
+                            toRemove.Add(c);
+                        }
+                    }
+                    foreach (var c in toRemove) {
+                        try { st.Remove(c); } catch {}
+                    }
+                    st.Close();
+                }
+            } catch {}
+        }
+    }
+
+    public static bool RunCleanupOnce() {
+        if (Interlocked.Exchange(ref _cleanupDone, 1) != 0) return false;
+        try {
+            if (_activeInstance != null) {
+                try { _activeInstance.Dispose(); } catch {}
+                _activeInstance = null;
+            }
+        } catch {}
+
+        try {
+            using (var key = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings", true)) {
+                if (key != null) {
+                    if (string.IsNullOrEmpty(_origAutoConfig)) {
+                        try { key.DeleteValue("AutoConfigURL", false); } catch {}
+                    } else {
+                        key.SetValue("AutoConfigURL", _origAutoConfig, RegistryValueKind.String);
+                    }
+                }
+            }
+            RefreshWinInet();
+        } catch {}
+
+        CleanupAllStaleCerts();
+        return true;
     }
 
     private readonly TcpListener _listener;
@@ -475,6 +571,13 @@ if ($CheckOnly) {
     exit 0
 }
 
+if ($CleanupOnly) {
+    [RelaySilverGachaProxy]::RegisterEmergencyCleanup($null, @(), $null)
+    [void][RelaySilverGachaProxy]::RunCleanupOnce()
+    Write-Host "[OK] 已清理所有临时 PAC 配置与 Relay 临时证书。" -ForegroundColor Green
+    exit 0
+}
+
 $PoolNames = @{
     2001 = "限时剧目"
     3001 = "限时独白"
@@ -621,8 +724,10 @@ function Fetch-PoolRecords([RelaySilverCaptureItem]$item, [string]$fallbackRoleI
                 $tp = [int]$json.data.total_page
                 if ($tp -gt 0) { $totalPages = $tp }
             }
-            $rows = @($json.data.log_data)
-            foreach ($r in $rows) { $allRows.Add($r) }
+            $rows = if ($null -ne $json.data.log_data) { @($json.data.log_data) } else { @() }
+            foreach ($r in $rows) {
+                if ($null -ne $r) { $allRows.Add($r) }
+            }
             if ($rows.Count -eq 0 -or $page -ge $totalPages) { break }
 
             $nextCursor = if ($null -ne $json.data.next_cursor) { [string]$json.data.next_cursor } else { "" }
@@ -648,8 +753,8 @@ function Fetch-PoolRecords([RelaySilverCaptureItem]$item, [string]$fallbackRoleI
 
     # Normalize newest-first rows into chronological seq & occurrence matching Relay server/iOS schema
     $importedAt = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-    $chrono = @($allRows)
-    [Array]::Reverse($chrono)
+    $chrono = $allRows.ToArray()
+    if ($chrono.Length -gt 1) { [Array]::Reverse($chrono) }
 
     $seqByDate = @{}
     $occByDateItem = @{}
@@ -693,11 +798,12 @@ function Fetch-PoolRecords([RelaySilverCaptureItem]$item, [string]$fallbackRoleI
         })
     }
 
-    $resultArr = @($normalized)
-    [Array]::Reverse($resultArr)
+    $resultArr = $normalized.ToArray()
+    if ($resultArr.Length -gt 1) { [Array]::Reverse($resultArr) }
+    $firstPoolType = if ($resultArr.Length -gt 0) { [string]$resultArr[0].poolTypeName } else { "" }
     return [PSCustomObject]@{
         poolId   = $poolId
-        poolName = Get-PoolName $poolId $(if ($resultArr.Count -gt 0) { $resultArr[0].poolTypeName } else { "" })
+        poolName = Get-PoolName $poolId $firstPoolType
         pulls    = $resultArr
     }
 }
@@ -711,7 +817,9 @@ Write-Host ""
 
 $inetRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
 $origInet = Get-ItemProperty -Path $inetRegPath -ErrorAction SilentlyContinue
-$origAutoConfig = if ($origInet.PSObject.Properties["AutoConfigURL"]) { [string]$origInet.AutoConfigURL } else { $null }
+$rawAutoConfig = if ($origInet.PSObject.Properties["AutoConfigURL"]) { [string]$origInet.AutoConfigURL } else { $null }
+# Never preserve a stale loopback proxy.pac from an interrupted previous run
+$origAutoConfig = if ($rawAutoConfig -and $rawAutoConfig -match '^http://127\.0\.0\.1:\d+/proxy\.pac$') { $null } else { $rawAutoConfig }
 $origProxyEnable = if ($origInet.PSObject.Properties["ProxyEnable"]) { [int]$origInet.ProxyEnable } else { 0 }
 $origProxyServer = if ($origInet.PSObject.Properties["ProxyServer"]) { [string]$origInet.ProxyServer } else { "" }
 $fallbackProxy = if ($origProxyEnable -eq 1 -and $origProxyServer) { $origProxyServer } else { "" }
@@ -723,6 +831,10 @@ $caThumbprint = ""
 $leafThumbprint = ""
 $proxy = $null
 $capturedPullsByPool = @{}
+
+# Register native console close / Ctrl+C / ProcessExit emergency cleanup BEFORE modifying anything
+[RelaySilverGachaProxy]::RegisterEmergencyCleanup($origAutoConfig, @(), $null)
+[RelaySilverGachaProxy]::CleanupAllStaleCerts()
 
 try {
     Write-Host "[1/4] 生成一次性临时 CA 与单域名证书（请在弹出的 Windows 安全窗口点「是」）..." -ForegroundColor Yellow
@@ -743,6 +855,7 @@ try {
         -TextExtension @("2.5.29.19={critical}{text}CA=true")
 
     $caThumbprint = $tempCa.Thumbprint
+    [RelaySilverGachaProxy]::SetCleanupThumbprints(@($caThumbprint))
 
     $leafCert = New-SelfSignedCertificate `
         -Type Custom `
@@ -767,6 +880,7 @@ try {
         -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.1", "2.5.29.19={text}CA=false")
 
     $leafThumbprint = $leafCert.Thumbprint
+    [RelaySilverGachaProxy]::SetCleanupThumbprints(@($caThumbprint, $leafThumbprint))
 
     $caPubBytes = $tempCa.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
     $caPubCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(,$caPubBytes)
@@ -778,17 +892,16 @@ try {
         $rootStore.Close()
     }
 
-    $proxyLabel = if ($fallbackProxy) { "现有代理 '$fallbackProxy' 已保留" } else { "直连回退" }
+    $proxyLabel = if ($fallbackProxy) { "现有系统代理 '$fallbackProxy' 原样保持开启，绝不影响其他软件" } else { "直连/TUN 回退" }
     Write-Host "[2/4] 启动单域名 PAC 本机代理（$proxyLabel）..." -ForegroundColor Yellow
     $proxy = New-Object RelaySilverGachaProxy($leafCert, $fallbackProxy)
+    [RelaySilverGachaProxy]::SetActiveProxy($proxy)
     $proxy.Start()
 
+    # Only set AutoConfigURL; NEVER modify ProxyEnable/ProxyServer so non-PAC apps (Antigravity/Go/Node) keep using Clash untouched!
+    # Chromium/CEF3 prioritizes AutoConfigURL over static ProxyServer automatically.
     $pacUrl = "http://127.0.0.1:$($proxy.Port)/proxy.pac"
     Set-ItemProperty -Path $inetRegPath -Name "AutoConfigURL" -Value $pacUrl
-    if ($origProxyEnable -eq 1) {
-        # Let PAC route only official gacha domains locally while forwarding all other hosts to existing proxy
-        Set-ItemProperty -Path $inetRegPath -Name "ProxyEnable" -Value 0
-    }
     [RelaySilverGachaProxy]::RefreshWinInet()
 
     Write-Host ""
@@ -817,10 +930,13 @@ try {
             Write-Host "  -> 捕获 $labelPool 令牌，正在自动翻页拉取全量记录..." -ForegroundColor Cyan
             try {
                 $fetched = Fetch-PoolRecords $item $fallbackRoleId
-                $recs = @($fetched.pulls)
-                $fiveCnt = @($recs | Where-Object { $_.level -eq 3 -or $_.level -eq 4 }).Count
+                $recs = if ($null -ne $fetched.pulls) { [object[]]$fetched.pulls } else { @() }
+                $fiveCnt = 0
+                foreach ($x in $recs) {
+                    if ($x.level -eq 3 -or $x.level -eq 4) { $fiveCnt += 1 }
+                }
                 $capturedPullsByPool[[int]$fetched.poolId] = $recs
-                Write-Host "  ✓ $($fetched.poolName) (pool_id=$($fetched.poolId)) 完成：共 $($recs.Count) 条记录（五星 $fiveCnt 个）" -ForegroundColor Green
+                Write-Host "  ✓ $($fetched.poolName) (pool_id=$($fetched.poolId)) 完成：共 $($recs.Length) 条记录（五星 $fiveCnt 个）" -ForegroundColor Green
             } catch {
                 Write-Host "  ✗ $labelPool 拉取失败：$($_.Exception.Message)" -ForegroundColor Red
             }
@@ -846,41 +962,9 @@ try {
     }
 } finally {
     Write-Host ""
-    Write-Host "[清理] 正在还原系统代理并删除一次性临时证书..." -ForegroundColor Gray
-    if ($null -ne $proxy) {
-        try { $proxy.Dispose() } catch {}
-    }
-
-    try {
-        if ([string]::IsNullOrEmpty($origAutoConfig)) {
-            Remove-ItemProperty -Path $inetRegPath -Name "AutoConfigURL" -ErrorAction SilentlyContinue
-        } else {
-            Set-ItemProperty -Path $inetRegPath -Name "AutoConfigURL" -Value $origAutoConfig
-        }
-        Set-ItemProperty -Path $inetRegPath -Name "ProxyEnable" -Value $origProxyEnable
-        if ($origProxyServer) {
-            Set-ItemProperty -Path $inetRegPath -Name "ProxyServer" -Value $origProxyServer
-        }
-        [RelaySilverGachaProxy]::RefreshWinInet()
-    } catch {
-        Write-Host "  [警告] 还原代理设置时出错：$($_.Exception.Message)" -ForegroundColor Red
-    }
-
-    $thumbsToRemove = @($caThumbprint, $leafThumbprint) | Where-Object { $_ }
-    if ($thumbsToRemove.Count -gt 0) {
-        foreach ($storeName in @("Root", "My")) {
-            try {
-                $st = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, "CurrentUser")
-                $st.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-                foreach ($tp in $thumbsToRemove) {
-                    $foundCerts = $st.Certificates.Find([System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint, $tp, $false)
-                    foreach ($c in $foundCerts) { $st.Remove($c) }
-                }
-                $st.Close()
-            } catch {}
-        }
-    }
-    Write-Host "[清理] 完成：临时 CA/叶证书已清除，系统代理已恢复原状。" -ForegroundColor Green
+    Write-Host "[清理] 正在还原 PAC 配置并删除一次性临时证书..." -ForegroundColor Gray
+    [void][RelaySilverGachaProxy]::RunCleanupOnce()
+    Write-Host "[清理] 完成：临时 CA/叶证书已清除，系统代理保持原状。" -ForegroundColor Green
 }
 
 # Flatten all captured pulls
@@ -888,13 +972,14 @@ $allPulls = New-Object System.Collections.Generic.List[object]
 foreach ($kv in $capturedPullsByPool.GetEnumerator()) {
     foreach ($r in $kv.Value) { $allPulls.Add($r) }
 }
+$allPullsArr = $allPulls.ToArray()
 
-if ($allPulls.Count -eq 0) {
+if ($allPullsArr.Length -eq 0) {
     Write-Host "`n未捕获到任何破幕记录。请确认在「代理已就绪」提示出现后，再切回游戏点开「破幕记录」。" -ForegroundColor Yellow
     exit 1
 }
 
-Write-Host "`n[4/4] 共捕获 $($allPulls.Count) 条破幕记录（$($capturedPullsByPool.Count) 个卡池），开始归档与同步..." -ForegroundColor Cyan
+Write-Host "`n[4/4] 共捕获 $($allPullsArr.Length) 条破幕记录（$($capturedPullsByPool.Count) 个卡池），开始归档与同步..." -ForegroundColor Cyan
 
 # 1. Save local Relay JSON backup
 New-Item -ItemType Directory -Force -Path $LocalRelayDir | Out-Null
@@ -902,13 +987,13 @@ $backupPath = Join-Path $LocalRelayDir "silver-pulls-backup.json"
 $bundle = [PSCustomObject]@{
     schemaVersion = 1
     exportedAt    = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
-    pulls         = @($allPulls)
+    pulls         = $allPullsArr
 }
 $bundleJson = $bundle | ConvertTo-Json -Depth 6 -Compress
 [System.IO.File]::WriteAllText($backupPath, $bundleJson, $Utf8NoBom)
 Write-Host "  ✓ 本地备份已保存：$backupPath" -ForegroundColor Green
 
-$syncPayloadJson = ([PSCustomObject]@{ pulls = @($allPulls) }) | ConvertTo-Json -Depth 6 -Compress
+$syncPayloadJson = ([PSCustomObject]@{ pulls = $allPullsArr }) | ConvertTo-Json -Depth 6 -Compress
 $syncBytes = $Utf8NoBom.GetBytes($syncPayloadJson)
 
 # 2. Push to local Windows PC Relay node (127.0.0.1:18661)
