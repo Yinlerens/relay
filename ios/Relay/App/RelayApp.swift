@@ -89,6 +89,7 @@ struct RelayApp: App {
         )
         TgImageCache.registerWithSharedCoordinator()
         ParkImageLoader.registerWithCacheCoordinator()
+        ParkHLSCacheProxy.registerWithCacheCoordinator()
         SharedCacheCoordinator.shared.register(
             id: "core.previews",
             usageBytes: { await AttachmentFileCache.shared.diskUsageBytes() },

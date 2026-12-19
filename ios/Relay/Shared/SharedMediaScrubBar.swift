@@ -192,16 +192,382 @@ struct RelayScrubPreviewLayout: Equatable, Sendable {
             arrowOffsetX: clampedArrowOffset
         )
     }
+
+    static let defaultTrackHeight: CGFloat = 44
+    static let defaultVerticalGapAboveTrackBounds: CGFloat = 4
+
+    /// Deterministic vertical offset used with `.overlay(alignment: .bottomLeading)` + `.fixedSize()`.
+    /// Lifts the popover's bottom pointer tip strictly above the 44pt scrub track (`-48pt` by default),
+    /// ensuring zero overlap with the scrub thumb/track and zero drop into bottom toolbars
+    /// for both fixed-height video thumbnails and variable-height audio subtitle previews.
+    static func verticalOffset(
+        trackHeight: CGFloat = defaultTrackHeight,
+        gapAboveTrackBounds: CGFloat = defaultVerticalGapAboveTrackBounds
+    ) -> CGFloat {
+        let safeTrack = trackHeight.isFinite ? max(0, trackHeight) : defaultTrackHeight
+        let safeGap = gapAboveTrackBounds.isFinite ? max(0, gapAboveTrackBounds) : defaultVerticalGapAboveTrackBounds
+        return -(safeTrack + safeGap)
+    }
+}
+
+// MARK: - Storyboard Sprite-Sheet Manifest & 0ms Preview Provider
+
+/// Single tile frame entry inside a server-generated sprite-sheet storyboard.
+struct RelayStoryboardFrame: Codable, Equatable, Sendable {
+    let time: Double
+    let x: Int
+    let y: Int
+    let w: Int
+    let h: Int
+
+    init(time: Double, x: Int, y: Int, w: Int, h: Int) {
+        self.time = time
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+    }
+}
+
+/// JSON manifest matching Relay's `/api/tg/storyboard/:chatId/:msgId` contract.
+struct RelayStoryboardManifest: Codable, Equatable, Sendable {
+    let status: String
+    let cacheKey: String
+    let duration: Double
+    let thumbWidth: Int
+    let thumbHeight: Int
+    let cols: Int
+    let rows: Int
+    let count: Int
+    let intervalSeconds: Double
+    let sheetUrl: String?
+    let frames: [RelayStoryboardFrame]
+
+    var isReady: Bool {
+        status == "ready" && !frames.isEmpty
+    }
+
+    var isGenerating: Bool {
+        status == "generating"
+    }
+
+    var isUnavailable: Bool {
+        status == "unavailable"
+    }
+
+    init(
+        status: String = "ready",
+        cacheKey: String = "",
+        duration: Double = 0,
+        thumbWidth: Int = 160,
+        thumbHeight: Int = 90,
+        cols: Int = 0,
+        rows: Int = 0,
+        count: Int? = nil,
+        intervalSeconds: Double = 0,
+        sheetUrl: String? = nil,
+        frames: [RelayStoryboardFrame] = []
+    ) {
+        self.status = status
+        self.cacheKey = cacheKey
+        self.duration = duration
+        self.thumbWidth = thumbWidth
+        self.thumbHeight = thumbHeight
+        self.cols = cols
+        self.rows = rows
+        self.count = count ?? frames.count
+        self.intervalSeconds = intervalSeconds
+        self.sheetUrl = sheetUrl
+        self.frames = frames
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case status
+        case cacheKey
+        case duration
+        case thumbWidth
+        case thumbHeight
+        case cols
+        case rows
+        case count
+        case intervalSeconds
+        case sheetUrl
+        case frames
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.status = try container.decodeIfPresent(String.self, forKey: .status) ?? "unavailable"
+        self.cacheKey = try container.decodeIfPresent(String.self, forKey: .cacheKey) ?? ""
+        self.duration = try container.decodeIfPresent(Double.self, forKey: .duration) ?? 0
+        self.thumbWidth = try container.decodeIfPresent(Int.self, forKey: .thumbWidth) ?? 160
+        self.thumbHeight = try container.decodeIfPresent(Int.self, forKey: .thumbHeight) ?? 90
+        self.cols = try container.decodeIfPresent(Int.self, forKey: .cols) ?? 0
+        self.rows = try container.decodeIfPresent(Int.self, forKey: .rows) ?? 0
+        let decodedFrames = try container.decodeIfPresent([RelayStoryboardFrame].self, forKey: .frames) ?? []
+        self.frames = decodedFrames
+        self.count = try container.decodeIfPresent(Int.self, forKey: .count) ?? decodedFrames.count
+        self.intervalSeconds = try container.decodeIfPresent(Double.self, forKey: .intervalSeconds) ?? 0
+        self.sheetUrl = try container.decodeIfPresent(String.self, forKey: .sheetUrl)
+    }
+}
+
+/// Synchronous 0ms sprite-sheet storyboard preview provider.
+/// Binary-searches the nearest frame for any timestamp `seconds` and crops directly
+/// from the backing `CGImage` via `cgImage.cropping(to:)`, caching sliced `UIImage`s
+/// by frame index so repeated scrubs hit memory in nanoseconds.
+@MainActor
+@Observable
+final class RelayStoryboardPreviewProvider {
+    private(set) var isReady: Bool = false
+    private(set) var revision: UInt64 = 0
+    private(set) var manifest: RelayStoryboardManifest? = nil
+    private(set) var cacheKey: String = ""
+    private(set) var frameCount: Int = 0
+
+    @ObservationIgnored private var spriteCGImage: CGImage? = nil
+    @ObservationIgnored private var sortedFrames: [RelayStoryboardFrame] = []
+    @ObservationIgnored private var coordinateScale: CGFloat = 1.0
+    @ObservationIgnored private var imageScale: CGFloat = 1.0
+    @ObservationIgnored private var slicedCache: [Int: UIImage] = [:]
+
+    init() {}
+
+    init(manifest: RelayStoryboardManifest, spriteSheet: UIImage) {
+        load(manifest: manifest, spriteSheet: spriteSheet)
+    }
+
+    init(cgImage: CGImage, frames: [RelayStoryboardFrame], cacheKey: String = "") {
+        load(cgImage: cgImage, frames: frames, cacheKey: cacheKey)
+    }
+
+    var cachedSliceCount: Int {
+        slicedCache.count
+    }
+
+    /// Loads a decoded `UIImage` sprite sheet paired with its `RelayStoryboardManifest`.
+    func load(manifest: RelayStoryboardManifest, spriteSheet: UIImage) {
+        guard let cgImage = Self.extractCGImage(from: spriteSheet) else {
+            clear()
+            return
+        }
+        let sanitized = Self.sanitizeAndSortFrames(manifest.frames)
+        guard !sanitized.isEmpty else {
+            clear()
+            return
+        }
+        let scale = Self.effectiveCoordinateScale(
+            spriteSheetScale: spriteSheet.scale,
+            cgImageWidth: cgImage.width,
+            cgImageHeight: cgImage.height,
+            frames: sanitized
+        )
+        self.manifest = manifest
+        self.cacheKey = manifest.cacheKey
+        self.spriteCGImage = cgImage
+        self.sortedFrames = sanitized
+        self.coordinateScale = scale
+        self.imageScale = scale
+        self.slicedCache.removeAll(keepingCapacity: true)
+        self.frameCount = sanitized.count
+        self.isReady = true
+        self.revision &+= 1
+    }
+
+    /// Loads a raw `CGImage` sprite sheet with explicit pixel-coordinate frame rects.
+    func load(cgImage: CGImage, frames: [RelayStoryboardFrame], cacheKey: String = "") {
+        let sanitized = Self.sanitizeAndSortFrames(frames)
+        guard !sanitized.isEmpty else {
+            clear()
+            return
+        }
+        self.manifest = nil
+        self.cacheKey = cacheKey
+        self.spriteCGImage = cgImage
+        self.sortedFrames = sanitized
+        self.coordinateScale = 1.0
+        self.imageScale = 1.0
+        self.slicedCache.removeAll(keepingCapacity: true)
+        self.frameCount = sanitized.count
+        self.isReady = true
+        self.revision &+= 1
+    }
+
+    /// Clears the loaded sprite sheet and releases all cached slices.
+    func clear() {
+        let hadState = isReady || spriteCGImage != nil || !sortedFrames.isEmpty || !slicedCache.isEmpty
+        spriteCGImage = nil
+        sortedFrames.removeAll()
+        slicedCache.removeAll()
+        manifest = nil
+        cacheKey = ""
+        frameCount = 0
+        coordinateScale = 1.0
+        imageScale = 1.0
+        isReady = false
+        if hadState {
+            revision &+= 1
+        }
+    }
+
+    /// Pure binary search returning the nearest frame index for `seconds` in ascending `sortedFrames`.
+    nonisolated static func nearestFrameIndex(
+        for seconds: Double,
+        in sortedFrames: [RelayStoryboardFrame]
+    ) -> Int? {
+        guard !sortedFrames.isEmpty else { return nil }
+        guard seconds.isFinite else { return 0 }
+        if seconds <= sortedFrames[0].time {
+            return 0
+        }
+        let lastIdx = sortedFrames.count - 1
+        if seconds >= sortedFrames[lastIdx].time {
+            return lastIdx
+        }
+
+        var lo = 0
+        var hi = lastIdx
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if sortedFrames[mid].time < seconds {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+
+        let prev = lo - 1
+        let distPrev = abs(seconds - sortedFrames[prev].time)
+        let distCurr = abs(sortedFrames[lo].time - seconds)
+        return distPrev <= distCurr ? prev : lo
+    }
+
+    func frameIndex(at seconds: Double) -> Int? {
+        Self.nearestFrameIndex(for: seconds, in: sortedFrames)
+    }
+
+    func frameMetadata(at seconds: Double) -> RelayStoryboardFrame? {
+        guard let idx = Self.nearestFrameIndex(for: seconds, in: sortedFrames) else {
+            return nil
+        }
+        return sortedFrames[idx]
+    }
+
+    /// Synchronously slices (or returns cached) the nearest storyboard tile in 0ms.
+    func frame(at seconds: Double) -> UIImage? {
+        guard isReady,
+              let cgImage = spriteCGImage,
+              let idx = Self.nearestFrameIndex(for: seconds, in: sortedFrames) else {
+            return nil
+        }
+        if let cached = slicedCache[idx] {
+            return cached
+        }
+
+        let entry = sortedFrames[idx]
+        let imageBounds = CGRect(x: 0, y: 0, width: cgImage.width, height: cgImage.height)
+        let cropRect = CGRect(
+            x: CGFloat(entry.x) * coordinateScale,
+            y: CGFloat(entry.y) * coordinateScale,
+            width: CGFloat(entry.w) * coordinateScale,
+            height: CGFloat(entry.h) * coordinateScale
+        )
+        .integral
+        .intersection(imageBounds)
+
+        guard !cropRect.isEmpty,
+              cropRect.width >= 1,
+              cropRect.height >= 1,
+              let cropped = cgImage.cropping(to: cropRect) else {
+            return nil
+        }
+
+        let slice = UIImage(cgImage: cropped, scale: imageScale, orientation: .up)
+        slicedCache[idx] = slice
+        return slice
+    }
+
+    private static func extractCGImage(from image: UIImage) -> CGImage? {
+        if let cg = image.cgImage {
+            return cg
+        }
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = image.scale > 0 ? image.scale : 1.0
+        let rendered = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        return rendered.cgImage
+    }
+
+    private static func sanitizeAndSortFrames(_ frames: [RelayStoryboardFrame]) -> [RelayStoryboardFrame] {
+        let valid = frames.filter { $0.time.isFinite && $0.w > 0 && $0.h > 0 && $0.x >= 0 && $0.y >= 0 }
+        guard valid.count > 1 else { return valid }
+        var isSorted = true
+        for i in 1..<valid.count where valid[i].time < valid[i - 1].time {
+            isSorted = false
+            break
+        }
+        return isSorted ? valid : valid.sorted { $0.time < $1.time }
+    }
+
+    private static func effectiveCoordinateScale(
+        spriteSheetScale: CGFloat,
+        cgImageWidth: Int,
+        cgImageHeight: Int,
+        frames: [RelayStoryboardFrame]
+    ) -> CGFloat {
+        guard spriteSheetScale > 1.0 else { return 1.0 }
+        var maxRight = 0
+        var maxBottom = 0
+        for frame in frames {
+            maxRight = max(maxRight, frame.x + frame.w)
+            maxBottom = max(maxBottom, frame.y + frame.h)
+        }
+        let pointWidth = CGFloat(cgImageWidth) / spriteSheetScale
+        let pointHeight = CGFloat(cgImageHeight) / spriteSheetScale
+        if CGFloat(maxRight) <= pointWidth + 1 && CGFloat(maxBottom) <= pointHeight + 1 {
+            return spriteSheetScale
+        }
+        return 1.0
+    }
+}
+
+// MARK: - Pluggable Asynchronous Frame Extractor Protocol
+
+/// Pluggable asynchronous video frame extractor (e.g. `AetherEngine.FrameExtractor`,
+/// locally cached HLS `.ts`/`.m4s` segment decoder, or server `/api/tg/frame?t=...` endpoint).
+/// Conformers must be `Sendable` and cancel-safe under rapid scrub preemption.
+protocol RelayScrubFrameExtractor: Sendable {
+    /// Stable identifier for the current media stream/source. When this changes,
+    /// `RelayVideoThumbnailProvider` flushes its 64-frame LRU cache.
+    var cacheIdentifier: String { get }
+
+    /// Extracts a real video frame near `seconds` for a media item of total `duration`.
+    /// Returning `nil` signals a transient extraction miss (triggers soft cooldown rather than permanent bricking).
+    func extractFrame(at seconds: Double, duration: Double) async -> UIImage?
+
+    /// Preempts/cancels any in-flight extraction work on rapid scrub moves, scrub end, or teardown.
+    func cancelPending()
+}
+
+extension RelayScrubFrameExtractor {
+    var cacheIdentifier: String {
+        String(reflecting: Self.self)
+    }
+
+    func cancelPending() {}
 }
 
 // MARK: - Thumbnail Bucketing & Bounded LRU Cache Policy
 
 /// Deterministic bucketing and LRU eviction policy (`bucketStep = max(1.0, duration / 120.0)`,
-/// capacity `32`) preventing redundant video frame decodes while scrubbing.
+/// capacity `64`) preventing redundant video frame decodes while scrubbing.
 struct RelayVideoThumbnailBucketPolicy: Equatable, Sendable {
     let maxCapacity: Int
 
-    init(maxCapacity: Int = 32) {
+    init(maxCapacity: Int = 64) {
         self.maxCapacity = max(1, maxCapacity)
     }
 
@@ -231,7 +597,7 @@ struct RelayThumbnailLRUStore<Key: Hashable & Sendable, Value: Sendable>: Sendab
     private var storage: [Key: Value] = [:]
     private var order: [Key] = [] // oldest first, most recently used last
 
-    init(capacity: Int = 32) {
+    init(capacity: Int = 64) {
         self.capacity = max(1, capacity)
     }
 
@@ -276,7 +642,7 @@ struct RelayThumbnailLRUStore<Key: Hashable & Sendable, Value: Sendable>: Sendab
     }
 }
 
-// MARK: - @MainActor Thumbnail Provider (Swift 6 Strict Concurrency)
+// MARK: - @MainActor 3-Tier Thumbnail Provider (Swift 6 Strict Concurrency)
 
 private final class RelayImageGeneratorDriver: @unchecked Sendable {
     let generator: AVAssetImageGenerator
@@ -301,48 +667,81 @@ private final class RelayImageGeneratorDriver: @unchecked Sendable {
     }
 }
 
-/// Strictly `@MainActor`-isolated thumbnail decoder using Swift 6 `try await generator.image(at:)`.
-/// Enforces single-flight decoding, `150ms` debounce, HLS (`.m3u8`) bypass, consecutive failure
-/// circuit breaking (`>= 2`), `cancelAllCGImageGeneration()` preemption, and zero-network poster fallback.
+/// Strictly `@MainActor`-isolated 3-tier video preview thumbnail provider:
+/// - **Tier 1**: `RelayStoryboardPreviewProvider` — 0ms synchronous sprite-sheet slice (highest priority).
+/// - **Tier 2**: Custom `RelayScrubFrameExtractor` — 60ms debounced, 64-frame LRU cache, resilient soft cooldown (never permanently bricks on transient errors).
+/// - **Tier 3**: `AVAssetImageGenerator` — for local/file URLs or non-HLS assets when no custom extractor is provided, 64-frame LRU cache, ignoring cancellation/interruption errors (`NSURLErrorCancelled`, `AVError.operationInterrupted`).
+/// Never substitutes a static movie/video cover poster when no real video frame is available.
 @MainActor
 @Observable
 final class RelayVideoThumbnailProvider {
+    enum ResolutionTier: String, Equatable, Sendable {
+        case none
+        case storyboard
+        case customExtractor
+        case avAssetGenerator
+    }
+
     private(set) var currentThumbnail: UIImage? = nil
     private(set) var isCircuitBroken: Bool = false
     private(set) var consecutiveFailureCount: Int = 0
     private(set) var isGenerating: Bool = false
+    private(set) var activeResolutionTier: ResolutionTier = .none
+    private(set) var isExtractorInCooldown: Bool = false
 
     @ObservationIgnored let debounceDuration: Duration
     @ObservationIgnored let maxConsecutiveFailures: Int
     @ObservationIgnored let maximumSize: CGSize
     @ObservationIgnored let bucketPolicy: RelayVideoThumbnailBucketPolicy
+    @ObservationIgnored let extractorCooldownThreshold: Int
+    @ObservationIgnored let extractorCooldownBase: TimeInterval
+    @ObservationIgnored let extractorCooldownMax: TimeInterval
+
+    @ObservationIgnored private var storyboardProvider: RelayStoryboardPreviewProvider? = nil
+    @ObservationIgnored private var storyboardRevision: UInt64? = nil
+    @ObservationIgnored private var storyboardCacheKey: String? = nil
+    @ObservationIgnored private var wasStoryboardReady: Bool = false
+
+    @ObservationIgnored private var frameExtractor: (any RelayScrubFrameExtractor)? = nil
+    @ObservationIgnored private var extractorIdentifier: String? = nil
+    @ObservationIgnored private var extractorConsecutiveFailures: Int = 0
+    @ObservationIgnored private var extractorCooldownUntil: TimeInterval? = nil
 
     @ObservationIgnored private var asset: AVAsset? = nil
     @ObservationIgnored private var assetIdentifier: String? = nil
     @ObservationIgnored private var circuitBrokenAssetIdentifier: String? = nil
     @ObservationIgnored private var enableFramePreview: Bool = true
-    @ObservationIgnored private var fallbackPoster: UIImage? = nil
     @ObservationIgnored private var lastValidThumbnail: UIImage? = nil
 
     @ObservationIgnored private var generatorDriver: RelayImageGeneratorDriver? = nil
     @ObservationIgnored private var lruStore: RelayThumbnailLRUStore<Int, UIImage>
     @ObservationIgnored private var activeBucket: Int? = nil
     @ObservationIgnored private var requestGeneration: UInt64 = 0
+    @ObservationIgnored private let nowProvider: @Sendable () -> TimeInterval
 
     @ObservationIgnored private let pendingTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     @ObservationIgnored private let generatorLock = OSAllocatedUnfairLock<RelayImageGeneratorDriver?>(initialState: nil)
+    @ObservationIgnored private let extractorLock = OSAllocatedUnfairLock<(any RelayScrubFrameExtractor)?>(initialState: nil)
 
     init(
-        debounceDuration: Duration = .milliseconds(150),
+        debounceDuration: Duration = .milliseconds(60),
         maxConsecutiveFailures: Int = 2,
         maximumSize: CGSize = CGSize(width: 320, height: 180),
-        cacheCapacity: Int = 32
+        cacheCapacity: Int = 64,
+        extractorCooldownThreshold: Int = 3,
+        extractorCooldownBase: TimeInterval = 0.75,
+        extractorCooldownMax: TimeInterval = 6.0,
+        nowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
     ) {
         self.debounceDuration = debounceDuration
         self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
         self.maximumSize = maximumSize
         self.bucketPolicy = RelayVideoThumbnailBucketPolicy(maxCapacity: cacheCapacity)
         self.lruStore = RelayThumbnailLRUStore(capacity: self.bucketPolicy.maxCapacity)
+        self.extractorCooldownThreshold = max(1, extractorCooldownThreshold)
+        self.extractorCooldownBase = (extractorCooldownBase.isFinite && extractorCooldownBase > 0) ? extractorCooldownBase : 0.75
+        self.extractorCooldownMax = max(self.extractorCooldownBase, extractorCooldownMax.isFinite ? extractorCooldownMax : 6.0)
+        self.nowProvider = nowProvider
     }
 
     deinit {
@@ -352,6 +751,13 @@ final class RelayVideoThumbnailProvider {
             return existing
         }
         task?.cancel()
+
+        let extractor = extractorLock.withLock { current -> (any RelayScrubFrameExtractor)? in
+            let existing = current
+            current = nil
+            return existing
+        }
+        extractor?.cancelPending()
 
         let driver = generatorLock.withLock { current -> RelayImageGeneratorDriver? in
             let existing = current
@@ -381,6 +787,36 @@ final class RelayVideoThumbnailProvider {
         return urlAsset.url.absoluteString.lowercased().contains(".m3u8")
     }
 
+    static func isLocalFileAsset(_ asset: AVAsset) -> Bool {
+        guard let urlAsset = asset as? AVURLAsset else { return true }
+        return urlAsset.url.isFileURL
+    }
+
+    /// Returns `true` for benign preemption/cancellation errors that must NOT count as real decode failures.
+    nonisolated static func isCancellationOrInterruptionError(_ error: any Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if let avError = error as? AVError, avError.code == .operationInterrupted {
+            return true
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
+            return true
+        }
+        if nsError.domain == AVFoundationErrorDomain
+            && nsError.code == AVError.Code.operationInterrupted.rawValue {
+            return true
+        }
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSUserCancelledError {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? any Error {
+            return isCancellationOrInterruptionError(underlying)
+        }
+        return false
+    }
+
     private static func identifier(for asset: AVAsset?) -> String? {
         guard let asset else { return nil }
         if let urlAsset = asset as? AVURLAsset {
@@ -389,72 +825,286 @@ final class RelayVideoThumbnailProvider {
         return String(ObjectIdentifier(asset).hashValue)
     }
 
-    /// Configures or updates the active `AVAsset` and preview policy.
-    /// Reuses existing generator and LRU cache when the same asset & enabled flag remain active.
-    func configure(asset: AVAsset?, enableFramePreview: Bool, fallbackPoster: UIImage?) {
-        self.fallbackPoster = fallbackPoster
-        let newId = Self.identifier(for: asset)
-        let assetChanged = (newId != assetIdentifier) || (self.asset !== asset)
+    /// Configures or updates the 3-tier preview sources (`storyboardProvider` -> `frameExtractor` -> `asset`).
+    /// `fallbackPoster` is retained only for source-level backward compatibility and is intentionally
+    /// ignored so static cover posters are never rendered as fake video scrub frames.
+    func configure(
+        asset: AVAsset? = nil,
+        enableFramePreview: Bool = true,
+        fallbackPoster: UIImage? = nil,
+        storyboardProvider: RelayStoryboardPreviewProvider? = nil,
+        frameExtractor: (any RelayScrubFrameExtractor)? = nil
+    ) {
+        _ = fallbackPoster
+        let newAssetId = Self.identifier(for: asset)
+        let newExtractorId = frameExtractor?.cacheIdentifier
+        let newStoryboardRevision = storyboardProvider?.revision
+        let newStoryboardCacheKey = storyboardProvider?.cacheKey
+        let newStoryboardReady = storyboardProvider?.isReady ?? false
+
+        let previousExtractor = self.frameExtractor
+        let assetChanged = (newAssetId != assetIdentifier) || (self.asset !== asset)
+        let extractorChanged = (newExtractorId != extractorIdentifier)
+        let storyboardObjectChanged = (self.storyboardProvider !== storyboardProvider)
+        let storyboardRevisionChanged = (newStoryboardRevision != storyboardRevision)
+        let storyboardKeyChanged = (newStoryboardCacheKey != storyboardCacheKey)
+        let storyboardDroppedOrSwitched = (wasStoryboardReady && !newStoryboardReady)
+            || (wasStoryboardReady && storyboardRevisionChanged)
+            || (storyboardKeyChanged && !(storyboardCacheKey?.isEmpty ?? true))
+            || (storyboardObjectChanged && storyboardKeyChanged)
         let enableChanged = (self.enableFramePreview != enableFramePreview)
 
-        if !assetChanged && !enableChanged && (generatorDriver != nil || isCircuitBroken || !enableFramePreview || asset == nil) {
-            if currentThumbnail == nil {
-                currentThumbnail = lastValidThumbnail ?? fallbackPoster
+        self.storyboardProvider = storyboardProvider
+        self.storyboardRevision = newStoryboardRevision
+        self.storyboardCacheKey = newStoryboardCacheKey
+        self.wasStoryboardReady = newStoryboardReady
+        self.frameExtractor = frameExtractor
+        self.extractorIdentifier = newExtractorId
+        extractorLock.withLock { $0 = frameExtractor }
+
+        let needsTier3Generator: Bool = {
+            guard enableFramePreview, !newStoryboardReady, frameExtractor == nil, let asset else {
+                return false
             }
+            return !Self.isHLSAsset(asset) && !(newAssetId != nil && newAssetId == circuitBrokenAssetIdentifier)
+        }()
+
+        if !assetChanged
+            && !extractorChanged
+            && !storyboardObjectChanged
+            && !storyboardRevisionChanged
+            && !enableChanged
+            && (!needsTier3Generator || generatorDriver != nil) {
+            refreshActiveResolutionTier()
             return
         }
 
-        cancelPendingTaskOnly()
-        generatorDriver?.cancelAll()
-        generatorDriver = nil
-        generatorLock.withLock { $0 = nil }
-
-        if assetChanged {
+        let mediaSourceSwitched = assetChanged || extractorChanged || storyboardDroppedOrSwitched
+        if mediaSourceSwitched {
+            cancelPendingTaskOnly()
+            previousExtractor?.cancelPending()
+            generatorDriver?.cancelAll()
+            generatorDriver = nil
+            generatorLock.withLock { $0 = nil }
             lruStore.removeAll()
             lastValidThumbnail = nil
+            currentThumbnail = nil
             consecutiveFailureCount = 0
+            extractorConsecutiveFailures = 0
+            extractorCooldownUntil = nil
+            isExtractorInCooldown = false
             activeBucket = nil
+        } else if enableChanged || newStoryboardReady || frameExtractor != nil {
+            cancelPendingTaskOnly()
+            previousExtractor?.cancelPending()
+            generatorDriver?.cancelAll()
+            if !enableFramePreview {
+                generatorDriver = nil
+                generatorLock.withLock { $0 = nil }
+                currentThumbnail = nil
+            }
         }
 
         self.asset = asset
-        self.assetIdentifier = newId
+        self.assetIdentifier = newAssetId
         self.enableFramePreview = enableFramePreview
 
-        guard enableFramePreview, let asset else {
-            isCircuitBroken = (asset != nil && !enableFramePreview)
-            currentThumbnail = lastValidThumbnail ?? fallbackPoster
+        guard enableFramePreview else {
+            isCircuitBroken = (asset != nil && frameExtractor == nil && !newStoryboardReady)
+            currentThumbnail = nil
+            activeResolutionTier = .none
             return
         }
 
-        if Self.isHLSAsset(asset) || (newId != nil && newId == circuitBrokenAssetIdentifier) {
+        // Tier 1: Ready sprite-sheet storyboard takes highest priority (0ms synchronous slice)
+        if newStoryboardReady {
+            isCircuitBroken = false
+            generatorDriver?.cancelAll()
+            generatorDriver = nil
+            generatorLock.withLock { $0 = nil }
+            activeResolutionTier = .storyboard
+            return
+        }
+
+        // Tier 2: Custom pluggable frame extractor (no AVAssetImageGenerator competition)
+        if frameExtractor != nil {
+            isCircuitBroken = false
+            generatorDriver?.cancelAll()
+            generatorDriver = nil
+            generatorLock.withLock { $0 = nil }
+            activeResolutionTier = .customExtractor
+            return
+        }
+
+        // Tier 3: AVAssetImageGenerator fallback for local/file or non-HLS assets
+        guard let asset else {
+            isCircuitBroken = false
+            generatorDriver?.cancelAll()
+            generatorDriver = nil
+            generatorLock.withLock { $0 = nil }
+            activeResolutionTier = .none
+            return
+        }
+
+        if Self.isHLSAsset(asset) || (newAssetId != nil && newAssetId == circuitBrokenAssetIdentifier) {
             isCircuitBroken = true
-            currentThumbnail = lastValidThumbnail ?? fallbackPoster
+            generatorDriver?.cancelAll()
+            generatorDriver = nil
+            generatorLock.withLock { $0 = nil }
+            currentThumbnail = lastValidThumbnail
+            activeResolutionTier = .none
             return
         }
 
         isCircuitBroken = false
-        let driver = RelayImageGeneratorDriver(asset: asset, maximumSize: maximumSize)
-        self.generatorDriver = driver
-        generatorLock.withLock { $0 = driver }
-        if currentThumbnail == nil {
-            currentThumbnail = lastValidThumbnail ?? fallbackPoster
+        if generatorDriver == nil {
+            let driver = RelayImageGeneratorDriver(asset: asset, maximumSize: maximumSize)
+            self.generatorDriver = driver
+            generatorLock.withLock { $0 = driver }
         }
+        activeResolutionTier = .avAssetGenerator
     }
 
     /// Requests a preview frame at `seconds` for a media item of `duration`.
-    /// Cache hits render synchronously in `0ms`; cache misses coalesce with a `150ms` debounce
-    /// and cancel any prior in-flight `AVAssetImageGenerator` work.
+    /// Priority: Tier 1 storyboard (0ms) -> Tier 2 custom extractor (60ms debounce + 64-LRU + soft cooldown)
+    /// -> Tier 3 `AVAssetImageGenerator` (60ms debounce + 64-LRU + cancellation-safe).
     func requestThumbnail(at seconds: Double, duration: Double) {
         guard duration.isFinite, duration > 0 else {
-            currentThumbnail = lastValidThumbnail ?? fallbackPoster
+            currentThumbnail = lastValidThumbnail
             return
         }
 
-        guard enableFramePreview, !isCircuitBroken, let driver = generatorDriver else {
-            currentThumbnail = lastValidThumbnail ?? fallbackPoster
+        guard enableFramePreview else {
+            currentThumbnail = nil
+            activeResolutionTier = .none
             return
         }
 
+        // Tier 1: 0ms synchronous sprite-sheet slice (checked live even if storyboard finished loading mid-scrub)
+        if let storyboard = storyboardProvider, storyboard.isReady {
+            if let slice = storyboard.frame(at: seconds) {
+                cancelPendingTaskOnly()
+                frameExtractor?.cancelPending()
+                generatorDriver?.cancelAll()
+                activeBucket = nil
+                isCircuitBroken = false
+                isExtractorInCooldown = false
+                activeResolutionTier = .storyboard
+                lastValidThumbnail = slice
+                currentThumbnail = slice
+                return
+            }
+        }
+
+        // Tier 2: Custom pluggable frame extractor (64-frame LRU + 60ms debounce + resilient soft cooldown)
+        if let extractor = frameExtractor {
+            activeResolutionTier = .customExtractor
+            let bucket = RelayVideoThumbnailBucketPolicy.bucketIndex(for: seconds, duration: duration)
+            if let cached = lruStore.get(bucket) {
+                if activeBucket != bucket {
+                    cancelPendingTaskOnly()
+                    extractor.cancelPending()
+                    activeBucket = bucket
+                }
+                currentThumbnail = cached
+                return
+            }
+
+            let now = nowProvider()
+            if let cooldownUntil = extractorCooldownUntil {
+                if now < cooldownUntil {
+                    isExtractorInCooldown = true
+                    currentThumbnail = lastValidThumbnail
+                    return
+                } else {
+                    extractorCooldownUntil = nil
+                    isExtractorInCooldown = false
+                }
+            }
+
+            if activeBucket == bucket, pendingTaskLock.withLock({ $0 != nil }) {
+                return
+            }
+
+            cancelPendingTaskOnly()
+            extractor.cancelPending()
+            activeBucket = bucket
+            requestGeneration &+= 1
+            let genToken = requestGeneration
+            let targetSeconds = RelayVideoThumbnailBucketPolicy.bucketTimestamp(for: seconds, duration: duration)
+            let debounce = debounceDuration
+
+            let task = Task { @MainActor [weak self] in
+                if debounce > .zero {
+                    do {
+                        try await Task.sleep(for: debounce)
+                    } catch {
+                        return
+                    }
+                }
+
+                guard !Task.isCancelled,
+                      let self,
+                      self.requestGeneration == genToken,
+                      let activeExtractor = self.frameExtractor else {
+                    return
+                }
+
+                // Upgrade to Tier 1 immediately if storyboard finished downloading during debounce
+                if let storyboard = self.storyboardProvider,
+                   storyboard.isReady,
+                   let slice = storyboard.frame(at: targetSeconds) {
+                    self.activeResolutionTier = .storyboard
+                    self.lastValidThumbnail = slice
+                    self.currentThumbnail = slice
+                    self.pendingTaskLock.withLock { $0 = nil }
+                    return
+                }
+
+                self.isGenerating = true
+                defer {
+                    if self.requestGeneration == genToken {
+                        self.isGenerating = false
+                        self.pendingTaskLock.withLock { $0 = nil }
+                    }
+                }
+
+                let image = await activeExtractor.extractFrame(at: targetSeconds, duration: duration)
+                guard !Task.isCancelled, self.requestGeneration == genToken else { return }
+
+                if let image {
+                    self.consecutiveFailureCount = 0
+                    self.extractorConsecutiveFailures = 0
+                    self.extractorCooldownUntil = nil
+                    self.isExtractorInCooldown = false
+                    self.lruStore.set(bucket, value: image)
+                    self.lastValidThumbnail = image
+                    self.currentThumbnail = image
+                } else {
+                    self.extractorConsecutiveFailures += 1
+                    self.consecutiveFailureCount = self.extractorConsecutiveFailures
+                    if self.extractorConsecutiveFailures >= self.extractorCooldownThreshold {
+                        let exponent = min(6, self.extractorConsecutiveFailures - self.extractorCooldownThreshold)
+                        let multiplier = Double(1 << exponent)
+                        let backoff = min(self.extractorCooldownMax, self.extractorCooldownBase * multiplier)
+                        self.extractorCooldownUntil = self.nowProvider() + backoff
+                        self.isExtractorInCooldown = true
+                    }
+                    self.currentThumbnail = self.lastValidThumbnail
+                }
+            }
+
+            pendingTaskLock.withLock { $0 = task }
+            return
+        }
+
+        // Tier 3: AVAssetImageGenerator (local/file URLs or non-HLS assets when no custom extractor is provided)
+        guard !isCircuitBroken, let driver = generatorDriver else {
+            currentThumbnail = lastValidThumbnail
+            return
+        }
+
+        activeResolutionTier = .avAssetGenerator
         let bucket = RelayVideoThumbnailBucketPolicy.bucketIndex(for: seconds, duration: duration)
         if let cached = lruStore.get(bucket) {
             if activeBucket != bucket {
@@ -496,6 +1146,17 @@ final class RelayVideoThumbnailProvider {
                 return
             }
 
+            // Upgrade to Tier 1 immediately if storyboard finished downloading during debounce
+            if let storyboard = self.storyboardProvider,
+               storyboard.isReady,
+               let slice = storyboard.frame(at: targetSeconds) {
+                self.activeResolutionTier = .storyboard
+                self.lastValidThumbnail = slice
+                self.currentThumbnail = slice
+                self.pendingTaskLock.withLock { $0 = nil }
+                return
+            }
+
             self.isGenerating = true
             defer {
                 if self.requestGeneration == genToken {
@@ -512,9 +1173,10 @@ final class RelayVideoThumbnailProvider {
                 self.lruStore.set(bucket, value: image)
                 self.lastValidThumbnail = image
                 self.currentThumbnail = image
-            } catch is CancellationError {
-                return
             } catch {
+                if Self.isCancellationOrInterruptionError(error) {
+                    return
+                }
                 guard !Task.isCancelled, self.requestGeneration == genToken else { return }
                 self.consecutiveFailureCount += 1
                 if self.consecutiveFailureCount >= self.maxConsecutiveFailures {
@@ -533,10 +1195,11 @@ final class RelayVideoThumbnailProvider {
     }
 
     /// Cancels any debounced or in-flight frame extraction on scrub end while preserving
-    /// the warm 32-frame LRU cache and `generatorDriver` for subsequent drags on the same video.
+    /// the warm 64-frame LRU cache, storyboard slice cache, and `generatorDriver` for subsequent drags.
     func cancelPendingGeneration() {
         requestGeneration &+= 1
         cancelPendingTaskOnly()
+        frameExtractor?.cancelPending()
         generatorDriver?.cancelAll()
         isGenerating = false
         activeBucket = nil
@@ -546,14 +1209,42 @@ final class RelayVideoThumbnailProvider {
     func invalidate() {
         requestGeneration &+= 1
         cancelPendingTaskOnly()
+        frameExtractor?.cancelPending()
+        frameExtractor = nil
+        extractorIdentifier = nil
+        extractorLock.withLock { $0 = nil }
+        storyboardProvider = nil
+        storyboardRevision = nil
+        storyboardCacheKey = nil
+        wasStoryboardReady = false
         generatorDriver?.cancelAll()
         generatorDriver = nil
         generatorLock.withLock { $0 = nil }
         isGenerating = false
+        isExtractorInCooldown = false
+        extractorConsecutiveFailures = 0
+        extractorCooldownUntil = nil
+        activeResolutionTier = .none
         activeBucket = nil
         lruStore.removeAll()
         lastValidThumbnail = nil
         currentThumbnail = nil
+    }
+
+    private func refreshActiveResolutionTier() {
+        guard enableFramePreview else {
+            activeResolutionTier = .none
+            return
+        }
+        if storyboardProvider?.isReady == true {
+            activeResolutionTier = .storyboard
+        } else if frameExtractor != nil {
+            activeResolutionTier = .customExtractor
+        } else if generatorDriver != nil && !isCircuitBroken {
+            activeResolutionTier = .avAssetGenerator
+        } else {
+            activeResolutionTier = .none
+        }
     }
 
     private func cancelPendingTaskOnly() {
@@ -572,7 +1263,8 @@ final class RelayVideoThumbnailProvider {
         generatorDriver?.cancelAll()
         generatorDriver = nil
         generatorLock.withLock { $0 = nil }
-        currentThumbnail = lastValidThumbnail ?? fallbackPoster
+        activeResolutionTier = .none
+        currentThumbnail = lastValidThumbnail
     }
 }
 
@@ -944,9 +1636,10 @@ private struct RelayPopoverPointerTriangle: Shape {
     }
 }
 
-/// Floating preview popover displayed `12pt` above the scrub pointer during active scrubbing.
-/// Video mode shows decoded/fallback frame + dark gradient scrim + monospaced timestamp + offset;
-/// audio mode shows timestamp + offset + synchronized subtitle line preview.
+/// Floating preview popover anchored cleanly above the 44pt scrub track during active scrubbing.
+/// Shows real video preview frame (storyboard slice or extracted frame) + dark gradient scrim +
+/// monospaced timestamp + offset when a genuine frame is available; otherwise shows a crisp
+/// compact timestamp + offset pill (plus synchronized subtitle line in audio mode).
 struct RelayScrubPreviewPopover: View {
     let targetSeconds: Double
     let deltaSeconds: Double
@@ -980,6 +1673,7 @@ struct RelayScrubPreviewPopover: View {
                 .frame(width: 10, height: 6)
                 .offset(x: arrowOffsetX)
         }
+        .frame(width: bubbleWidth)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("relay.scrubPreviewPopover")
         .allowsHitTesting(false)
@@ -1014,6 +1708,8 @@ struct RelayScrubPreviewPopover: View {
                         .foregroundStyle(.white.opacity(0.78))
                         .accessibilityIdentifier("relay.scrubPreviewDelta")
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
                 .padding(.horizontal, 8)
                 .padding(.bottom, 6)
             }
@@ -1031,6 +1727,8 @@ struct RelayScrubPreviewPopover: View {
                         .foregroundStyle(.white.opacity(0.75))
                         .accessibilityIdentifier("relay.scrubPreviewDelta")
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
 
                 if let subtitleText, !subtitleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(subtitleText)
@@ -1053,8 +1751,9 @@ struct RelayScrubPreviewPopover: View {
 // MARK: - Shared Media Scrub Bar Component (§6.1 Contract)
 
 /// Unified, high-reliability scrub bar shared across Telegram video, Park video, and Park voice players.
-/// Supports instant tap-to-jump, drag-from-anywhere, floating pointer preview popover,
-/// `AVAssetImageGenerator` frame previews with HLS/failure circuit breaking, and audio subtitle previews.
+/// Supports instant tap-to-jump, drag-from-anywhere, deterministically positioned floating pointer preview popover,
+/// 3-tier video frame previews (0ms storyboard sprite sheet -> custom extractor -> local AVAsset),
+/// and audio subtitle previews without ever showing fake static cover posters.
 struct RelayMediaScrubBar: View {
     let currentTime: Double
     let duration: Double
@@ -1062,7 +1761,10 @@ struct RelayMediaScrubBar: View {
     var tintColor: Color = .accentColor
     var videoAsset: AVAsset? = nil
     var enableFramePreview: Bool = true
+    /// Deprecated/ignored for scrub preview rendering (static cover posters are never shown as fake scrub frames).
     var fallbackPoster: UIImage? = nil
+    var storyboardProvider: RelayStoryboardPreviewProvider? = nil
+    var frameExtractor: (any RelayScrubFrameExtractor)? = nil
     var subtitlePreviewProvider: (@MainActor (Double) -> String?)? = nil
     var onScrubStateChanged: @MainActor (Bool) -> Void
     var onScrubPositionChanged: (@MainActor (Double) -> Void)? = nil
@@ -1085,6 +1787,8 @@ struct RelayMediaScrubBar: View {
         videoAsset: AVAsset? = nil,
         enableFramePreview: Bool = true,
         fallbackPoster: UIImage? = nil,
+        storyboardProvider: RelayStoryboardPreviewProvider? = nil,
+        frameExtractor: (any RelayScrubFrameExtractor)? = nil,
         subtitlePreviewProvider: (@MainActor (Double) -> String?)? = nil,
         onScrubStateChanged: @escaping @MainActor (Bool) -> Void,
         onScrubPositionChanged: (@MainActor (Double) -> Void)? = nil,
@@ -1098,6 +1802,8 @@ struct RelayMediaScrubBar: View {
         self.videoAsset = videoAsset
         self.enableFramePreview = enableFramePreview
         self.fallbackPoster = fallbackPoster
+        self.storyboardProvider = storyboardProvider
+        self.frameExtractor = frameExtractor
         self.subtitlePreviewProvider = subtitlePreviewProvider
         self.onScrubStateChanged = onScrubStateChanged
         self.onScrubPositionChanged = onScrubPositionChanged
@@ -1110,7 +1816,7 @@ struct RelayMediaScrubBar: View {
     }
 
     private var isVideoMode: Bool {
-        videoAsset != nil || fallbackPoster != nil
+        storyboardProvider != nil || frameExtractor != nil || videoAsset != nil
     }
 
     private var activeSubtitlePreview: String? {
@@ -1119,7 +1825,8 @@ struct RelayMediaScrubBar: View {
     }
 
     private var activePreviewImage: UIImage? {
-        thumbnailProvider.currentThumbnail ?? fallbackPoster
+        // Strictly display genuine video preview frames (storyboard slice or extracted frame) — never a static cover poster.
+        thumbnailProvider.currentThumbnail
     }
 
     private var previewBubbleWidth: CGFloat {
@@ -1183,7 +1890,7 @@ struct RelayMediaScrubBar: View {
                     }
             }
         )
-        .overlay(alignment: .topLeading) {
+        .overlay(alignment: .bottomLeading) {
             if isScrubbing && scrubLockedDuration > 0 {
                 let layout = previewLayout
                 RelayScrubPreviewPopover(
@@ -1195,25 +1902,33 @@ struct RelayMediaScrubBar: View {
                     bubbleWidth: previewBubbleWidth,
                     arrowOffsetX: layout.arrowOffsetX
                 )
-                .alignmentGuide(.top) { d in
-                    d[.bottom] + 12
-                }
-                .offset(x: layout.clampedCenterX - previewBubbleWidth / 2)
+                .fixedSize()
+                .offset(
+                    x: layout.clampedCenterX - previewBubbleWidth / 2,
+                    y: RelayScrubPreviewLayout.verticalOffset()
+                )
                 .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .bottom)))
             }
         }
+        .zIndex(isScrubbing ? 50 : 0)
         .animation(.easeOut(duration: 0.16), value: isScrubbing)
         .onAppear {
             configureThumbnailProvider()
         }
         .onChange(of: videoAsset.map { ObjectIdentifier($0) }) { _, _ in
-            configureThumbnailProvider()
+            handleThumbnailSourceUpdated()
         }
         .onChange(of: enableFramePreview) { _, _ in
-            configureThumbnailProvider()
+            handleThumbnailSourceUpdated()
         }
-        .onChange(of: fallbackPoster) { _, _ in
-            configureThumbnailProvider()
+        .onChange(of: storyboardProvider.map { ObjectIdentifier($0) }) { _, _ in
+            handleThumbnailSourceUpdated()
+        }
+        .onChange(of: storyboardProvider?.revision) { _, _ in
+            handleThumbnailSourceUpdated()
+        }
+        .onChange(of: frameExtractor?.cacheIdentifier) { _, _ in
+            handleThumbnailSourceUpdated()
         }
         .onChange(of: hasValidDuration) { _, isValid in
             if !isValid {
@@ -1243,13 +1958,25 @@ struct RelayMediaScrubBar: View {
         thumbnailProvider.configure(
             asset: videoAsset,
             enableFramePreview: enableFramePreview,
-            fallbackPoster: fallbackPoster
+            fallbackPoster: nil,
+            storyboardProvider: storyboardProvider,
+            frameExtractor: frameExtractor
         )
+    }
+
+    private func handleThumbnailSourceUpdated() {
+        configureThumbnailProvider()
+        if isScrubbing && scrubLockedDuration > 0 {
+            thumbnailProvider.requestThumbnail(at: scrubTargetSeconds, duration: scrubLockedDuration)
+            emitSnapshot(visible: true)
+        }
     }
 
     private func handleScrubStateChange(_ active: Bool) {
         if active {
-            scrubOriginSeconds = RelayScrubBarStateMachine.clamp(currentTime, duration: duration)
+            let origin = RelayScrubBarStateMachine.clamp(currentTime, duration: duration)
+            scrubOriginSeconds = origin
+            scrubTargetSeconds = origin
             scrubLockedDuration = RelayScrubBarStateMachine.sanitizeSeconds(duration)
             configureThumbnailProvider()
             withAnimation(.easeOut(duration: 0.14)) {

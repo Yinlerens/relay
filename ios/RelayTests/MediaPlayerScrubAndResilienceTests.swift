@@ -97,6 +97,53 @@ private final class CoordinatorCallbackOwner {
     var tag: String = "retained"
 }
 
+private final class MockScrubFrameExtractor: RelayScrubFrameExtractor, Sendable {
+    private struct State: Sendable {
+        var nextImage: CGImage?
+        var callCount: Int = 0
+        var cancelCount: Int = 0
+        var requestedTimes: [Double] = []
+    }
+
+    let cacheIdentifier: String
+    private let stateLock = OSAllocatedUnfairLock(initialState: State())
+
+    init(cacheIdentifier: String, initialImage: CGImage? = nil) {
+        self.cacheIdentifier = cacheIdentifier
+        self.stateLock.withLock { $0.nextImage = initialImage }
+    }
+
+    func setNextImage(_ image: CGImage?) {
+        stateLock.withLock { $0.nextImage = image }
+    }
+
+    var callCount: Int {
+        stateLock.withLock { $0.callCount }
+    }
+
+    var cancelCount: Int {
+        stateLock.withLock { $0.cancelCount }
+    }
+
+    var requestedTimes: [Double] {
+        stateLock.withLock { $0.requestedTimes }
+    }
+
+    func extractFrame(at seconds: Double, duration: Double) async -> UIImage? {
+        _ = duration
+        let cg = stateLock.withLock { state -> CGImage? in
+            state.callCount += 1
+            state.requestedTimes.append(seconds)
+            return state.nextImage
+        }
+        return cg.map { UIImage(cgImage: $0) }
+    }
+
+    func cancelPending() {
+        stateLock.withLock { $0.cancelCount += 1 }
+    }
+}
+
 // MARK: - Media Player Scrub, Preview & Resilience Unit Tests (R1-R4)
 
 final class MediaPlayerScrubAndResilienceTests: XCTestCase {
@@ -270,51 +317,51 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         XCTAssertEqual(recorder.commits.last ?? -1, 100.0, accuracy: 0.01)
     }
 
-    // MARK: - R4: Three-Coordinator Anti-Snapback, Generation Fence & Remote Command Cleanup
+    // MARK: - R4: Unified AetherEngine & Voice Coordinator Anti-Snapback, Generation Fence & Remote Command Cleanup
 
     @MainActor
     func testAllThreePlayerCoordinatorsResistSnapbackAndCleanUpRemoteCommands() {
-        // 1. TgVideoPlayerCoordinator
-        let tgCoord = TgVideoPlayerCoordinator()
+        // 1. RelayAetherPlaybackCoordinator (Telegram sparse-range seek & stream switch fence)
+        let tgCoord = RelayAetherPlaybackCoordinator()
         defer { tgCoord.stop() }
         tgCoord.beginScrub()
-        XCTAssertFalse(tgCoord.evaluateTimeUpdate(12.0, now: 10.0))
+        XCTAssertFalse(tgCoord.processClockTimeUpdate(12.0, now: 10.0))
         tgCoord.endScrubWithoutSeek()
-        XCTAssertTrue(tgCoord.evaluateTimeUpdate(12.0, now: 10.1))
+        XCTAssertTrue(tgCoord.processClockTimeUpdate(12.0, now: 10.1))
 
         let tgGenBefore = tgCoord.streamGeneration
-        let t1 = tgCoord.seek(to: 95.0)
-        let t2 = tgCoord.seek(to: 120.0)
+        let t1 = tgCoord.seek(to: 95.0, exact: false)
+        let t2 = tgCoord.seek(to: 120.0, exact: false)
         XCTAssertGreaterThan(t2, t1)
-        XCTAssertFalse(tgCoord.evaluateTimeUpdate(12.0), "Stale pre-seek time must be blocked")
+        XCTAssertFalse(tgCoord.processClockTimeUpdate(12.0), "Stale pre-seek time must be blocked")
         XCTAssertEqual(tgCoord.seekStabilizer.pendingTargetSeconds, 120.0)
 
         let nextGen = tgCoord.prepareForStreamSwitch()
         XCTAssertGreaterThan(nextGen, tgGenBefore)
         XCTAssertNil(tgCoord.seekStabilizer.pendingTargetSeconds)
-        XCTAssertEqual(tgCoord.adaptiveBufferPolicy.currentForwardBufferDuration, 8.0)
+        XCTAssertEqual(tgCoord.adaptiveBufferPolicy.currentForwardBufferDuration, 1.5)
 
-        // 2. ParkAVPlayerCoordinator
-        let parkCoord = ParkAVPlayerCoordinator()
+        // 2. RelayAetherPlaybackCoordinator (Park repeated seek anti-snapback & observer settlement)
+        let parkCoord = RelayAetherPlaybackCoordinator()
         defer { parkCoord.stop() }
         let parkRecorder = ScrubTestRecorder()
-        parkCoord.onTimeUpdate = { sec, _ in parkRecorder.parkReportedTimes.append(sec) }
+        parkCoord.onTimeUpdate = { sec, _, _ in parkRecorder.parkReportedTimes.append(sec) }
 
         parkCoord.beginScrub()
-        XCTAssertFalse(parkCoord.processTimeUpdate(seconds: 5.0, duration: 180.0, now: 100.0))
+        XCTAssertFalse(parkCoord.processClockTimeUpdate(5.0, now: 100.0))
         parkCoord.endScrubWithoutSeek()
 
-        parkCoord.seek(to: 30.0, shouldResume: true)
-        parkCoord.seek(to: 110.0, shouldResume: true)
-        parkCoord.seek(to: 65.0, shouldResume: true)
-        XCTAssertEqual(parkCoord.currentPlaybackSeconds, 65.0)
+        parkCoord.seek(to: 30.0, exact: false, shouldResume: true)
+        parkCoord.seek(to: 110.0, exact: false, shouldResume: true)
+        parkCoord.seek(to: 65.0, exact: false, shouldResume: true)
+        XCTAssertEqual(parkCoord.currentTime, 65.0)
         // Stale periodic observer right after seek must be rejected
-        XCTAssertFalse(parkCoord.processTimeUpdate(seconds: 12.0, duration: 180.0, now: 100.5))
-        XCTAssertEqual(parkCoord.currentPlaybackSeconds, 65.0)
+        XCTAssertFalse(parkCoord.processClockTimeUpdate(12.0, now: 100.5))
+        XCTAssertEqual(parkCoord.currentTime, 65.0)
         XCTAssertTrue(parkRecorder.parkReportedTimes.isEmpty)
         // Observer arriving at target releases stabilizer
-        XCTAssertTrue(parkCoord.processTimeUpdate(seconds: 64.7, duration: 180.0, now: 101.0))
-        XCTAssertEqual(parkCoord.currentPlaybackSeconds, 64.7, accuracy: 0.01)
+        XCTAssertTrue(parkCoord.processClockTimeUpdate(64.7, now: 101.0))
+        XCTAssertEqual(parkCoord.currentTime, 64.7, accuracy: 0.01)
         XCTAssertEqual(parkRecorder.parkReportedTimes.last ?? -1, 64.7, accuracy: 0.01)
 
         // 3. ParkVoiceAudioEngine (scrub, subtitle tap seek, remote command, teardown cleanup)
@@ -378,6 +425,14 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         let landscapeMid = RelayScrubPreviewLayout.compute(progress: 0.5, trackWidth: 740, bubbleWidth: 160, edgePadding: 8)
         XCTAssertEqual(landscapeMid.clampedCenterX, 370.0, accuracy: 0.01)
         XCTAssertEqual(landscapeMid.arrowOffsetX, 0.0, accuracy: 0.01)
+
+        // Deterministic vertical lift above 44pt track (prevents popover overlapping track or bottom toolbar)
+        XCTAssertEqual(RelayScrubPreviewLayout.defaultTrackHeight, 44.0)
+        XCTAssertEqual(RelayScrubPreviewLayout.defaultVerticalGapAboveTrackBounds, 4.0)
+        XCTAssertEqual(RelayScrubPreviewLayout.verticalOffset(), -48.0, accuracy: 0.001)
+        XCTAssertEqual(RelayScrubPreviewLayout.verticalOffset(trackHeight: 50, gapAboveTrackBounds: 6), -56.0, accuracy: 0.001)
+        XCTAssertEqual(RelayScrubPreviewLayout.verticalOffset(trackHeight: .nan, gapAboveTrackBounds: .infinity), -48.0, accuracy: 0.001)
+        XCTAssertEqual(RelayScrubPreviewLayout.verticalOffset(trackHeight: -10, gapAboveTrackBounds: -4), 0.0, accuracy: 0.001)
     }
 
     @MainActor
@@ -485,7 +540,9 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
 
     @MainActor
     func testRelayVideoThumbnailProviderExtractsFramesFromSynthesizedMP4CachesLRUAndTripsCircuitBreaker() async throws {
-        // 1. Pure LRU capacity (32) eviction order
+        // 1. Pure LRU capacity (default 64, explicit 32) eviction order
+        XCTAssertEqual(RelayVideoThumbnailBucketPolicy().maxCapacity, 64)
+        XCTAssertEqual(RelayThumbnailLRUStore<Int, String>().capacity, 64)
         var lru = RelayThumbnailLRUStore<Int, String>(capacity: 32)
         for i in 0..<35 {
             lru.set(i, value: "frame-\(i)")
@@ -534,13 +591,13 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         XCTAssertFalse(provider.isGenerating)
         XCTAssertEqual(provider.currentThumbnail?.pngData(), firstThumb.pngData())
 
-        // 3. HLS (.m3u8) bypasses AVAssetImageGenerator immediately
+        // 3. HLS (.m3u8) bypasses AVAssetImageGenerator immediately and NEVER falls back to fake static cover poster
         let hlsAsset = AVURLAsset(url: try XCTUnwrap(URL(string: "https://example.com/live/master.m3u8")))
         provider.configure(asset: hlsAsset, enableFramePreview: true, fallbackPoster: poster)
         XCTAssertTrue(provider.isCircuitBroken)
-        XCTAssertTrue(provider.currentThumbnail === poster)
+        XCTAssertNil(provider.currentThumbnail, "Static cover poster must never be shown as a fake scrub thumbnail")
 
-        // 4. Consecutive failure circuit breaking (>= 2) on corrupt asset
+        // 4. Consecutive failure circuit breaking (>= 2) on corrupt asset (no fake poster fallback)
         let badURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("relay_corrupt_\(UUID().uuidString).mp4")
         try Data("not-a-valid-mp4".utf8).write(to: badURL)
@@ -559,7 +616,7 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         await provider.waitForPendingTask()
         XCTAssertEqual(provider.consecutiveFailureCount, 2)
         XCTAssertTrue(provider.isCircuitBroken)
-        XCTAssertTrue(provider.currentThumbnail === poster)
+        XCTAssertNil(provider.currentThumbnail, "Circuit-broken asset must show time/delta pill instead of static poster")
 
         // 5. Invalidate clears cache and resets state cleanly
         provider.invalidate()
@@ -585,36 +642,37 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
     func testRelayAdaptiveBufferPolicyStartupSteadyEscalationAndPlayerItemBinding() {
         var policy = RelayAdaptiveBufferPolicy()
 
-        // Startup reduces buffer from legacy 25s/30s down to 8s for faster TTFF
+        // Startup reduces buffer down to 1.5s for instant TTFF and instant post-seek playback
         XCTAssertEqual(policy.phase, .initial)
-        XCTAssertEqual(policy.currentForwardBufferDuration, 8.0)
+        XCTAssertEqual(policy.currentForwardBufferDuration, 1.5)
+        XCTAssertEqual(policy.steadyPlaybackThreshold, 2.0)
         XCTAssertTrue(policy.canUseNetworkResourcesForLiveStreamingWhilePaused)
 
-        // Steady playback >= 3.0s ramps up to 28s (within 25s-30s)
+        // Steady playback >= 2.0s ramps up to 30.0s
         _ = policy.notePlaybackProgress(isPlaying: true, isBuffering: false, now: 10.0)
         XCTAssertEqual(policy.phase, .initial)
-        _ = policy.notePlaybackProgress(isPlaying: true, isBuffering: false, now: 12.9)
+        _ = policy.notePlaybackProgress(isPlaying: true, isBuffering: false, now: 11.9)
         XCTAssertEqual(policy.phase, .initial)
-        let steadyBuffer = policy.notePlaybackProgress(isPlaying: true, isBuffering: false, now: 13.1)
+        let steadyBuffer = policy.notePlaybackProgress(isPlaying: true, isBuffering: false, now: 12.1)
         XCTAssertEqual(policy.phase, .steady)
-        XCTAssertEqual(steadyBuffer, 28.0)
+        XCTAssertEqual(steadyBuffer, 30.0)
 
-        // Stall elevates to 40s (within 35s-45s)
+        // Stall elevates to 45.0s
         let elevated = policy.noteStall()
         XCTAssertEqual(policy.phase, .elevated)
-        XCTAssertEqual(elevated, 40.0)
+        XCTAssertEqual(elevated, 45.0)
         XCTAssertEqual(policy.stallCount, 1)
 
         // Apply onto real AVPlayerItem
         let item = AVPlayerItem(url: URL(string: "https://example.com/video.mp4")!)
         policy.apply(to: item)
-        XCTAssertEqual(item.preferredForwardBufferDuration, 40.0)
+        XCTAssertEqual(item.preferredForwardBufferDuration, 45.0)
         XCTAssertTrue(item.canUseNetworkResourcesForLiveStreamingWhilePaused)
 
-        // Seek resets back to low-TTFF 8s
+        // Seek resets back to instant-TTFF 1.5s
         policy.noteSeek()
         XCTAssertEqual(policy.phase, .initial)
-        XCTAssertEqual(policy.currentForwardBufferDuration, 8.0)
+        XCTAssertEqual(policy.currentForwardBufferDuration, 1.5)
     }
 
     @MainActor
@@ -650,15 +708,22 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         XCTAssertFalse(RelayStreamRecoveryPolicy.shouldRunStallWatchdog(shouldPlayWhenReady: true, isBuffering: false, isScrubbing: false))
 
         // Verify coordinator-level watchdog stops when paused or scrubbing
-        let tgCoord = TgVideoPlayerCoordinator()
-        defer { tgCoord.stop() }
-        tgCoord.load(url: URL(string: "https://example.com/demo.mp4")!, initialSeekSeconds: 0, isDirectRange: true, playbackRate: 1.0)
-        XCTAssertTrue(tgCoord.isStallWatchdogActive)
-        tgCoord.beginScrub()
-        XCTAssertFalse(tgCoord.isStallWatchdogActive, "Watchdog must stop during scrubbing")
-        tgCoord.endScrubWithoutSeek()
-        tgCoord.shouldPlayWhenReady = false
-        XCTAssertFalse(tgCoord.isStallWatchdogActive, "Watchdog must stop when paused")
+        let coord = RelayAetherPlaybackCoordinator()
+        defer { coord.stop() }
+        coord.load(
+            url: URL(string: "http://127.0.0.1:1/demo.mp4")!,
+            startPosition: nil,
+            configuration: .preset(.telegramSparseRange),
+            playbackRate: 1.0
+        )
+        coord.evaluateStallWatchdog()
+        XCTAssertTrue(coord.isStallWatchdogActive)
+        coord.beginScrub()
+        XCTAssertFalse(coord.isStallWatchdogActive, "Watchdog must stop during scrubbing")
+        coord.endScrubWithoutSeek()
+        XCTAssertTrue(coord.isStallWatchdogActive, "Watchdog must resume after scrub ends while loading")
+        coord.shouldPlayWhenReady = false
+        XCTAssertFalse(coord.isStallWatchdogActive, "Watchdog must stop when paused")
     }
 
     @MainActor
@@ -668,16 +733,39 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         defaults.removePersistentDomain(forName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let requestCount = OSAllocatedUnfairLock(initialState: 0)
+        let prewarmRequestCount = OSAllocatedUnfairLock(initialState: 0)
+        let storyboardRequestCount = OSAllocatedUnfairLock(initialState: 0)
         MediaTestURLProtocol.setHandler { req in
-            requestCount.withLock { $0 += 1 }
+            let path = req.url?.path ?? ""
+            if path.hasPrefix("/api/tg/prewarm/") {
+                prewarmRequestCount.withLock { $0 += 1 }
+                let resp = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (resp, Data("{\"ok\":true}".utf8))
+            }
+            if path.hasPrefix("/api/tg/storyboard/") {
+                storyboardRequestCount.withLock { $0 += 1 }
+                let resp = HTTPURLResponse(
+                    url: req.url!,
+                    statusCode: 202,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                let body = #"{"status":"generating","cacheKey":"k","duration":60,"thumbWidth":160,"thumbHeight":90,"cols":0,"rows":0,"count":0,"intervalSeconds":0,"sheetUrl":null,"frames":[]}"#
+                return (resp, Data(body.utf8))
+            }
+            // Return 404 for /api/tg/media-ticket so AetherEngine client prewarm stays offline in unit tests.
             let resp = HTTPURLResponse(
                 url: req.url!,
-                statusCode: 200,
+                statusCode: 404,
                 httpVersion: nil,
                 headerFields: ["Content-Type": "application/json"]
             )!
-            return (resp, Data("{\"ok\":true}".utf8))
+            return (resp, Data("{\"error\":\"offline-test\"}".utf8))
         }
 
         let api = RelayAPI(
@@ -693,13 +781,28 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         XCTAssertFalse(store.triggerPrewarmVideo(chatId: -1001, messageId: 42, now: t0.addingTimeInterval(10)))
         XCTAssertTrue(store.triggerPrewarmVideo(chatId: -1001, messageId: 43, now: t0.addingTimeInterval(10)))
 
-        try await Task.sleep(for: .milliseconds(80))
-        XCTAssertEqual(requestCount.withLock { $0 }, 2)
+        let firstDeadline = Date().addingTimeInterval(2.0)
+        while Date() < firstDeadline && (prewarmRequestCount.withLock { $0 } < 2 || storyboardRequestCount.withLock { $0 } < 2) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(prewarmRequestCount.withLock { $0 }, 2)
+        XCTAssertEqual(storyboardRequestCount.withLock { $0 }, 2)
 
-        // After 30s cooldown expires, same video can be prewarmed again
-        XCTAssertTrue(store.triggerPrewarmVideo(chatId: -1001, messageId: 42, now: t0.addingTimeInterval(31)))
-        try await Task.sleep(for: .milliseconds(80))
-        XCTAssertEqual(requestCount.withLock { $0 }, 3)
+        // After 30s cooldown expires (and the first in-flight prewarm Task's defer clears inFlightPrewarmKeys),
+        // the same video can be prewarmed again.
+        let retriggerDeadline = Date().addingTimeInterval(2.0)
+        var retriggered = store.triggerPrewarmVideo(chatId: -1001, messageId: 42, now: t0.addingTimeInterval(31))
+        while !retriggered && Date() < retriggerDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+            retriggered = store.triggerPrewarmVideo(chatId: -1001, messageId: 42, now: t0.addingTimeInterval(31))
+        }
+        XCTAssertTrue(retriggered, "Prewarm must be allowed again once 30s cooldown expires and prior task settles")
+        let secondDeadline = Date().addingTimeInterval(2.0)
+        while Date() < secondDeadline && (prewarmRequestCount.withLock { $0 } < 3 || storyboardRequestCount.withLock { $0 } < 3) {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertEqual(prewarmRequestCount.withLock { $0 }, 3)
+        XCTAssertEqual(storyboardRequestCount.withLock { $0 }, 3)
     }
 
     // MARK: - Gate 2 Regression Guards (Duration Drop Reset & Coordinator Closure Release)
@@ -744,37 +847,52 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
 
     @MainActor
     func testVideoPlayerCoordinatorsReleaseExternalClosureReferencesOnStop() {
-        let tgCoord = TgVideoPlayerCoordinator()
-        weak var weakTgOwner: CoordinatorCallbackOwner?
+        let coord = RelayAetherPlaybackCoordinator()
+        weak var weakOwner: CoordinatorCallbackOwner?
         do {
             let owner = CoordinatorCallbackOwner()
-            weakTgOwner = owner
-            tgCoord.onTimeUpdate = { _, _, _ in _ = owner.tag }
-            tgCoord.onBufferingChanged = { _ in _ = owner.tag }
-            tgCoord.onError = { _ in _ = owner.tag }
-            tgCoord.onStallTimeout = { _ = owner.tag }
-            tgCoord.onPiPStopped = { _ = owner.tag }
-            tgCoord.onRestoreFromPiP = { _ = owner.tag }
+            weakOwner = owner
+            coord.onTimeUpdate = { _, _, _ in _ = owner.tag }
+            coord.onDurationChanged = { _ in _ = owner.tag }
+            coord.onBufferedTimeUpdate = { _ in _ = owner.tag }
+            coord.onBufferingChanged = { _ in _ = owner.tag }
+            coord.onPlaybackStateChanged = { _ in _ = owner.tag }
+            coord.onTelemetryUpdate = { _, _ in _ = owner.tag }
+            coord.onError = { _, _ in _ = owner.tag }
+            coord.onStallTimeout = { _ in _ = owner.tag }
+            coord.onPlaybackEnded = { _ = owner.tag }
+            coord.onPlaybackPausedExternally = { _ = owner.tag }
+            coord.onPlaybackResumedExternally = { _ = owner.tag }
+            coord.onPiPStarted = { _ = owner.tag }
+            coord.onPiPStopped = { _ = owner.tag }
+            coord.onRestoreFromPiP = { _ = owner.tag }
         }
-        XCTAssertNotNil(weakTgOwner, "Callbacks should retain owner before stop()")
-        tgCoord.stop()
-        XCTAssertNil(weakTgOwner, "TgVideoPlayerCoordinator.stop() must clear callback closures to break retain cycles")
+        XCTAssertNotNil(weakOwner, "Callbacks should retain owner before stop()")
+        coord.stop()
+        XCTAssertNil(weakOwner, "RelayAetherPlaybackCoordinator.stop() must clear all callback closures to break retain cycles")
 
-        let parkCoord = ParkAVPlayerCoordinator()
-        weak var weakParkOwner: CoordinatorCallbackOwner?
+        // Verify detachForPiP clears view callbacks immediately while preserving PiP restore/stop callbacks until stopActivePiP()
+        let pipCoord = RelayAetherPlaybackCoordinator()
+        weak var weakViewOwner: CoordinatorCallbackOwner?
+        weak var weakPiPHostOwner: CoordinatorCallbackOwner?
         do {
-            let owner = CoordinatorCallbackOwner()
-            weakParkOwner = owner
-            parkCoord.onTimeUpdate = { _, _ in _ = owner.tag }
-            parkCoord.onDurationChanged = { _ in _ = owner.tag }
-            parkCoord.onBufferedTimeUpdate = { _ in _ = owner.tag }
-            parkCoord.onBufferingChanged = { _ in _ = owner.tag }
-            parkCoord.onStreamFailed = { _ in _ = owner.tag }
-            parkCoord.onStreamStallTimeout = { _ in _ = owner.tag }
+            let viewOwner = CoordinatorCallbackOwner()
+            let pipHostOwner = CoordinatorCallbackOwner()
+            weakViewOwner = viewOwner
+            weakPiPHostOwner = pipHostOwner
+            pipCoord.onTimeUpdate = { _, _, _ in _ = viewOwner.tag }
+            pipCoord.onError = { _, _ in _ = viewOwner.tag }
+            pipCoord.detachForPiP(
+                onRestore: { _ = pipHostOwner.tag },
+                onStopped: { _ = pipHostOwner.tag }
+            )
         }
-        XCTAssertNotNil(weakParkOwner, "Callbacks should retain owner before stop()")
-        parkCoord.stop()
-        XCTAssertNil(weakParkOwner, "ParkAVPlayerCoordinator.stop() must clear callback closures to break retain cycles")
+        XCTAssertNil(weakViewOwner, "detachForPiP() must release view-scoped callbacks immediately")
+        XCTAssertNotNil(weakPiPHostOwner, "detachForPiP() should keep PiP host callbacks while PiP is active")
+        XCTAssertTrue(RelayAetherPlaybackCoordinator.activePiPCoordinator === pipCoord)
+        RelayAetherPlaybackCoordinator.stopActivePiP()
+        XCTAssertNil(RelayAetherPlaybackCoordinator.activePiPCoordinator)
+        XCTAssertNil(weakPiPHostOwner, "stopActivePiP() must tear down PiP host callbacks")
     }
 
     @MainActor
@@ -823,6 +941,403 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         XCTAssertFalse(RelayOrientationLock.allowLandscape)
     }
 
+    // MARK: - Storyboard 0ms Sprite Cropping, Retina Scale & Binary Search
+
+    @MainActor
+    func testRelayStoryboardManifestDecodingAndPreviewProviderZeroMsCroppingRetinaScaleAndBinarySearch() throws {
+        // 1. Decode exact server JSON contract for ready / generating / unavailable manifests
+        let readyJSON = """
+        {
+          "status": "ready",
+          "cacheKey": "doc_123456789",
+          "duration": 40,
+          "thumbWidth": 160,
+          "thumbHeight": 90,
+          "cols": 2,
+          "rows": 2,
+          "count": 4,
+          "intervalSeconds": 10,
+          "sheetUrl": "/api/tg/storyboard/-1001/77/sheet.jpg",
+          "frames": [
+            { "time": 20, "x": 0, "y": 90, "w": 160, "h": 90 },
+            { "time": 0, "x": 0, "y": 0, "w": 160, "h": 90 },
+            { "time": 30, "x": 160, "y": 90, "w": 160, "h": 90 },
+            { "time": 10, "x": 160, "y": 0, "w": 160, "h": 90 }
+          ]
+        }
+        """
+        let readyManifest = try JSONDecoder().decode(RelayStoryboardManifest.self, from: Data(readyJSON.utf8))
+        XCTAssertTrue(readyManifest.isReady)
+        XCTAssertFalse(readyManifest.isGenerating)
+        XCTAssertFalse(readyManifest.isUnavailable)
+        XCTAssertEqual(readyManifest.cacheKey, "doc_123456789")
+        XCTAssertEqual(readyManifest.cols, 2)
+        XCTAssertEqual(readyManifest.rows, 2)
+        XCTAssertEqual(readyManifest.count, 4)
+        XCTAssertEqual(readyManifest.sheetUrl, "/api/tg/storyboard/-1001/77/sheet.jpg")
+
+        let generatingJSON = #"{"status":"generating","cacheKey":"doc_1","duration":60,"thumbWidth":160,"thumbHeight":90,"cols":0,"rows":0,"count":0,"intervalSeconds":0,"sheetUrl":null,"frames":[]}"#
+        let generatingManifest = try JSONDecoder().decode(RelayStoryboardManifest.self, from: Data(generatingJSON.utf8))
+        XCTAssertTrue(generatingManifest.isGenerating)
+        XCTAssertFalse(generatingManifest.isReady)
+        XCTAssertNil(generatingManifest.sheetUrl)
+
+        let unavailableManifest = try JSONDecoder().decode(RelayStoryboardManifest.self, from: Data("{}".utf8))
+        XCTAssertTrue(unavailableManifest.isUnavailable)
+        XCTAssertFalse(unavailableManifest.isReady)
+
+        // 2. Pure binary search boundary and tie-break checks
+        let sortedFrames = readyManifest.frames.sorted { $0.time < $1.time }
+        XCTAssertNil(RelayStoryboardPreviewProvider.nearestFrameIndex(for: 5.0, in: []))
+        XCTAssertEqual(RelayStoryboardPreviewProvider.nearestFrameIndex(for: -5.0, in: sortedFrames), 0)
+        XCTAssertEqual(RelayStoryboardPreviewProvider.nearestFrameIndex(for: .nan, in: sortedFrames), 0)
+        XCTAssertEqual(RelayStoryboardPreviewProvider.nearestFrameIndex(for: 0.0, in: sortedFrames), 0)
+        XCTAssertEqual(RelayStoryboardPreviewProvider.nearestFrameIndex(for: 4.9, in: sortedFrames), 0)
+        XCTAssertEqual(RelayStoryboardPreviewProvider.nearestFrameIndex(for: 5.0, in: sortedFrames), 0)
+        XCTAssertEqual(RelayStoryboardPreviewProvider.nearestFrameIndex(for: 5.1, in: sortedFrames), 1)
+        XCTAssertEqual(RelayStoryboardPreviewProvider.nearestFrameIndex(for: 14.0, in: sortedFrames), 1)
+        XCTAssertEqual(RelayStoryboardPreviewProvider.nearestFrameIndex(for: 22.0, in: sortedFrames), 2)
+        XCTAssertEqual(RelayStoryboardPreviewProvider.nearestFrameIndex(for: 999.0, in: sortedFrames), 3)
+
+        // 3. 1x pixel-space sprite sheet slicing + index cache identity
+        let sprite1x = makeFourTileSpriteSheet(scale: 1.0)
+        let provider = RelayStoryboardPreviewProvider()
+        XCTAssertFalse(provider.isReady)
+        let revBefore = provider.revision
+
+        provider.load(manifest: readyManifest, spriteSheet: sprite1x)
+        XCTAssertTrue(provider.isReady)
+        XCTAssertEqual(provider.frameCount, 4)
+        XCTAssertEqual(provider.cacheKey, "doc_123456789")
+        XCTAssertGreaterThan(provider.revision, revBefore)
+
+        let slice0 = try XCTUnwrap(provider.frame(at: 0.5))
+        let slice1 = try XCTUnwrap(provider.frame(at: 10.2))
+        let slice2 = try XCTUnwrap(provider.frame(at: 20.1))
+        let slice3 = try XCTUnwrap(provider.frame(at: 35.0))
+        XCTAssertEqual(provider.cachedSliceCount, 4)
+        XCTAssertEqual(slice0.cgImage?.width, 160)
+        XCTAssertEqual(slice0.cgImage?.height, 90)
+        // Distinct tile colors verify accurate (x, y, w, h) cropping
+        let pngs = try [slice0, slice1, slice2, slice3].map { try XCTUnwrap($0.pngData()) }
+        XCTAssertEqual(Set(pngs).count, 4)
+        // Repeated lookup returns exact cached UIImage instance (0ms cache hit)
+        XCTAssertTrue(provider.frame(at: 1.0) === slice0)
+
+        // 4. @2x Retina sprite sheet (point-space rects 320x180 over 640x360 pixels)
+        let sprite2x = makeFourTileSpriteSheet(scale: 2.0)
+        let retinaProvider = RelayStoryboardPreviewProvider(manifest: readyManifest, spriteSheet: sprite2x)
+        let retinaSlice1 = try XCTUnwrap(retinaProvider.frame(at: 10.0))
+        XCTAssertEqual(retinaSlice1.scale, 2.0, accuracy: 0.001)
+        XCTAssertEqual(retinaSlice1.cgImage?.width, 320)
+        XCTAssertEqual(retinaSlice1.cgImage?.height, 180)
+        let retinaSlice2 = try XCTUnwrap(retinaProvider.frame(at: 20.0))
+        XCTAssertNotEqual(retinaSlice1.pngData(), retinaSlice2.pngData())
+
+        // 5. clear() releases slices and bumps revision
+        let revBeforeClear = provider.revision
+        provider.clear()
+        XCTAssertFalse(provider.isReady)
+        XCTAssertEqual(provider.frameCount, 0)
+        XCTAssertEqual(provider.cachedSliceCount, 0)
+        XCTAssertNil(provider.frame(at: 0))
+        XCTAssertGreaterThan(provider.revision, revBeforeClear)
+    }
+
+    // MARK: - 3-Tier Video Thumbnail Provider (Storyboard -> Custom Extractor -> Cooldown Recovery -> Cancellation Safety)
+
+    @MainActor
+    func testRelayVideoThumbnailProviderThreeTierPrioritySoftCooldownRecoveryAndCancellationSafety() async throws {
+        let clock = OSAllocatedUnfairLock<TimeInterval>(initialState: 100.0)
+        let provider = RelayVideoThumbnailProvider(
+            debounceDuration: .zero,
+            maxConsecutiveFailures: 2,
+            cacheCapacity: 64,
+            extractorCooldownThreshold: 3,
+            extractorCooldownBase: 1.0,
+            extractorCooldownMax: 4.0,
+            nowProvider: { clock.withLock { $0 } }
+        )
+        defer { provider.invalidate() }
+
+        let extractedCG = try XCTUnwrap(makeSolidTestImage(color: .systemOrange).cgImage)
+        let recoveredCG = try XCTUnwrap(makeSolidTestImage(color: .systemPurple).cgImage)
+        let extractor = MockScrubFrameExtractor(cacheIdentifier: "stream-a", initialImage: extractedCG)
+
+        // 1. Tier 2: Custom extractor populates 64-frame LRU and serves cache hits synchronously
+        provider.configure(asset: nil, enableFramePreview: true, storyboardProvider: nil, frameExtractor: extractor)
+        XCTAssertEqual(provider.activeResolutionTier, .customExtractor)
+
+        provider.requestThumbnail(at: 10.0, duration: 120.0)
+        await provider.waitForPendingTask()
+        XCTAssertEqual(extractor.callCount, 1)
+        let firstFrame = try XCTUnwrap(provider.currentThumbnail)
+        XCTAssertEqual(provider.cachedBucketCount, 1)
+
+        // Second request on same bucket hits LRU synchronously without calling extractor again
+        provider.requestThumbnail(at: 10.0, duration: 120.0)
+        XCTAssertEqual(extractor.callCount, 1)
+        XCTAssertTrue(provider.currentThumbnail === firstFrame)
+
+        // 2. Soft cooldown after 3 transient `nil` misses — NEVER permanently bricks and recovers after cooldown
+        extractor.setNextImage(nil)
+        for sec in [20.0, 30.0, 40.0] {
+            provider.requestThumbnail(at: sec, duration: 120.0)
+            await provider.waitForPendingTask()
+        }
+        XCTAssertEqual(extractor.callCount, 4)
+        XCTAssertTrue(provider.isExtractorInCooldown)
+        XCTAssertFalse(provider.isCircuitBroken, "Tier 2 extractor uses soft cooldown and must not permanently trip circuit breaker")
+
+        // Request while still inside 1.0s cooldown window is suppressed without hitting extractor
+        clock.withLock { $0 = 100.5 }
+        provider.requestThumbnail(at: 50.0, duration: 120.0)
+        await provider.waitForPendingTask()
+        XCTAssertEqual(extractor.callCount, 4)
+
+        // Advance clock past cooldown and restore frame availability -> auto-recovers
+        clock.withLock { $0 = 102.0 }
+        extractor.setNextImage(recoveredCG)
+        provider.requestThumbnail(at: 50.0, duration: 120.0)
+        await provider.waitForPendingTask()
+        XCTAssertEqual(extractor.callCount, 5)
+        XCTAssertFalse(provider.isExtractorInCooldown)
+        XCTAssertEqual(provider.consecutiveFailureCount, 0)
+        XCTAssertNotNil(provider.currentThumbnail)
+
+        // 3. Tier 1: Ready storyboard takes 0ms priority over Tier 2 extractor live mid-session
+        let storyboard = RelayStoryboardPreviewProvider()
+        provider.configure(asset: nil, enableFramePreview: true, storyboardProvider: storyboard, frameExtractor: extractor)
+        let manifest = RelayStoryboardManifest(
+            status: "ready",
+            cacheKey: "sb_tier1",
+            duration: 120,
+            thumbWidth: 160,
+            thumbHeight: 90,
+            cols: 2,
+            rows: 2,
+            count: 4,
+            intervalSeconds: 30,
+            sheetUrl: "/api/tg/storyboard/-1/1/sheet.jpg",
+            frames: [
+                RelayStoryboardFrame(time: 0, x: 0, y: 0, w: 160, h: 90),
+                RelayStoryboardFrame(time: 30, x: 160, y: 0, w: 160, h: 90),
+                RelayStoryboardFrame(time: 60, x: 0, y: 90, w: 160, h: 90),
+                RelayStoryboardFrame(time: 90, x: 160, y: 90, w: 160, h: 90),
+            ]
+        )
+        storyboard.load(manifest: manifest, spriteSheet: makeFourTileSpriteSheet(scale: 1.0))
+
+        let callsBeforeStoryboard = extractor.callCount
+        provider.requestThumbnail(at: 62.0, duration: 120.0)
+        XCTAssertEqual(provider.activeResolutionTier, .storyboard)
+        XCTAssertEqual(extractor.callCount, callsBeforeStoryboard, "Tier 1 storyboard must resolve in 0ms without invoking Tier 2 extractor")
+        XCTAssertNotNil(provider.currentThumbnail)
+
+        // 4. Cancellation/interruption error classification (must not count as decode failures)
+        XCTAssertTrue(RelayVideoThumbnailProvider.isCancellationOrInterruptionError(CancellationError()))
+        XCTAssertTrue(RelayVideoThumbnailProvider.isCancellationOrInterruptionError(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)))
+        XCTAssertTrue(RelayVideoThumbnailProvider.isCancellationOrInterruptionError(NSError(domain: AVFoundationErrorDomain, code: AVError.Code.operationInterrupted.rawValue)))
+        XCTAssertTrue(RelayVideoThumbnailProvider.isCancellationOrInterruptionError(NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)))
+        let wrappedCancel = NSError(
+            domain: "WrapperDomain",
+            code: 99,
+            userInfo: [NSUnderlyingErrorKey: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled)]
+        )
+        XCTAssertTrue(RelayVideoThumbnailProvider.isCancellationOrInterruptionError(wrappedCancel))
+        XCTAssertFalse(RelayVideoThumbnailProvider.isCancellationOrInterruptionError(NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut)))
+    }
+
+    // MARK: - Seek Tolerance Config (Fast Keyframe vs Frame-Exact)
+
+    func testRelayVideoSeekConfigTolerancesAndPreferredHelper() {
+        XCTAssertEqual(RelayVideoSeekConfig.fastKeyframe.toleranceBeforeSeconds, 2.0)
+        XCTAssertEqual(RelayVideoSeekConfig.fastKeyframe.toleranceAfterSeconds, 2.0)
+        XCTAssertFalse(RelayVideoSeekConfig.fastKeyframe.isExact)
+        XCTAssertEqual(RelayVideoSeekConfig.fastKeyframe.toleranceBefore, CMTime(seconds: 2.0, preferredTimescale: 600))
+        XCTAssertEqual(RelayVideoSeekConfig.fastKeyframe.toleranceAfter, CMTime(seconds: 2.0, preferredTimescale: 600))
+
+        XCTAssertEqual(RelayVideoSeekConfig.exact.toleranceBeforeSeconds, 0.0)
+        XCTAssertEqual(RelayVideoSeekConfig.exact.toleranceAfterSeconds, 0.0)
+        XCTAssertTrue(RelayVideoSeekConfig.exact.isExact)
+        XCTAssertEqual(RelayVideoSeekConfig.exact.toleranceBefore, .zero)
+        XCTAssertEqual(RelayVideoSeekConfig.exact.toleranceAfter, .zero)
+
+        XCTAssertEqual(RelayVideoSeekConfig.preferred(exact: false), .fastKeyframe)
+        XCTAssertEqual(RelayVideoSeekConfig.preferred(exact: true), .exact)
+
+        let sanitized = RelayVideoSeekConfig(toleranceBeforeSeconds: -5.0, toleranceAfterSeconds: .nan)
+        XCTAssertEqual(sanitized.toleranceBeforeSeconds, 0.0)
+        XCTAssertEqual(sanitized.toleranceAfterSeconds, 0.0)
+        XCTAssertTrue(sanitized.isExact)
+    }
+
+    // MARK: - AetherEngine Space-for-Time Configuration Presets, Telemetry Bridge & Coordinator State
+
+    func testRelayAetherLoadConfigurationPresetsAutoDetectAndLoadOptionsMapping() throws {
+        // 1. Telegram sparse-range preset (space-for-time full VOD disk prebuffer)
+        let tgSparse = RelayAetherLoadConfiguration.preset(
+            .telegramSparseRange,
+            httpHeaders: ["X-Relay-Test": "1"],
+            autoplay: true,
+            declaredDurationSeconds: 180.0
+        )
+        XCTAssertFalse(tgSparse.nativeRemoteHLS)
+        XCTAssertFalse(tgSparse.sequentialOrigin)
+        XCTAssertEqual(tgSparse.forwardBufferSegments, Int.max)
+        XCTAssertEqual(tgSparse.vodSegmentDuration, 2.0)
+        XCTAssertTrue(tgSparse.vodStartsPromptly)
+        XCTAssertTrue(tgSparse.progressiveSegmentDelivery)
+        XCTAssertTrue(tgSparse.retainsSessionCacheAfterStop)
+        XCTAssertEqual(tgSparse.probesize, 512 * 1024)
+        XCTAssertEqual(tgSparse.maxAnalyzeDuration, 800_000)
+        XCTAssertEqual(tgSparse.sourceTailPrefetchBytes, 256 * 1024)
+
+        let tgOpts = tgSparse.makeLoadOptions()
+        XCTAssertEqual(tgOpts.httpHeaders, ["X-Relay-Test": "1"])
+        XCTAssertFalse(tgOpts.nativeRemoteHLS)
+        XCTAssertEqual(tgOpts.forwardBufferSegments, Int.max)
+        XCTAssertEqual(tgOpts.vodSegmentDuration, 2.0)
+        XCTAssertTrue(tgOpts.vodStartsPromptly)
+        XCTAssertTrue(tgOpts.progressiveSegmentDelivery)
+        XCTAssertTrue(tgOpts.retainsSessionCacheAfterStop)
+        XCTAssertEqual(tgOpts.probesize, 512 * 1024)
+        XCTAssertEqual(tgOpts.maxAnalyzeDuration, 800_000)
+        XCTAssertEqual(tgOpts.sourceTailPrefetchBytes, 256 * 1024)
+        XCTAssertEqual(tgOpts.declaredDurationSeconds, 180.0)
+        XCTAssertEqual(tgOpts.softwarePacketCacheStorage, .automatic)
+        XCTAssertTrue(tgOpts.autoplay)
+
+        // 2. Telegram remux emergency fallback (sequential forward-only origin)
+        let tgRemux = RelayAetherLoadConfiguration.preset(.telegramRemuxFallback)
+        XCTAssertTrue(tgRemux.sequentialOrigin)
+        XCTAssertFalse(tgRemux.retainsSessionCacheAfterStop)
+        XCTAssertNil(tgRemux.sourceTailPrefetchBytes)
+        XCTAssertTrue(tgRemux.makeLoadOptions().sequentialOrigin)
+
+        // 3. Park remote HLS preset (`nativeRemoteHLS = true` bypass for ParkHLSCacheProxy / .m3u8)
+        let parkHLS = RelayAetherLoadConfiguration.preset(
+            .parkRemoteHLS,
+            httpHeaders: ["Referer": "https://park.example/"]
+        )
+        XCTAssertTrue(parkHLS.nativeRemoteHLS)
+        XCTAssertEqual(parkHLS.nativeRemoteHLSReadinessBudgetSeconds, 45.0)
+        XCTAssertFalse(parkHLS.generatesBackgroundScrubPreviews)
+        let hlsOpts = parkHLS.makeLoadOptions()
+        XCTAssertTrue(hlsOpts.nativeRemoteHLS)
+        XCTAssertEqual(hlsOpts.httpHeaders["Referer"], "https://park.example/")
+
+        // 4. Park direct stream & local file presets
+        let parkDirect = RelayAetherLoadConfiguration.preset(.parkDirectStream)
+        XCTAssertFalse(parkDirect.nativeRemoteHLS)
+        XCTAssertEqual(parkDirect.probesize, 1_024 * 1024)
+        XCTAssertEqual(parkDirect.maxAnalyzeDuration, 1_200_000)
+        XCTAssertTrue(parkDirect.generatesBackgroundScrubPreviews)
+
+        let local = RelayAetherLoadConfiguration.preset(.localFile)
+        XCTAssertTrue(local.httpHeaders.isEmpty)
+        XCTAssertNil(local.probesize)
+        XCTAssertNil(local.maxAnalyzeDuration)
+        XCTAssertFalse(local.retainsSessionCacheAfterStop)
+
+        // 5. Never forward `0` to FFmpeg `maxAnalyzeDuration` / `probesize` or NaN to `declaredDurationSeconds`
+        let sanitized = RelayAetherLoadConfiguration(
+            probesize: 0,
+            maxAnalyzeDuration: 0,
+            sourceTailPrefetchBytes: -128,
+            declaredDurationSeconds: .nan
+        )
+        XCTAssertNil(sanitized.probesize)
+        XCTAssertNil(sanitized.maxAnalyzeDuration)
+        XCTAssertNil(sanitized.sourceTailPrefetchBytes)
+        XCTAssertNil(sanitized.declaredDurationSeconds)
+        XCTAssertNil(sanitized.makeLoadOptions().maxAnalyzeDuration)
+
+        // 6. Auto-detection routes file URLs, `.m3u8`, and direct streams accurately
+        let fileAuto = RelayAetherLoadConfiguration.autoDetect(url: URL(fileURLWithPath: "/tmp/demo.mp4"))
+        XCTAssertFalse(fileAuto.nativeRemoteHLS)
+        XCTAssertFalse(fileAuto.retainsSessionCacheAfterStop)
+
+        let hlsAuto = RelayAetherLoadConfiguration.autoDetect(
+            url: try XCTUnwrap(URL(string: "http://127.0.0.1:45000/s/abc/pl/p0.m3u8"))
+        )
+        XCTAssertTrue(hlsAuto.nativeRemoteHLS)
+
+        let directAuto = RelayAetherLoadConfiguration.autoDetect(
+            url: try XCTUnwrap(URL(string: "https://cdn.example.com/movie.mkv"))
+        )
+        XCTAssertFalse(directAuto.nativeRemoteHLS)
+        XCTAssertTrue(directAuto.retainsSessionCacheAfterStop)
+    }
+
+    @MainActor
+    func testRelayAetherTelemetryBridgeLiveSpeedTrackerAndCoordinatorControls() {
+        // 1. Telemetry unit conversions (Mbps -> B/s and bps) & nil handling
+        XCTAssertEqual(RelayAetherTelemetryBridge.bytesPerSecond(fromMbps: 8.0) ?? 0, 1_000_000.0, accuracy: 0.01)
+        XCTAssertNil(RelayAetherTelemetryBridge.bytesPerSecond(fromMbps: nil))
+        XCTAssertNil(RelayAetherTelemetryBridge.bytesPerSecond(fromMbps: 0))
+        XCTAssertNil(RelayAetherTelemetryBridge.bytesPerSecond(fromMbps: -2.0))
+        XCTAssertNil(RelayAetherTelemetryBridge.bytesPerSecond(fromMbps: .nan))
+        XCTAssertNil(RelayAetherTelemetryBridge.bytesPerSecond(fromMbps: .infinity))
+
+        XCTAssertEqual(RelayAetherTelemetryBridge.bitsPerSecond(fromMbps: 2.5) ?? 0, 2_500_000.0, accuracy: 0.01)
+        XCTAssertNil(RelayAetherTelemetryBridge.bitsPerSecond(fromMbps: nil))
+        XCTAssertEqual(RelayAetherTelemetryBridge.sample(from: nil, route: .loopback), .idle)
+        XCTAssertEqual(RelayAetherTelemetryBridge.sample(from: nil, route: .remoteBypass), .idle)
+
+        // 2. RelayThroughputEstimator.recordInstantRate EMA + stall zeroing
+        var estimator = RelayThroughputEstimator(smoothingAlpha: 0.5, stallTimeout: 2.0)
+        XCTAssertEqual(estimator.recordInstantRate(2_000_000, at: 10.0), 2_000_000, accuracy: 0.01)
+        XCTAssertEqual(estimator.recordInstantRate(4_000_000, at: 10.5), 3_000_000, accuracy: 0.01)
+        // Idle past stallTimeout zeros out cleanly
+        XCTAssertEqual(estimator.recordInstantRate(0, at: 13.0), 0.0, accuracy: 0.01)
+
+        // 3. RelayLiveSpeedTracker external push & cumulative byte feeds
+        let tracker = RelayLiveSpeedTracker()
+        tracker.ingestExternalThroughput(bytesPerSecond: 1_572_864, at: 20.0) // 1.5 MB/s
+        XCTAssertEqual(tracker.bytesPerSecond, 1_572_864, accuracy: 1.0)
+        XCTAssertEqual(tracker.formattedSpeed, "1.5 MB/s")
+
+        tracker.reset()
+        XCTAssertEqual(tracker.bytesPerSecond, 0)
+        XCTAssertNil(tracker.formattedSpeed)
+
+        tracker.ingestExternalTotalBytes(1_048_576, at: 30.0)
+        tracker.ingestExternalTotalBytes(3_145_728, at: 31.0) // +2.0 MB in 1.0s
+        XCTAssertEqual(tracker.bytesPerSecond, 2_097_152, accuracy: 1.0)
+        XCTAssertEqual(tracker.formattedSpeed, "2.0 MB/s")
+
+        // 4. Coordinator state: gravity, preferredRate, temporary boost, remux offset math & nil telemetry
+        let coord = RelayAetherPlaybackCoordinator()
+        defer { coord.stop() }
+        coord.bindSpeedTracker(tracker)
+
+        XCTAssertEqual(coord.videoGravity, .resizeAspect)
+        coord.videoGravity = .resizeAspectFill
+        XCTAssertEqual(coord.videoGravity, .resizeAspectFill)
+
+        coord.setPreferredRate(1.5)
+        XCTAssertEqual(coord.preferredRate, 1.5, accuracy: 0.001)
+        XCTAssertEqual(coord.effectiveRate, 1.5, accuracy: 0.001)
+
+        coord.beginTemporaryBoost(rate: 2.0)
+        XCTAssertEqual(coord.temporaryBoostRate ?? 0, 2.0, accuracy: 0.001)
+        XCTAssertEqual(coord.effectiveRate, 2.0, accuracy: 0.001)
+        coord.endTemporaryBoost(restorePlaying: true)
+        XCTAssertNil(coord.temporaryBoostRate)
+        XCTAssertEqual(coord.effectiveRate, 1.5, accuracy: 0.001)
+
+        coord.isUsingRemux = true
+        coord.remuxBaseOffset = 45.0
+        coord.lastKnownDuration = 300.0
+        _ = coord.processClockTimeUpdate(12.5, now: 50.0)
+        XCTAssertEqual(coord.effectiveCurrentSeconds, 57.5, accuracy: 0.01)
+        XCTAssertEqual(coord.effectiveDurationSeconds, 300.0, accuracy: 0.01)
+
+        XCTAssertEqual(coord.ingestLiveTelemetry(nil, route: .loopback, now: 60.0), 0.0, accuracy: 0.01)
+        XCTAssertNil(coord.formattedLiveSpeed)
+    }
+
     // MARK: - Helpers
 
     @MainActor
@@ -855,6 +1370,22 @@ final class MediaPlayerScrubAndResilienceTests: XCTestCase {
         return renderer.image { ctx in
             color.setFill()
             ctx.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }
+    }
+
+    private func makeFourTileSpriteSheet(scale: CGFloat) -> UIImage {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 320, height: 180), format: format)
+        return renderer.image { ctx in
+            UIColor.systemRed.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 90))
+            UIColor.systemGreen.setFill()
+            ctx.fill(CGRect(x: 160, y: 0, width: 160, height: 90))
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 90, width: 160, height: 90))
+            UIColor.systemYellow.setFill()
+            ctx.fill(CGRect(x: 160, y: 90, width: 160, height: 90))
         }
     }
 

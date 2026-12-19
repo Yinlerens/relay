@@ -21,15 +21,27 @@ function tryEnableWindowsSparse(filePath: string): Promise<boolean> {
 }
 
 export const SPARSE_BLOCK_SIZE = 512 * 1024; // 512 KB (divides 1 MB, 4096-aligned for MTProto)
-const DEFAULT_READAHEAD_BLOCKS = 64; // 64 * 512 KB = 32 MB sliding window ahead of playhead
-const DEFAULT_STREAM_WORKERS = 8; // 8 concurrent block workers per active stream
-const DEFAULT_HOT_RAM_BLOCKS = 96; // 96 * 512 KB = 48 MB hot in-memory ring cache
-const HEAD_PREWARM_BLOCKS = 4; // First 2 MB (ftyp + faststart moov + initial keyframes)
-const TAIL_PREWARM_BLOCKS = 3; // Last 1.5 MB (EOF moov atom for unoptimized/document MP4s)
+export const DEFAULT_READAHEAD_BLOCKS = 128; // 128 * 512 KB = 64 MB sliding window ahead of playhead
+export const DEFAULT_STREAM_WORKERS = 12; // 12 concurrent block workers per active stream
+export const DEFAULT_HOT_RAM_BLOCKS = 256; // 256 * 512 KB = 128 MB hot in-memory ring cache
+export const HEAD_PREWARM_BLOCKS = 8; // First 4 MB (ftyp + faststart moov + initial keyframes)
+export const TAIL_PREWARM_BLOCKS = 4; // Last 2 MB (EOF moov atom for unoptimized/document MP4s)
+const INITIAL_STREAM_READAHEAD_BLOCKS = 32; // 32 * 512 KB = 16 MB immediate readahead on seek/start
+const DEFAULT_BACKGROUND_FILL_MAX_FILE_BYTES = 2 * 1024 * 1024 * 1024; // 2 GB max for eager full-file fill
+const DEFAULT_BACKGROUND_FILL_WORKERS = 3; // 3 low-priority idle workers for background fill
+const DEFAULT_BACKGROUND_YIELD_GRACE_MS = 40;
+const MAX_BG_FILL_CONSECUTIVE_TRANSIENT_FAILURES = 6;
 const MAX_TRANSIENT_BLOCK_RETRIES = 2;
 const TRANSIENT_RETRY_BASE_MS = [40, 120] as const;
 const MAX_CIRCUIT_BREAKER_PREFETCH_FAILURES = 8;
-const MAX_COALESCED_DISK_READ_BLOCKS = 4; // 4 * 512 KB = 2 MB per coalesced fh.read
+export const MAX_COALESCED_DISK_READ_BLOCKS = 8; // 8 * 512 KB = 4 MB per coalesced fh.read
+
+class BackgroundPreemptedError extends Error {
+  constructor() {
+    super("Background fetch preempted by foreground stream");
+    this.name = "BackgroundPreemptedError";
+  }
+}
 
 const TRANSIENT_ERROR_CODES = new Set([
   "ETIMEDOUT",
@@ -156,6 +168,15 @@ interface InFlightBlock {
   persistPromise: Promise<void> | null;
   controller: AbortController;
   waiters: number;
+  foregroundWaiters: number;
+  isBackgroundOnly: boolean;
+  preempted: boolean;
+  keepInHotRam: boolean;
+}
+
+interface BackgroundFillState {
+  controller: AbortController;
+  promise: Promise<void>;
 }
 
 interface SparseEntry {
@@ -172,7 +193,9 @@ interface SparseEntry {
   handlePromise: Promise<fs.promises.FileHandle> | null;
   handle: fs.promises.FileHandle | null;
   inFlight: Map<number, InFlightBlock>;
+  settlingFlights: Set<InFlightBlock>;
   pendingDiskWrites: Set<Promise<void>>;
+  bgFill: BackgroundFillState | null;
   activeReaders: number;
   metaDirty: boolean;
   metaSaveTimer: NodeJS.Timeout | null;
@@ -297,12 +320,21 @@ function writeFileAtomicSync(filePath: string, content: string): void {
   }
 }
 
+export interface BackgroundFillOptions {
+  maxBytes?: number;
+  startBlock?: number;
+}
+
 export interface SparseVideoCacheOptions {
   cacheDir: string;
   maxBytes?: number;
   readaheadBlocks?: number;
   streamWorkers?: number;
   hotRamBlocks?: number;
+  backgroundFillMaxFileBytes?: number;
+  backgroundFillWorkers?: number;
+  backgroundYieldGraceMs?: number;
+  autoBackgroundFill?: boolean;
 }
 
 export class SparseVideoCache {
@@ -311,11 +343,19 @@ export class SparseVideoCache {
   private readonly readaheadBlocks: number;
   private readonly streamWorkers: number;
   private readonly hotRamBlocks: number;
+  private readonly backgroundFillMaxFileBytes: number;
+  private readonly backgroundFillWorkers: number;
+  private readonly backgroundYieldGraceMs: number;
+  private readonly autoBackgroundFill: boolean;
 
   private readonly entries = new Map<string, SparseEntry>();
   private readonly hotRam = new Map<string, Buffer>();
   private readonly pendingEvictions = new Map<string, Promise<void>>();
   private readonly activeStreamAborters = new Set<() => void>();
+  private readonly foregroundIdleWaiters = new Set<() => void>();
+  private foregroundFetchesInFlight = 0;
+  private foregroundIdleTimer: NodeJS.Timeout | null = null;
+  private activeBgFillKey: string | null = null;
   private evictionInFlight: Promise<void> | null = null;
   private evictionRecheckProtectKey: string | null = null;
   private activeStreamsCount = 0;
@@ -328,6 +368,17 @@ export class SparseVideoCache {
     this.readaheadBlocks = options.readaheadBlocks ?? DEFAULT_READAHEAD_BLOCKS;
     this.streamWorkers = options.streamWorkers ?? DEFAULT_STREAM_WORKERS;
     this.hotRamBlocks = options.hotRamBlocks ?? DEFAULT_HOT_RAM_BLOCKS;
+    this.backgroundFillMaxFileBytes =
+      options.backgroundFillMaxFileBytes ?? DEFAULT_BACKGROUND_FILL_MAX_FILE_BYTES;
+    this.backgroundFillWorkers = Math.max(
+      1,
+      Math.trunc(options.backgroundFillWorkers ?? DEFAULT_BACKGROUND_FILL_WORKERS)
+    );
+    this.backgroundYieldGraceMs =
+      typeof options.backgroundYieldGraceMs === "number" && options.backgroundYieldGraceMs >= 0
+        ? options.backgroundYieldGraceMs
+        : DEFAULT_BACKGROUND_YIELD_GRACE_MS;
+    this.autoBackgroundFill = Boolean(options.autoBackgroundFill);
     this.hydrateFromDisk();
   }
 
@@ -337,6 +388,137 @@ export class SparseVideoCache {
 
   get quotaBytes(): number {
     return this.maxBytes;
+  }
+
+  isForegroundBusy(): boolean {
+    return this.foregroundFetchesInFlight > 0;
+  }
+
+  isFullyCached(cacheKey: string): boolean {
+    const entry = this.entries.get(cacheKey);
+    if (!entry || entry.evicted) return false;
+    return entry.downloadedBlocks >= entry.totalBlocks;
+  }
+
+  getCachedFilePath(cacheKey: string): string | null {
+    const entry = this.entries.get(cacheKey);
+    if (
+      !entry ||
+      entry.evicted ||
+      entry.downloadedBlocks < entry.totalBlocks ||
+      entry.pendingDiskWrites.size > 0
+    ) {
+      return null;
+    }
+    return fs.existsSync(entry.partPath) ? entry.partPath : null;
+  }
+
+  getEntryStats(cacheKey: string): {
+    downloadedBlocks: number;
+    totalBlocks: number;
+    isComplete: boolean;
+    isBackgroundFilling: boolean;
+  } | null {
+    const entry = this.entries.get(cacheKey);
+    if (!entry || entry.evicted) return null;
+    return {
+      downloadedBlocks: entry.downloadedBlocks,
+      totalBlocks: entry.totalBlocks,
+      isComplete: entry.downloadedBlocks >= entry.totalBlocks,
+      isBackgroundFilling: entry.bgFill !== null,
+    };
+  }
+
+  private incrementForegroundDemand(): void {
+    this.foregroundFetchesInFlight += 1;
+    if (this.foregroundIdleTimer) {
+      clearTimeout(this.foregroundIdleTimer);
+      this.foregroundIdleTimer = null;
+    }
+    this.preemptBackgroundOnlyFlights();
+  }
+
+  private decrementForegroundDemand(): void {
+    this.foregroundFetchesInFlight = Math.max(0, this.foregroundFetchesInFlight - 1);
+    if (this.foregroundFetchesInFlight === 0 && this.foregroundIdleWaiters.size > 0) {
+      if (this.backgroundYieldGraceMs <= 0 || this.closed) {
+        this.notifyForegroundIdle();
+      } else if (!this.foregroundIdleTimer) {
+        this.foregroundIdleTimer = setTimeout(() => {
+          this.foregroundIdleTimer = null;
+          if (this.foregroundFetchesInFlight === 0 || this.closed) {
+            this.notifyForegroundIdle();
+          }
+        }, this.backgroundYieldGraceMs);
+        this.foregroundIdleTimer.unref?.();
+      }
+    }
+  }
+
+  private notifyForegroundIdle(): void {
+    if (this.foregroundIdleWaiters.size === 0) return;
+    const waiters = Array.from(this.foregroundIdleWaiters);
+    this.foregroundIdleWaiters.clear();
+    for (const wake of waiters) {
+      try {
+        wake();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private preemptBackgroundOnlyFlights(): void {
+    for (const entry of this.entries.values()) {
+      for (const [blockIdx, flight] of Array.from(entry.inFlight.entries())) {
+        if (flight.isBackgroundOnly && flight.foregroundWaiters === 0) {
+          flight.preempted = true;
+          entry.inFlight.delete(blockIdx);
+          flight.controller.abort();
+        }
+      }
+    }
+  }
+
+  waitForForegroundIdle(signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException("Aborted", "AbortError"));
+    }
+    if (this.closed || (this.foregroundFetchesInFlight === 0 && !this.foregroundIdleTimer)) {
+      return Promise.resolve();
+    }
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const wake = () => {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = () => {
+        if (settled) return;
+        settled = true;
+        this.foregroundIdleWaiters.delete(wake);
+        reject(new DOMException("Aborted", "AbortError"));
+      };
+      this.foregroundIdleWaiters.add(wake);
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (this.closed || (this.foregroundFetchesInFlight === 0 && !this.foregroundIdleTimer)) {
+        this.foregroundIdleWaiters.delete(wake);
+        wake();
+      }
+    });
+  }
+
+  private hasForegroundInFlight(entry: SparseEntry): boolean {
+    for (const flight of entry.inFlight.values()) {
+      if (!flight.isBackgroundOnly || flight.foregroundWaiters > 0) {
+        return true;
+      }
+    }
+    return false;
   }
 
   get usedBytes(): number {
@@ -411,7 +593,9 @@ export class SparseVideoCache {
                 handlePromise: null,
                 handle: null,
                 inFlight: new Map(),
+                settlingFlights: new Set(),
                 pendingDiskWrites: new Set(),
+                bgFill: null,
                 activeReaders: 0,
                 metaDirty: false,
                 metaSaveTimer: null,
@@ -486,7 +670,9 @@ export class SparseVideoCache {
       handlePromise: null,
       handle: null,
       inFlight: new Map(),
+      settlingFlights: new Set(),
       pendingDiskWrites: new Set(),
+      bgFill: null,
       activeReaders: 0,
       metaDirty: true,
       metaSaveTimer: null,
@@ -650,13 +836,19 @@ export class SparseVideoCache {
                 !e.evicted &&
                 e.cacheKey !== currentProtectKey &&
                 e.activeReaders === 0 &&
-                e.inFlight.size === 0
+                !this.hasForegroundInFlight(e)
             )
             .sort((a, b) => a.lastAccessedAt - b.lastAccessedAt);
 
           for (const victim of candidates) {
             if (this.closed || this.usedBytes <= this.maxBytes * 0.9) break;
-            if (victim.evicted || victim.activeReaders > 0 || victim.inFlight.size > 0) continue;
+            if (
+              victim.evicted ||
+              victim.activeReaders > 0 ||
+              this.hasForegroundInFlight(victim)
+            ) {
+              continue;
+            }
             await this.evictEntry(victim);
           }
         }
@@ -684,6 +876,12 @@ export class SparseVideoCache {
       clearTimeout(entry.metaSaveTimer);
       entry.metaSaveTimer = null;
     }
+    if (entry.bgFill) {
+      entry.bgFill.controller.abort();
+    }
+    if (this.activeBgFillKey === entry.cacheKey) {
+      this.activeBgFillKey = null;
+    }
     for (const key of Array.from(this.hotRam.keys())) {
       if (key.startsWith(`${entry.cacheKey}:`)) {
         this.hotRam.delete(key);
@@ -696,13 +894,22 @@ export class SparseVideoCache {
         await prevEviction.catch(() => {});
       }
 
-      // Abort and await all in-flight block fetches and pending disk writes before closing the handle / removing files
-      const flights = Array.from(entry.inFlight.values());
+      if (entry.bgFill) {
+        entry.bgFill.controller.abort();
+        await entry.bgFill.promise.catch(() => {});
+      }
+
+      // Abort and await all active and settling in-flight block fetches and pending disk writes
+      // before closing the handle / removing files.
+      const flights = new Set<InFlightBlock>([
+        ...entry.inFlight.values(),
+        ...entry.settlingFlights,
+      ]);
       for (const flight of flights) {
         flight.controller.abort();
       }
-      if (flights.length > 0) {
-        await Promise.allSettled(flights.map((f) => f.promise));
+      if (flights.size > 0) {
+        await Promise.allSettled(Array.from(flights).map((f) => f.promise));
       }
       if (entry.pendingDiskWrites.size > 0) {
         await Promise.allSettled(Array.from(entry.pendingDiskWrites));
@@ -746,6 +953,7 @@ export class SparseVideoCache {
   ): Promise<Buffer> {
     return this.ensureBlockInternal(desc, blockIndex, callerSignal, {
       deferPersist: false,
+      priority: "foreground",
     });
   }
 
@@ -756,6 +964,8 @@ export class SparseVideoCache {
     opts?: {
       deferPersist?: boolean;
       onTransientRetry?: () => void;
+      priority?: "foreground" | "background";
+      skipHotRam?: boolean;
     }
   ): Promise<Buffer> {
     if (this.closed) {
@@ -775,7 +985,11 @@ export class SparseVideoCache {
       }
     }
     const entry = this.getOrCreateEntry(desc);
-    entry.lastAccessedAt = Date.now();
+    const isBackground = opts?.priority === "background";
+    const skipHotRam = Boolean(opts?.skipHotRam);
+    if (!isBackground) {
+      entry.lastAccessedAt = Date.now();
+    }
     if (blockIndex < 0 || blockIndex >= entry.totalBlocks) {
       throw new RangeError(`Invalid block index ${blockIndex}/${entry.totalBlocks}`);
     }
@@ -783,7 +997,9 @@ export class SparseVideoCache {
     const expectedLen = this.blockLength(entry, blockIndex);
     const deferPersist = Boolean(opts?.deferPersist);
 
-    const ramHit = this.getHotRam(entry.cacheKey, blockIndex);
+    const ramHit = isBackground
+      ? this.hotRam.get(`${entry.cacheKey}:${blockIndex}`)
+      : this.getHotRam(entry.cacheKey, blockIndex);
     if (ramHit && ramHit.length === expectedLen) {
       if (!deferPersist && !hasBit(entry.bitset, blockIndex) && entry.pendingDiskWrites.size > 0) {
         await Promise.allSettled(Array.from(entry.pendingDiskWrites));
@@ -796,6 +1012,9 @@ export class SparseVideoCache {
     }
 
     if (hasBit(entry.bitset, blockIndex)) {
+      if (isBackground && skipHotRam) {
+        return Buffer.alloc(0);
+      }
       const fh = await this.ensureHandle(entry);
       const buf = Buffer.allocUnsafe(expectedLen);
       const offset = blockIndex * SPARSE_BLOCK_SIZE;
@@ -806,13 +1025,22 @@ export class SparseVideoCache {
         totalRead += bytesRead;
       }
       if (totalRead === expectedLen) {
-        this.putHotRam(entry.cacheKey, blockIndex, buf);
+        if (!skipHotRam) {
+          this.putHotRam(entry.cacheKey, blockIndex, buf);
+        }
         return buf;
       }
     }
 
     let flight = entry.inFlight.get(blockIndex);
+    if (flight && (flight.preempted || flight.controller.signal.aborted)) {
+      entry.inFlight.delete(blockIndex);
+      flight = undefined;
+    }
     if (!flight) {
+      if (isBackground && (this.foregroundFetchesInFlight > 0 || this.foregroundIdleTimer !== null)) {
+        throw new BackgroundPreemptedError();
+      }
       const controller = new AbortController();
       const offset = blockIndex * SPARSE_BLOCK_SIZE;
       // MTProto upload.getFile requires limit to divide 1MB (e.g. 512KB); the server naturally truncates EOF block.
@@ -822,6 +1050,10 @@ export class SparseVideoCache {
         persistPromise: null,
         controller,
         waiters: 0,
+        foregroundWaiters: 0,
+        isBackgroundOnly: isBackground,
+        preempted: false,
+        keepInHotRam: !skipHotRam,
       };
 
       const promise = (async () => {
@@ -834,7 +1066,7 @@ export class SparseVideoCache {
               : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
             break;
           } catch (err: unknown) {
-            if (controller.signal.aborted || entry.evicted || this.closed) {
+            if (flightObj.preempted || controller.signal.aborted || entry.evicted || this.closed) {
               throw err;
             }
             if (
@@ -859,7 +1091,7 @@ export class SparseVideoCache {
         const buf =
           rawBuf.length === expectedLen ? rawBuf : Buffer.from(rawBuf.subarray(0, expectedLen));
 
-        if (!entry.evicted && !this.closed) {
+        if (!entry.evicted && !this.closed && flightObj.keepInHotRam) {
           this.putHotRam(entry.cacheKey, blockIndex, buf);
         }
 
@@ -896,7 +1128,9 @@ export class SparseVideoCache {
               entry.downloadedBlocks++;
               this.scheduleMetaPersist(entry);
             }
-            this.putHotRam(entry.cacheKey, blockIndex, buf);
+            if (flightObj.keepInHotRam) {
+              this.putHotRam(entry.cacheKey, blockIndex, buf);
+            }
             void this.maybeEvictIfOverQuota(entry.cacheKey);
           }
         };
@@ -919,8 +1153,10 @@ export class SparseVideoCache {
       flightObj.promise = promise;
       flight = flightObj;
       entry.inFlight.set(blockIndex, flight);
+      entry.settlingFlights.add(flightObj);
       promise
         .finally(() => {
+          entry.settlingFlights.delete(flightObj);
           if (entry.inFlight.get(blockIndex) === flight) {
             entry.inFlight.delete(blockIndex);
           }
@@ -931,12 +1167,39 @@ export class SparseVideoCache {
     }
 
     flight.waiters++;
+    if (!isBackground) {
+      // Upgrade flight BEFORE incrementing foreground demand so preemption never aborts this flight
+      flight.isBackgroundOnly = false;
+      flight.keepInHotRam = true;
+      flight.foregroundWaiters += 1;
+      this.incrementForegroundDemand();
+    }
+
+    let released = false;
+    const releaseWaiter = () => {
+      if (released) return;
+      released = true;
+      flight!.waiters = Math.max(0, flight!.waiters - 1);
+      if (!isBackground) {
+        flight!.foregroundWaiters = Math.max(0, flight!.foregroundWaiters - 1);
+        if (flight!.foregroundWaiters === 0) {
+          flight!.isBackgroundOnly = true;
+        }
+        this.decrementForegroundDemand();
+      }
+    };
+
     let buf: Buffer;
     if (!callerSignal) {
       try {
         buf = await flight.promise;
+      } catch (err) {
+        if (isBackground && flight.preempted) {
+          throw new BackgroundPreemptedError();
+        }
+        throw err;
       } finally {
-        flight.waiters = Math.max(0, flight.waiters - 1);
+        releaseWaiter();
       }
     } else {
       buf = await new Promise<Buffer>((resolve, reject) => {
@@ -944,8 +1207,11 @@ export class SparseVideoCache {
         const onAbort = () => {
           if (settled) return;
           settled = true;
-          flight!.waiters = Math.max(0, flight!.waiters - 1);
+          releaseWaiter();
           if (flight!.waiters === 0) {
+            if (entry.inFlight.get(blockIndex) === flight) {
+              entry.inFlight.delete(blockIndex);
+            }
             flight!.controller.abort();
           }
           reject(new DOMException("Aborted", "AbortError"));
@@ -956,14 +1222,18 @@ export class SparseVideoCache {
             if (settled) return;
             settled = true;
             callerSignal.removeEventListener("abort", onAbort);
-            flight!.waiters = Math.max(0, flight!.waiters - 1);
+            releaseWaiter();
             resolve(resolvedBuf);
           },
           (err) => {
             if (settled) return;
             settled = true;
             callerSignal.removeEventListener("abort", onAbort);
-            flight!.waiters = Math.max(0, flight!.waiters - 1);
+            releaseWaiter();
+            if (isBackground && flight!.preempted && !callerSignal.aborted) {
+              reject(new BackgroundPreemptedError());
+              return;
+            }
             reject(err);
           }
         );
@@ -977,8 +1247,8 @@ export class SparseVideoCache {
   }
 
   /**
-   * Dual-end prewarm: fetches first 2 MB (blocks 0..3) AND last 1.5 MB (blocks N-3..N-1)
-   * concurrently so both faststart MP4s and EOF-moov 2GB+ document MP4s start in < 0.4s.
+   * Dual-end prewarm: fetches first 4 MB (blocks 0..7) AND last 2 MB (blocks N-4..N-1)
+   * concurrently so both faststart MP4s and EOF-moov 2GB+ document MP4s start in < 0.2s.
    */
   async prewarmHeadAndTail(desc: SparseFileDescriptor): Promise<void> {
     if (this.closed) return;
@@ -1004,9 +1274,216 @@ export class SparseVideoCache {
   }
 
   /**
-   * Opens a backpressure-aware Node Readable stream for byte range `[start, end]`
-   * backed by an adaptive ramp-up sliding read-ahead window, AIMD congestion backoff,
-   * deferred disk persistence, coalesced disk reads, and preemptive abort on close.
+   * Stops background full-file filling for a specific cacheKey (or all entries if omitted).
+   */
+  stopBackgroundFill(cacheKey?: string): void {
+    if (cacheKey !== undefined) {
+      const entry = this.entries.get(cacheKey);
+      if (entry?.bgFill) {
+        entry.bgFill.controller.abort();
+      }
+      if (this.activeBgFillKey === cacheKey) {
+        this.activeBgFillKey = null;
+      }
+      return;
+    }
+    for (const entry of this.entries.values()) {
+      if (entry.bgFill) {
+        entry.bgFill.controller.abort();
+      }
+    }
+    this.activeBgFillKey = null;
+  }
+
+  /**
+   * Bounded, preemptible background eager full-file filler (Space-for-Time).
+   * Fills missing blocks into the SSD sparse `.part` file using a small idle worker pool
+   * (`backgroundFillWorkers`, default 3) and immediately pauses/yields whenever any active
+   * foreground playhead/seek fetch is in flight anywhere in the cache.
+   */
+  startBackgroundFill(
+    desc: SparseFileDescriptor,
+    maxBytesOrOpts?: number | BackgroundFillOptions
+  ): boolean {
+    if (this.closed) return false;
+    const requestedMax =
+      typeof maxBytesOrOpts === "number" ? maxBytesOrOpts : maxBytesOrOpts?.maxBytes;
+    const startBlockRaw =
+      typeof maxBytesOrOpts === "object" && maxBytesOrOpts !== null
+        ? maxBytesOrOpts.startBlock
+        : undefined;
+    const configuredMax =
+      typeof requestedMax === "number" && Number.isFinite(requestedMax) && requestedMax > 0
+        ? requestedMax
+        : this.backgroundFillMaxFileBytes;
+    const effectiveMaxBytes = Math.min(configuredMax, this.maxBytes);
+    if (!Number.isSafeInteger(desc.fileSize) || desc.fileSize <= 0 || desc.fileSize > effectiveMaxBytes) {
+      return false;
+    }
+    if (this.pendingEvictions.has(desc.cacheKey)) {
+      return false;
+    }
+
+    const entry = this.getOrCreateEntry(desc);
+    if (entry.evicted || entry.downloadedBlocks >= entry.totalBlocks) {
+      return false;
+    }
+    if (entry.bgFill) {
+      return true;
+    }
+
+    // Latest active video wins the background fill slot so idle bandwidth stays focused and bounded
+    if (this.activeBgFillKey && this.activeBgFillKey !== entry.cacheKey) {
+      this.stopBackgroundFill(this.activeBgFillKey);
+    }
+
+    const startBlock =
+      typeof startBlockRaw === "number" && Number.isInteger(startBlockRaw)
+        ? Math.max(0, Math.min(entry.totalBlocks - 1, startBlockRaw))
+        : 0;
+
+    const bgController = new AbortController();
+    const signal = bgController.signal;
+
+    // Build ordered scan list starting from startBlock -> EOF, wrapping around 0 -> startBlock - 1
+    const orderedBlocks: number[] = [];
+    for (let b = startBlock; b < entry.totalBlocks; b++) {
+      if (!hasBit(entry.bitset, b)) orderedBlocks.push(b);
+    }
+    for (let b = 0; b < startBlock; b++) {
+      if (!hasBit(entry.bitset, b)) orderedBlocks.push(b);
+    }
+
+    if (orderedBlocks.length === 0) {
+      return false;
+    }
+
+    let cursor = 0;
+    const retryQueue: number[] = [];
+    let consecutiveTransientFailures = 0;
+
+    const nextBlock = (): number | undefined => {
+      while (retryQueue.length > 0) {
+        const b = retryQueue.shift()!;
+        if (!hasBit(entry.bitset, b)) return b;
+      }
+      while (cursor < orderedBlocks.length) {
+        const b = orderedBlocks[cursor++]!;
+        if (!hasBit(entry.bitset, b)) return b;
+      }
+      return undefined;
+    };
+
+    const workerCount = Math.min(this.backgroundFillWorkers, orderedBlocks.length);
+    const fillState: BackgroundFillState = {
+      controller: bgController,
+      promise: null as unknown as Promise<void>,
+    };
+
+    const runWorker = async () => {
+      while (!signal.aborted && !entry.evicted && !this.closed) {
+        if (this.foregroundFetchesInFlight > 0 || this.foregroundIdleTimer !== null) {
+          try {
+            await this.waitForForegroundIdle(signal);
+          } catch {
+            break;
+          }
+          continue;
+        }
+
+        const blockIdx = nextBlock();
+        if (blockIdx === undefined) {
+          break;
+        }
+        if (hasBit(entry.bitset, blockIdx)) {
+          continue;
+        }
+
+        const neededBytes = this.blockLength(entry, blockIdx);
+        if (this.usedBytes + neededBytes > this.maxBytes) {
+          await this.maybeEvictIfOverQuota(entry.cacheKey);
+          if (signal.aborted || entry.evicted || this.closed) break;
+          if (this.usedBytes + neededBytes > this.maxBytes) {
+            bgController.abort();
+            break;
+          }
+        }
+
+        try {
+          await this.ensureBlockInternal(desc, blockIdx, signal, {
+            priority: "background",
+            deferPersist: false,
+            skipHotRam: true,
+          });
+          consecutiveTransientFailures = 0;
+        } catch (err: unknown) {
+          if (signal.aborted || entry.evicted || this.closed) {
+            break;
+          }
+          if (err instanceof BackgroundPreemptedError) {
+            // Yielded cleanly to active foreground playhead/seek: re-queue at front and wait for idle
+            retryQueue.unshift(blockIdx);
+            try {
+              await this.waitForForegroundIdle(signal);
+            } catch {
+              break;
+            }
+            continue;
+          }
+          if (isTransientTransportError(err)) {
+            consecutiveTransientFailures += 1;
+            if (consecutiveTransientFailures >= MAX_BG_FILL_CONSECUTIVE_TRANSIENT_FAILURES) {
+              bgController.abort();
+              break;
+            }
+            retryQueue.unshift(blockIdx);
+            try {
+              await sleepAbortable(
+                Math.min(500, 100 * consecutiveTransientFailures),
+                signal
+              );
+            } catch {
+              break;
+            }
+            continue;
+          }
+          // Non-transient error (401/403/404, Short read, etc.): stop filling cleanly
+          bgController.abort();
+          break;
+        }
+      }
+    };
+
+    const promise = Promise.all(Array.from({ length: workerCount }, () => runWorker()))
+      .then(() => {
+        if (!entry.evicted && !this.closed) {
+          this.flushMetaSync(entry);
+        }
+      })
+      .catch(() => {
+        // Never allow background fill to emit unhandled rejections
+      })
+      .finally(() => {
+        if (entry.bgFill === fillState) {
+          entry.bgFill = null;
+        }
+        if (this.activeBgFillKey === entry.cacheKey && entry.bgFill === null) {
+          this.activeBgFillKey = null;
+        }
+      });
+
+    fillState.promise = promise;
+    entry.bgFill = fillState;
+    this.activeBgFillKey = entry.cacheKey;
+    return true;
+  }
+
+  /**
+   * Opens a backpressure-aware Node Readable stream for byte range `[start, end]`.
+   * Launches immediately at full `streamWorkers` concurrency (zero seek slow-start) with a
+   * large sliding read-ahead window (32 -> 128 blocks), AIMD congestion backoff ONLY on real
+   * transient transport errors, deferred disk persistence, 4 MB coalesced disk reads, and
+   * preemptive abort on close.
    */
   openRangeStream(
     desc: SparseFileDescriptor,
@@ -1056,13 +1533,14 @@ export class SparseVideoCache {
     let backoffTimer: NodeJS.Timeout | null = null;
     let backoffUntilMs = 0;
 
-    // Adaptive ramp-up window & AIMD concurrency state
+    // Zero slow-start: non-tiny ranges launch immediately at FULL worker concurrency
+    // and large immediate readahead (32 blocks = 16 MB -> ramping quickly to 128 blocks = 64 MB).
     let effectiveReadahead = isTinyRange
       ? Math.min(this.readaheadBlocks, requestedBlocks)
-      : Math.min(this.readaheadBlocks, 4);
-    let targetMaxWorkers = isTinyRange
+      : Math.min(this.readaheadBlocks, Math.min(requestedBlocks, INITIAL_STREAM_READAHEAD_BLOCKS));
+    const targetMaxWorkers = isTinyRange
       ? Math.min(this.streamWorkers, requestedBlocks)
-      : Math.min(this.streamWorkers, 4);
+      : this.streamWorkers;
     let effectiveWorkers = targetMaxWorkers;
     let inAimdBackoff = false;
 
@@ -1081,21 +1559,13 @@ export class SparseVideoCache {
       }
     };
 
-    const updateRampUpOnConsume = (blocksCount: number) => {
+    const updateReadaheadOnConsume = (blocksCount: number) => {
       consumedBlocks += blocksCount;
       if (!isTinyRange) {
-        if (consumedBlocks >= 24) {
-          effectiveReadahead = this.readaheadBlocks;
-          targetMaxWorkers = this.streamWorkers;
-        } else if (consumedBlocks >= 16) {
-          effectiveReadahead = Math.min(this.readaheadBlocks, 32);
-          targetMaxWorkers = this.streamWorkers;
-        } else if (consumedBlocks >= 8) {
-          effectiveReadahead = Math.min(this.readaheadBlocks, 16);
-          targetMaxWorkers = this.streamWorkers;
+        if (consumedBlocks >= 8) {
+          effectiveReadahead = Math.min(this.readaheadBlocks, requestedBlocks);
         } else if (consumedBlocks >= 4) {
-          effectiveReadahead = Math.min(this.readaheadBlocks, 8);
-          targetMaxWorkers = Math.min(this.streamWorkers, 6);
+          effectiveReadahead = Math.min(this.readaheadBlocks, Math.min(requestedBlocks, 64));
         }
 
         if (!inAimdBackoff) {
@@ -1106,7 +1576,7 @@ export class SparseVideoCache {
       if (
         !tailPrewarmTriggered &&
         !isTinyRange &&
-        consumedBlocks >= 4 &&
+        consumedBlocks >= 1 &&
         start < HEAD_PREWARM_BLOCKS * SPARSE_BLOCK_SIZE &&
         entry.totalBlocks > HEAD_PREWARM_BLOCKS &&
         !hasBit(entry.bitset, entry.totalBlocks - 1)
@@ -1115,6 +1585,10 @@ export class SparseVideoCache {
         void this.prewarmHeadAndTail(desc);
       }
     };
+
+    if (this.autoBackgroundFill && !isTinyRange) {
+      this.startBackgroundFill(desc, { startBlock: firstBlock });
+    }
 
     let stream!: Readable;
     const onExternalAbort = () => {
@@ -1173,6 +1647,7 @@ export class SparseVideoCache {
         this.ensureBlockInternal(desc, b, streamController.signal, {
           deferPersist: true,
           onTransientRetry: onTransientSignal,
+          priority: "foreground",
         }).then(
           () => {
             activePrefetches.delete(b);
@@ -1215,7 +1690,7 @@ export class SparseVideoCache {
     };
 
     stream = new Readable({
-      highWaterMark: 2 * 1024 * 1024,
+      highWaterMark: 4 * 1024 * 1024,
       read() {
         refillSlidingWindow();
         void pump();
@@ -1280,7 +1755,7 @@ export class SparseVideoCache {
 
             currentReadBlock++;
             recordSuccessForAimd(1);
-            updateRampUpOnConsume(1);
+            updateReadaheadOnConsume(1);
 
             const canContinue = stream.push(chunk);
             if (currentReadBlock > lastBlock) {
@@ -1297,7 +1772,7 @@ export class SparseVideoCache {
             continue;
           }
 
-          // Coalesce up to 4 consecutive disk-hit blocks (2 MB) into a single fh.read syscall
+          // Coalesce up to 8 consecutive disk-hit blocks (4 MB) into a single fh.read syscall
           if (hasBit(entry.bitset, blockIdx)) {
             const maxCoalesce = Math.min(
               MAX_COALESCED_DISK_READ_BLOCKS,
@@ -1362,7 +1837,7 @@ export class SparseVideoCache {
 
                   currentReadBlock += coalesceCount;
                   recordSuccessForAimd(coalesceCount);
-                  updateRampUpOnConsume(coalesceCount);
+                  updateReadaheadOnConsume(coalesceCount);
 
                   const canContinue = stream.push(chunk);
                   if (currentReadBlock > lastBlock) {
@@ -1389,6 +1864,7 @@ export class SparseVideoCache {
           const blockBuf = await this.ensureBlockInternal(desc, blockIdx, streamController.signal, {
             deferPersist: true,
             onTransientRetry: onTransientSignal,
+            priority: "foreground",
           });
           if (streamController.signal.aborted || entry.evicted || this.closed) break;
 
@@ -1406,7 +1882,7 @@ export class SparseVideoCache {
 
           currentReadBlock++;
           recordSuccessForAimd(1);
-          updateRampUpOnConsume(1);
+          updateReadaheadOnConsume(1);
 
           const canContinue = stream.push(chunk);
           if (currentReadBlock > lastBlock) {
@@ -1443,6 +1919,7 @@ export class SparseVideoCache {
   }
 
   abortAllActiveStreams(): void {
+    this.stopBackgroundFill();
     for (const abortFn of Array.from(this.activeStreamAborters)) {
       try {
         abortFn();
@@ -1453,6 +1930,7 @@ export class SparseVideoCache {
   }
 
   async clearAll(): Promise<number> {
+    this.stopBackgroundFill();
     let clearedBytes = 0;
     const all = Array.from(this.entries.values());
     for (const entry of all) {
@@ -1473,18 +1951,31 @@ export class SparseVideoCache {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.stopBackgroundFill();
+    if (this.foregroundIdleTimer) {
+      clearTimeout(this.foregroundIdleTimer);
+      this.foregroundIdleTimer = null;
+    }
+    this.notifyForegroundIdle();
     const all = Array.from(this.entries.values());
     for (const entry of all) {
       if (entry.metaSaveTimer) {
         clearTimeout(entry.metaSaveTimer);
         entry.metaSaveTimer = null;
       }
-      const flights = Array.from(entry.inFlight.values());
+      if (entry.bgFill) {
+        entry.bgFill.controller.abort();
+        await entry.bgFill.promise.catch(() => {});
+      }
+      const flights = new Set<InFlightBlock>([
+        ...entry.inFlight.values(),
+        ...entry.settlingFlights,
+      ]);
       for (const flight of flights) {
         flight.controller.abort();
       }
-      if (flights.length > 0) {
-        await Promise.allSettled(flights.map((f) => f.promise));
+      if (flights.size > 0) {
+        await Promise.allSettled(Array.from(flights).map((f) => f.promise));
       }
       if (entry.pendingDiskWrites.size > 0) {
         await Promise.allSettled(Array.from(entry.pendingDiskWrites));

@@ -225,6 +225,8 @@ struct TgChatView: View {
     @State private var forwardTargetIds: [Int]? = nil
     @State private var photoPreviewMsg: TgMessageSummary? = nil
     @State private var webSheetURL: TgIdentifiableURL? = nil
+    @State private var visibleVideoPrewarmTask: Task<Void, Never>? = nil
+    @State private var lastScheduledPrewarmKey: String? = nil
 
     private var threadKey: String { TgStore.threadKey(chatId: chatId, topicId: topicId) }
     private var dialog: TgDialogSummary? { tg.dialog(for: chatId) }
@@ -330,6 +332,9 @@ struct TgChatView: View {
             tg.setActiveThread(chatId: chatId, topicId: topicId)
         }
         .onDisappear {
+            visibleVideoPrewarmTask?.cancel()
+            visibleVideoPrewarmTask = nil
+            lastScheduledPrewarmKey = nil
             if tg.activeChatId == chatId && tg.activeTopicId == topicId {
                 tg.setActiveThread(chatId: nil, topicId: nil)
             }
@@ -352,6 +357,9 @@ struct TgChatView: View {
                     }
                 },
                 onSelectVideo: { playTarget in
+                    visibleVideoPrewarmTask?.cancel()
+                    visibleVideoPrewarmTask = nil
+                    tg.prewarmVideo(chatId: playTarget.chatId, messageId: playTarget.messageId)
                     profileMediaSheetConfig = nil
                     Task {
                         try? await Task.sleep(for: .milliseconds(250))
@@ -779,6 +787,7 @@ struct TgChatView: View {
                 onOpenComments: { discussionTarget = $0 },
                 onPreviewPhoto: { photoPreviewMsg = $0 },
                 onPlayVideo: { openVideoPlayer($0) },
+                onVideoAppear: { scheduleVisibleVideoPrewarm($0) },
                 onOpenURL: { handleOpenURLRoute($0) }
             )
 
@@ -797,6 +806,7 @@ struct TgChatView: View {
                     onOpenComments: { discussionTarget = $0 },
                     onPreviewPhoto: { photoPreviewMsg = $0 },
                     onPlayVideo: { openVideoPlayer($0) },
+                    onVideoAppear: { scheduleVisibleVideoPrewarm($0) },
                     onOpenURL: { handleOpenURLRoute($0) }
                 )
             }
@@ -821,9 +831,34 @@ struct TgChatView: View {
         }
     }
 
+    private func scheduleVisibleVideoPrewarm(_ msg: TgMessageSummary) {
+        guard let media = msg.media, media.isPlayableVideo, tg.activeVideo == nil else { return }
+        let key = "\(msg.chatId):\(msg.id)"
+        if lastScheduledPrewarmKey == key, visibleVideoPrewarmTask != nil {
+            return
+        }
+        lastScheduledPrewarmKey = key
+        visibleVideoPrewarmTask?.cancel()
+        let videoChatId = msg.chatId
+        let videoMsgId = msg.id
+        visibleVideoPrewarmTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, tg.activeVideo == nil else { return }
+            visibleVideoPrewarmTask = nil
+            tg.prewarmVideo(chatId: videoChatId, messageId: videoMsgId)
+        }
+    }
+
     private func openVideoPlayer(_ msg: TgMessageSummary) {
         guard let media = msg.media, media.isPlayableVideo else { return }
         Haptics.tap()
+        visibleVideoPrewarmTask?.cancel()
+        visibleVideoPrewarmTask = nil
+        tg.prewarmVideo(chatId: msg.chatId, messageId: msg.id)
         tg.activeVideo = TgPlayingVideoTarget(
             chatId: msg.chatId,
             messageId: msg.id,
@@ -1175,6 +1210,7 @@ struct TgMessageBubbleRow: View {
     var onOpenComments: (TgMessageSummary) -> Void
     var onPreviewPhoto: (TgMessageSummary) -> Void
     var onPlayVideo: (TgMessageSummary) -> Void
+    var onVideoAppear: ((TgMessageSummary) -> Void)? = nil
     var onOpenURL: (TgURLRoute) -> Void
 
     @Environment(TgStore.self) private var tg
@@ -1740,6 +1776,9 @@ struct TgMessageBubbleRow: View {
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
+        .onAppear {
+            onVideoAppear?(msg)
+        }
     }
 
     private func albumMosaicView(_ items: [TgMessageSummary]) -> some View {

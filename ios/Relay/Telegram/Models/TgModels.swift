@@ -213,6 +213,7 @@ struct TgMediaInfo: Codable, Hashable, Sendable {
     var mediaUrl: String?
     var streamUrl: String?
     var remuxUrl: String?
+    var storyboardUrl: String? = nil
     var webpage: TgWebPageInfo?
     var poll: TgPollInfo?
 
@@ -225,7 +226,7 @@ struct TgMediaInfo: Codable, Hashable, Sendable {
     enum CodingKeys: String, CodingKey {
         case kind, isPlayableVideo, needsRemux, isHevc, ishevc, isRoundVideo, hasSpoiler
         case fileName, mimeType, fileSize, width, height, duration, dcId
-        case stickerEmoji, isAnimatedSticker, thumbUrl, mediaUrl, streamUrl, remuxUrl
+        case stickerEmoji, isAnimatedSticker, thumbUrl, mediaUrl, streamUrl, remuxUrl, storyboardUrl
         case webpage, poll
     }
 
@@ -249,6 +250,7 @@ struct TgMediaInfo: Codable, Hashable, Sendable {
         mediaUrl: String? = nil,
         streamUrl: String? = nil,
         remuxUrl: String? = nil,
+        storyboardUrl: String? = nil,
         webpage: TgWebPageInfo? = nil,
         poll: TgPollInfo? = nil
     ) {
@@ -271,6 +273,7 @@ struct TgMediaInfo: Codable, Hashable, Sendable {
         self.mediaUrl = mediaUrl
         self.streamUrl = streamUrl
         self.remuxUrl = remuxUrl
+        self.storyboardUrl = storyboardUrl
         self.webpage = webpage
         self.poll = poll
     }
@@ -301,6 +304,7 @@ struct TgMediaInfo: Codable, Hashable, Sendable {
         mediaUrl = c.flexOptionalString(.mediaUrl)
         streamUrl = c.flexOptionalString(.streamUrl)
         remuxUrl = c.flexOptionalString(.remuxUrl)
+        storyboardUrl = c.flexOptionalString(.storyboardUrl)
         webpage = try? c.decodeIfPresent(TgWebPageInfo.self, forKey: .webpage)
         poll = try? c.decodeIfPresent(TgPollInfo.self, forKey: .poll)
     }
@@ -326,6 +330,7 @@ struct TgMediaInfo: Codable, Hashable, Sendable {
         try c.encodeIfPresent(mediaUrl, forKey: .mediaUrl)
         try c.encodeIfPresent(streamUrl, forKey: .streamUrl)
         try c.encodeIfPresent(remuxUrl, forKey: .remuxUrl)
+        try c.encodeIfPresent(storyboardUrl, forKey: .storyboardUrl)
         try c.encodeIfPresent(webpage, forKey: .webpage)
         try c.encodeIfPresent(poll, forKey: .poll)
     }

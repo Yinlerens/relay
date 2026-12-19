@@ -103,6 +103,7 @@ export interface TgMediaInfo {
   mediaUrl: string | null;
   streamUrl: string | null;
   remuxUrl: string | null;
+  storyboardUrl: string | null;
   webpage: TgWebPageInfo | null;
   poll: TgPollInfo | null;
 }
@@ -262,6 +263,31 @@ export interface TgBinaryAsset {
   bytes: Buffer;
   mimeType: string;
   fileName?: string;
+  cacheKey?: string;
+}
+
+export type TgStoryboardStatus = "ready" | "generating" | "unavailable";
+
+export interface TgStoryboardFrame {
+  time: number;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface TgStoryboardManifest {
+  status: TgStoryboardStatus;
+  cacheKey: string;
+  duration: number;
+  thumbWidth: number;
+  thumbHeight: number;
+  cols: number;
+  rows: number;
+  count: number;
+  intervalSeconds: number;
+  sheetUrl: string | null;
+  frames: TgStoryboardFrame[];
 }
 
 export type TgSharedMediaFilter = "videos" | "photos" | "files" | "urls" | "music" | "voice";
@@ -365,6 +391,15 @@ export interface TgBridgeLike {
     startSeconds: number,
     signal?: AbortSignal
   ): Promise<{ mimeType: string; stream: Readable }>;
+
+  getStoryboardManifest(chatId: number, msgId: number): Promise<TgStoryboardManifest>;
+  getStoryboardSheet(chatId: number, msgId: number): Promise<TgBinaryAsset | null>;
+  getVideoFrame(
+    chatId: number,
+    msgId: number,
+    timeSeconds: number,
+    signal?: AbortSignal
+  ): Promise<TgBinaryAsset | null>;
 
   close(): Promise<void>;
 }

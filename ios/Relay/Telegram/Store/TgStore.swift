@@ -122,6 +122,29 @@ enum TgURLRouter {
     }
 }
 
+private enum TgStoryboardSheetCache {
+    static let maxSheetBytes: Int = 16 * 1024 * 1024
+    static let maxFrameBytes: Int = 4 * 1024 * 1024
+
+    static let shared = SharedImageDiskCache(
+        directoryName: "TgStoryboards",
+        memoryCountLimit: 32,
+        memoryCostLimit: 48 * 1024 * 1024,
+        diskByteLimit: 120 * 1024 * 1024,
+        maxDownloadBytes: maxSheetBytes,
+        fileExtension: "jpg"
+    )
+
+    @MainActor
+    static func registerWithSharedCoordinator() {
+        SharedCacheCoordinator.shared.register(
+            id: "tg.storyboards",
+            usageBytes: { await shared.diskUsageBytes() },
+            clear: { await shared.clear() }
+        )
+    }
+}
+
 @MainActor
 @Observable
 final class TgStore {
@@ -174,6 +197,8 @@ final class TgStore {
 
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let maxPlaybackEntries: Int
+    @ObservationIgnored private let registerCacheCoordinator: Bool
+    @ObservationIgnored private let storyboardSheetCache: SharedImageDiskCache
     @ObservationIgnored private(set) var sessionGeneration: UInt64 = 0
     @ObservationIgnored private var dialogsRequestGeneration: UInt64 = 0
     @ObservationIgnored private var topicsRequestGenByChat: [Int: UInt64] = [:]
@@ -184,7 +209,7 @@ final class TgStore {
     @ObservationIgnored private var seenMessageIdsByChat: [Int: Set<Int>] = [:]
     @ObservationIgnored private var prewarmLastTriggeredAt: [String: Date] = [:]
     @ObservationIgnored private var inFlightPrewarmKeys: Set<String> = []
-    @ObservationIgnored var activePiPCoordinator: TgVideoPlayerCoordinator? = nil
+    @ObservationIgnored var activePiPCoordinator: RelayAetherPlaybackCoordinator? = nil
     @ObservationIgnored var activePiPTarget: TgPlayingVideoTarget? = nil
 
     private static let resumeDefaultsKeyV1 = "relay.tg.playbackPositions.v1"
@@ -200,6 +225,22 @@ final class TgStore {
     ) {
         self.userDefaults = userDefaults
         self.maxPlaybackEntries = max(1, maxPlaybackEntries)
+        self.registerCacheCoordinator = registerCacheCoordinator
+        if registerCacheCoordinator {
+            self.storyboardSheetCache = TgStoryboardSheetCache.shared
+        } else {
+            let isolatedDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("TgStoryboards-isolated-\(UUID().uuidString)", isDirectory: true)
+            self.storyboardSheetCache = SharedImageDiskCache(
+                directoryName: "TgStoryboardsIsolated",
+                customDirectory: isolatedDir,
+                memoryCountLimit: 16,
+                memoryCostLimit: 24 * 1024 * 1024,
+                diskByteLimit: 32 * 1024 * 1024,
+                maxDownloadBytes: TgStoryboardSheetCache.maxSheetBytes,
+                fileExtension: "jpg"
+            )
+        }
 
         if let rawData = userDefaults.data(forKey: Self.resumeDefaultsKeyV2),
            let decoded = try? JSONDecoder().decode([String: TgPlaybackPositionEntry].self, from: rawData) {
@@ -218,9 +259,10 @@ final class TgStore {
         }
 
         if registerCacheCoordinator {
-            // Re-register on the next MainActor turn so total usage includes both TgMediaThumbs and TgMediaFiles.
+            // Re-register on the next MainActor turn so total usage includes TgMediaThumbs, TgMediaFiles, and TgStoryboards.
             Task { @MainActor in
                 TgImageCache.registerWithSharedCoordinator()
+                TgStoryboardSheetCache.registerWithSharedCoordinator()
             }
         }
     }
@@ -266,15 +308,16 @@ final class TgStore {
 
     // MARK: - Hosted PiP Player Lifecycle
 
-    func hostPiPPlayer(_ coordinator: TgVideoPlayerCoordinator, target: TgPlayingVideoTarget) {
+    func hostPiPPlayer(_ coordinator: RelayAetherPlaybackCoordinator, target: TgPlayingVideoTarget) {
         if let existing = activePiPCoordinator, existing !== coordinator {
             existing.stop()
         }
+        RelayAetherPlaybackCoordinator.stopActivePiPIfDifferent(from: coordinator)
         activePiPCoordinator = coordinator
         activePiPTarget = target
     }
 
-    func takeHostedPiPCoordinator(for target: TgPlayingVideoTarget) -> TgVideoPlayerCoordinator? {
+    func takeHostedPiPCoordinator(for target: TgPlayingVideoTarget) -> RelayAetherPlaybackCoordinator? {
         guard let hosted = activePiPCoordinator, activePiPTarget?.id == target.id else {
             return nil
         }
@@ -656,11 +699,271 @@ final class TgStore {
         )
     }
 
+    // MARK: - Storyboard Sprite Sheets & Fast Frame Previews
+
+    /// Canonical relative path for a Telegram video storyboard sprite sheet (strips any query params and rejects external URLs).
+    nonisolated static func canonicalStoryboardSheetPath(
+        chatId: Int,
+        messageId: Int,
+        sheetPath: String? = nil
+    ) -> String {
+        let defaultPath = "/api/tg/storyboard/\(chatId)/\(messageId)/sheet.jpg"
+        guard let raw = sheetPath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return defaultPath
+        }
+        guard !raw.contains("://") else {
+            return defaultPath
+        }
+        let pathOnly: String
+        if let qIdx = raw.firstIndex(of: "?") {
+            pathOnly = String(raw[..<qIdx])
+        } else {
+            pathOnly = raw
+        }
+        guard pathOnly.hasPrefix("/api/tg/storyboard/"),
+              !pathOnly.contains(".."),
+              !pathOnly.contains("\\") else {
+            return defaultPath
+        }
+        return pathOnly
+    }
+
+    nonisolated static func buildStoryboardManifestURL(
+        baseURL: URL,
+        chatId: Int,
+        messageId: Int,
+        sig: String? = nil
+    ) -> URL? {
+        let items = (sig?.isEmpty == false) ? [URLQueryItem(name: "sig", value: sig)] : nil
+        return TgImageCache.resolveURL(
+            baseURL: baseURL,
+            relativePath: "/api/tg/storyboard/\(chatId)/\(messageId)",
+            queryItems: items
+        )
+    }
+
+    nonisolated static func buildStoryboardSheetURL(
+        baseURL: URL,
+        chatId: Int,
+        messageId: Int,
+        sheetPath: String? = nil,
+        sig: String? = nil
+    ) -> URL? {
+        let canonical = canonicalStoryboardSheetPath(chatId: chatId, messageId: messageId, sheetPath: sheetPath)
+        let items = (sig?.isEmpty == false) ? [URLQueryItem(name: "sig", value: sig)] : nil
+        return TgImageCache.resolveURL(
+            baseURL: baseURL,
+            relativePath: canonical,
+            queryItems: items
+        )
+    }
+
+    nonisolated static func buildVideoFrameURL(
+        baseURL: URL,
+        chatId: Int,
+        messageId: Int,
+        seconds: Double,
+        sig: String? = nil
+    ) -> URL? {
+        let clamped = max(0, seconds.isFinite ? seconds : 0)
+        let formattedSeconds = String(
+            format: "%.2f",
+            locale: Locale(identifier: "en_US_POSIX"),
+            clamped
+        )
+        var items = [URLQueryItem(name: "t", value: formattedSeconds)]
+        if let sig, !sig.isEmpty {
+            items.append(URLQueryItem(name: "sig", value: sig))
+        }
+        return TgImageCache.resolveURL(
+            baseURL: baseURL,
+            relativePath: "/api/tg/frame/\(chatId)/\(messageId)",
+            queryItems: items
+        )
+    }
+
+    /// Resolves a short-lived `?sig=` media ticket when authenticated; returns `nil` on unauthenticated loopback or ticket failure.
+    func resolvedMediaTicket(
+        chatId: Int,
+        messageId: Int,
+        forceRefresh: Bool = false
+    ) async -> String? {
+        guard let api, !api.token.isEmpty else { return nil }
+        return try? await fetchMediaTicket(
+            chatId: chatId,
+            messageId: messageId,
+            forceRefresh: forceRefresh
+        )
+    }
+
+    /// Fetches `/api/tg/storyboard/:chatId/:msgId` using `?sig=` / Bearer auth.
+    /// Accepts both `200 OK` (`ready` / `unavailable`) and `202 Accepted` (`generating`).
+    func fetchStoryboardManifest(chatId: Int, messageId: Int) async -> RelayStoryboardManifest? {
+        guard let api else { return nil }
+        let capturedSessionGen = sessionGeneration
+        let sig = await resolvedMediaTicket(chatId: chatId, messageId: messageId)
+        guard sessionGeneration == capturedSessionGen, !Task.isCancelled else { return nil }
+
+        guard let url = Self.buildStoryboardManifestURL(
+            baseURL: api.baseURL,
+            chatId: chatId,
+            messageId: messageId,
+            sig: sig
+        ) else {
+            return nil
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 15
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if !api.token.isEmpty {
+            req.setValue("Bearer \(api.token)", forHTTPHeaderField: "Authorization")
+        }
+
+        do {
+            let (data, response) = try await api.session.data(for: req)
+            guard sessionGeneration == capturedSessionGen,
+                  !Task.isCancelled,
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 200 || http.statusCode == 202 else {
+                return nil
+            }
+            return try? JSONDecoder().decode(RelayStoryboardManifest.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    /// Fetches `/api/tg/storyboard/:chatId/:msgId/sheet.jpg` with `?sig=` / Bearer auth,
+    /// decoding off-MainActor into a display-ready `UIImage` and caching in memory + disk LRU.
+    func fetchStoryboardSheetImage(
+        chatId: Int,
+        messageId: Int,
+        sheetPath: String? = nil
+    ) async -> UIImage? {
+        guard let api else { return nil }
+        let capturedSessionGen = sessionGeneration
+        let canonicalPath = Self.canonicalStoryboardSheetPath(
+            chatId: chatId,
+            messageId: messageId,
+            sheetPath: sheetPath
+        )
+        let cacheKey = "\(api.cacheScopeKey)|\(canonicalPath)"
+
+        if let hit = storyboardSheetCache.cachedImage(forKey: cacheKey) {
+            return hit
+        }
+
+        let ticketProvider: @Sendable () async -> String? = { [weak self] in
+            await self?.resolvedMediaTicket(chatId: chatId, messageId: messageId)
+        }
+
+        let loaded = try? await storyboardSheetCache.load(cacheKey: cacheKey) {
+            let sig = await ticketProvider()
+            guard let url = Self.buildStoryboardSheetURL(
+                baseURL: api.baseURL,
+                chatId: chatId,
+                messageId: messageId,
+                sheetPath: canonicalPath,
+                sig: sig
+            ) else {
+                throw SharedImageCacheError.invalidURL
+            }
+            var req = URLRequest(url: url)
+            req.httpMethod = "GET"
+            req.timeoutInterval = 30
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            req.setValue("image/jpeg,image/*;q=0.8", forHTTPHeaderField: "Accept")
+            if !api.token.isEmpty {
+                req.setValue("Bearer \(api.token)", forHTTPHeaderField: "Authorization")
+            }
+            let (data, _) = try await SharedImageDiskCache.downloadBoundedData(
+                for: req,
+                using: api.session,
+                maxBytes: TgStoryboardSheetCache.maxSheetBytes
+            )
+            guard let decoded = await SharedImageDiskCache.decodeImageForDisplay(data) else {
+                throw SharedImageCacheError.decodeFailed
+            }
+            return SharedImageDiskCache.LoadedImage(image: decoded, diskData: data)
+        }
+
+        guard sessionGeneration == capturedSessionGen, !Task.isCancelled else { return nil }
+        return loaded
+    }
+
+    /// Fetches a fast server-side single-frame JPEG preview via `/api/tg/frame/:chatId/:msgId?t=<sec>&sig=...`
+    /// as an instant scrub fallback while the full storyboard sprite sheet is generating.
+    func fetchVideoPreviewFrame(chatId: Int, messageId: Int, seconds: Double) async -> UIImage? {
+        guard let api else { return nil }
+        let capturedSessionGen = sessionGeneration
+        let sig = await resolvedMediaTicket(chatId: chatId, messageId: messageId)
+        guard sessionGeneration == capturedSessionGen, !Task.isCancelled else { return nil }
+
+        guard let url = Self.buildVideoFrameURL(
+            baseURL: api.baseURL,
+            chatId: chatId,
+            messageId: messageId,
+            seconds: seconds,
+            sig: sig
+        ) else {
+            return nil
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        req.timeoutInterval = 10
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.setValue("image/jpeg,image/*;q=0.8", forHTTPHeaderField: "Accept")
+        if !api.token.isEmpty {
+            req.setValue("Bearer \(api.token)", forHTTPHeaderField: "Authorization")
+        }
+
+        let image = await Self.fetchDecodedPreviewImage(
+            request: req,
+            session: api.session,
+            maxBytes: TgStoryboardSheetCache.maxFrameBytes
+        )
+        guard sessionGeneration == capturedSessionGen, !Task.isCancelled else { return nil }
+        return image
+    }
+
+    private nonisolated static func fetchDecodedPreviewImage(
+        request: URLRequest,
+        session: URLSession,
+        maxBytes: Int
+    ) async -> UIImage? {
+        let detached = Task.detached(priority: .userInitiated) { () async -> UIImage? in
+            guard !Task.isCancelled else { return nil }
+            do {
+                let (data, _) = try await SharedImageDiskCache.downloadBoundedData(
+                    for: request,
+                    using: session,
+                    maxBytes: maxBytes
+                )
+                guard !Task.isCancelled else { return nil }
+                return await SharedImageDiskCache.decodeImageForDisplay(data)
+            } catch {
+                return nil
+            }
+        }
+        return await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
+    }
+
     func prewarmVideo(chatId: Int, messageId: Int) {
         _ = triggerPrewarmVideo(chatId: chatId, messageId: messageId)
     }
 
-    /// Triggers `/api/tg/prewarm` with per-video `30s` cooldown deduplication and concurrency window protection.
+    /// Triggers server-side `/api/tg/prewarm` (head+tail+background-fill), client-side
+    /// `RelayAetherPlaybackCoordinator.prewarm` (2 MiB direct `/api/tg/stream` head buffer),
+    /// and background storyboard generation (`GET /api/tg/storyboard`), guarded by per-video
+    /// `30s` cooldown deduplication and concurrency window protection.
     @discardableResult
     func triggerPrewarmVideo(chatId: Int, messageId: Int, now: Date = Date()) -> Bool {
         guard let api else { return false }
@@ -684,16 +987,56 @@ final class TgStore {
             }
         }
         inFlightPrewarmKeys.insert(key)
+        let capturedSessionGen = sessionGeneration
 
         Task { @MainActor [weak self] in
             defer { self?.inFlightPrewarmKeys.remove(key) }
             guard let self else { return }
+
+            // 1. Server-side head + tail + background-fill prewarm
             _ = try? await self.request(
                 "/api/tg/prewarm/\(chatId)/\(messageId)",
                 method: "POST",
                 timeout: 15,
                 as: TgOkResponse.self
             )
+            guard self.sessionGeneration == capturedSessionGen, !Task.isCancelled else { return }
+
+            // 2. Resolve direct /api/tg/stream ?sig= URL (warming ticket cache) & launch
+            //    client-side AetherEngine 2 MiB head prewarm in parallel with storyboard warm-up.
+            let streamURL = try? await self.resolvedStreamURL(
+                chatId: chatId,
+                messageId: messageId,
+                forceRemux: false,
+                startSeconds: 0,
+                forceRefreshTicket: false,
+                now: now
+            )
+            guard self.sessionGeneration == capturedSessionGen, !Task.isCancelled else { return }
+
+            let clientPrewarmTask: Task<Void, Never>? = streamURL.map { url in
+                Task.detached(priority: .utility) {
+                    _ = await RelayAetherPlaybackCoordinator.prewarm(
+                        url: url,
+                        httpHeaders: [:],
+                        byteBudget: RelayAetherLoadConfiguration.defaultPrewarmByteBudget
+                    )
+                }
+            }
+
+            // 3. Kick off background storyboard generation (or warm cached sprite sheet if already ready)
+            if let manifest = await self.fetchStoryboardManifest(chatId: chatId, messageId: messageId),
+               self.sessionGeneration == capturedSessionGen,
+               !Task.isCancelled,
+               manifest.isReady {
+                _ = await self.fetchStoryboardSheetImage(
+                    chatId: chatId,
+                    messageId: messageId,
+                    sheetPath: manifest.sheetUrl
+                )
+            }
+
+            await clientPrewarmTask?.value
         }
         return true
     }
@@ -701,7 +1044,10 @@ final class TgStore {
     // MARK: - Bootstrap & Dialogs
 
     func bootstrapIfNeeded() async {
-        TgImageCache.registerWithSharedCoordinator()
+        if registerCacheCoordinator {
+            TgImageCache.registerWithSharedCoordinator()
+            TgStoryboardSheetCache.registerWithSharedCoordinator()
+        }
         guard let api else {
             resetState()
             return
@@ -953,6 +1299,9 @@ final class TgStore {
             prewarmLastTriggeredAt.removeAll()
             inFlightPrewarmKeys.removeAll()
             await TgImageCache.shared.clear()
+            await storyboardSheetCache.clear()
+            RelayAetherPlaybackCoordinator.discardPrewarmedSources()
+            RelayAetherPlaybackCoordinator.discardRetainedSessionCache()
             onBanner("已退出 Telegram 登录", false)
         } catch {
             onBanner(error.localizedDescription, true)
@@ -965,6 +1314,9 @@ final class TgStore {
             status = res.status
             mediaTicketCache.removeAll()
             await TgImageCache.shared.clear()
+            await storyboardSheetCache.clear()
+            RelayAetherPlaybackCoordinator.discardPrewarmedSources()
+            RelayAetherPlaybackCoordinator.discardRetainedSessionCache()
             onBanner("已释放 \(TgFormatters.formatBytes(res.clearedBytes)) 视频缓存", false)
         } catch {
             onBanner(error.localizedDescription, true)

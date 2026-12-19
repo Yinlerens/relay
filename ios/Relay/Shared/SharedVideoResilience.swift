@@ -119,12 +119,87 @@ struct RelaySeekStabilizer: Equatable, Sendable {
     }
 }
 
-// MARK: - Adaptive Forward Buffer Policy (Low-TTFF Startup + Stall Escalation)
+// MARK: - Seek Tolerance Configuration (Fast Keyframe vs. Frame-Exact)
+
+/// Shared seek tolerance policy governing instant keyframe-snapping seeks (`±2.0s` for
+/// scrubbing / skip jumps) versus frame-exact seeks (`.zero` when explicitly requested).
+struct RelayVideoSeekConfig: Equatable, Sendable {
+    let toleranceBeforeSeconds: Double
+    let toleranceAfterSeconds: Double
+    let isExact: Bool
+
+    /// Fast keyframe-snapping seek (`±2.0s` tolerance) for instant post-scrub and skip resume.
+    static let fastKeyframe = RelayVideoSeekConfig(
+        toleranceBeforeSeconds: 2.0,
+        toleranceAfterSeconds: 2.0,
+        isExact: false
+    )
+
+    /// Frame-exact seek (`.zero` tolerance) when exact frame accuracy is explicitly required.
+    static let exact = RelayVideoSeekConfig(
+        toleranceBeforeSeconds: 0,
+        toleranceAfterSeconds: 0,
+        isExact: true
+    )
+
+    init(
+        toleranceBeforeSeconds: Double,
+        toleranceAfterSeconds: Double,
+        isExact: Bool? = nil
+    ) {
+        let safeBefore = (toleranceBeforeSeconds.isFinite && toleranceBeforeSeconds > 0) ? toleranceBeforeSeconds : 0
+        let safeAfter = (toleranceAfterSeconds.isFinite && toleranceAfterSeconds > 0) ? toleranceAfterSeconds : 0
+        self.toleranceBeforeSeconds = safeBefore
+        self.toleranceAfterSeconds = safeAfter
+        self.isExact = isExact ?? (safeBefore == 0 && safeAfter == 0)
+    }
+
+    var toleranceBefore: CMTime {
+        isExact ? .zero : CMTime(seconds: toleranceBeforeSeconds, preferredTimescale: 600)
+    }
+
+    var toleranceAfter: CMTime {
+        isExact ? .zero : CMTime(seconds: toleranceAfterSeconds, preferredTimescale: 600)
+    }
+
+    static func preferred(exact: Bool = false) -> RelayVideoSeekConfig {
+        exact ? .exact : .fastKeyframe
+    }
+
+    @MainActor
+    func seek(
+        player: AVPlayer,
+        to seconds: Double,
+        completionHandler: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
+        let safeSeconds = (seconds.isFinite && seconds > 0) ? seconds : 0
+        let target = CMTime(seconds: safeSeconds, preferredTimescale: 600)
+        if let completionHandler {
+            player.seek(
+                to: target,
+                toleranceBefore: toleranceBefore,
+                toleranceAfter: toleranceAfter
+            ) { finished in
+                Task { @MainActor in
+                    completionHandler(finished)
+                }
+            }
+        } else {
+            player.seek(
+                to: target,
+                toleranceBefore: toleranceBefore,
+                toleranceAfter: toleranceAfter
+            )
+        }
+    }
+}
+
+// MARK: - Adaptive Forward Buffer Policy (Instant-TTFF Startup + Stall Escalation)
 
 /// Pure adaptive buffering policy for `AVPlayerItem`.
-/// Starts with a small `8.0s` forward buffer to accelerate `isPlaybackLikelyToKeepUp`
-/// and lower TTFF, ramps up to `25.0s–30.0s` once steady playback holds for `>= 3.0s`,
-/// and elevates to `35.0s–45.0s` after stalls while keeping paused background buffering enabled.
+/// Starts with a tight `1.5s` forward buffer for instant first-frame startup and instant
+/// post-seek playback, ramps up to `30.0s` once steady playback holds for `>= 2.0s`,
+/// and elevates to `45.0s` after stalls while keeping paused background buffering enabled.
 struct RelayAdaptiveBufferPolicy: Equatable, Sendable {
     enum Phase: String, Equatable, Sendable {
         case initial
@@ -144,23 +219,23 @@ struct RelayAdaptiveBufferPolicy: Equatable, Sendable {
     private var steadyPlayStartedAt: TimeInterval? = nil
 
     init(
-        initialForwardBufferDuration: TimeInterval = 8.0,
-        steadyForwardBufferDuration: TimeInterval = 28.0,
-        stalledForwardBufferDuration: TimeInterval = 40.0,
-        steadyPlaybackThreshold: TimeInterval = 3.0
+        initialForwardBufferDuration: TimeInterval = 1.5,
+        steadyForwardBufferDuration: TimeInterval = 30.0,
+        stalledForwardBufferDuration: TimeInterval = 45.0,
+        steadyPlaybackThreshold: TimeInterval = 2.0
     ) {
         let safeInitial = (initialForwardBufferDuration.isFinite && initialForwardBufferDuration > 0)
             ? initialForwardBufferDuration
-            : 8.0
+            : 1.5
         let safeSteady = (steadyForwardBufferDuration.isFinite && steadyForwardBufferDuration > 0)
             ? min(max(steadyForwardBufferDuration, 25.0), 30.0)
-            : 28.0
+            : 30.0
         let safeStalled = (stalledForwardBufferDuration.isFinite && stalledForwardBufferDuration > 0)
             ? min(max(stalledForwardBufferDuration, 35.0), 45.0)
-            : 40.0
+            : 45.0
         let safeThreshold = (steadyPlaybackThreshold.isFinite && steadyPlaybackThreshold > 0)
             ? steadyPlaybackThreshold
-            : 3.0
+            : 2.0
 
         self.initialForwardBufferDuration = safeInitial
         self.steadyForwardBufferDuration = safeSteady

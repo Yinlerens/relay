@@ -143,6 +143,7 @@ final class ParkStore {
         self.storageRoot = base.appendingPathComponent("RelayPark", isDirectory: true)
         ParkStorageProtection.ensureProtectedDirectory(storageRoot)
         ParkImageLoader.registerWithCacheCoordinator()
+        ParkHLSCacheProxy.registerWithCacheCoordinator()
 
         self.allSources = ParkJSRuntime.shared.loadCatalogIndex()
         self.favorites = Self.loadRecords(from: storageRoot.appendingPathComponent("favorites.json"))

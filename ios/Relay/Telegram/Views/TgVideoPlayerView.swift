@@ -1,727 +1,9 @@
 import AVFoundation
 import AVKit
 import Observation
-import os
 import Photos
 import SwiftUI
 import UIKit
-
-private struct RelaySendableObserverToken: @unchecked Sendable {
-    let token: NSObjectProtocol
-}
-
-private final class RelayNotificationTokenBag: @unchecked Sendable {
-    private let lock = OSAllocatedUnfairLock<[RelaySendableObserverToken]>(initialState: [])
-
-    func add(_ token: NSObjectProtocol) {
-        let wrapped = RelaySendableObserverToken(token: token)
-        lock.withLock { $0.append(wrapped) }
-    }
-
-    func removeAll() {
-        let tokens = lock.withLock { current -> [RelaySendableObserverToken] in
-            let copy = current
-            current.removeAll()
-            return copy
-        }
-        for entry in tokens {
-            NotificationCenter.default.removeObserver(entry.token)
-        }
-    }
-
-    deinit {
-        removeAll()
-    }
-}
-
-/// Thread-safe holder so `TgVideoPlayerCoordinator.deinit` can always detach its periodic time observer under Swift 6.
-private final class RelayTimeObserverBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private weak var player: AVPlayer?
-    private var observer: Any?
-
-    func set(player: AVPlayer, observer: Any) {
-        let previous: (AVPlayer?, Any?)
-        lock.lock()
-        previous = (self.player, self.observer)
-        self.player = player
-        self.observer = observer
-        lock.unlock()
-        if let prevPlayer = previous.0, let prevObserver = previous.1 {
-            prevPlayer.removeTimeObserver(prevObserver)
-        }
-    }
-
-    func remove() {
-        let previous: (AVPlayer?, Any?)
-        lock.lock()
-        previous = (self.player, self.observer)
-        self.player = nil
-        self.observer = nil
-        lock.unlock()
-        if let prevPlayer = previous.0, let prevObserver = previous.1 {
-            prevPlayer.removeTimeObserver(prevObserver)
-        }
-    }
-
-    deinit {
-        remove()
-    }
-}
-
-// MARK: - Player Coordinator + Native PiP Controller
-
-@MainActor
-final class TgVideoPlayerCoordinator: NSObject, AVPictureInPictureControllerDelegate {
-    let player = AVPlayer()
-    var pipController: AVPictureInPictureController?
-    var desiredRate: Float = 1.0
-    var shouldPlayWhenReady = true {
-        didSet {
-            evaluateStallWatchdog()
-        }
-    }
-    private(set) var isPiPActive = false
-    private(set) var isRestoringFromPiP = false
-    private(set) var streamGeneration: UInt64 = 0
-    private(set) var seekStabilizer = RelaySeekStabilizer()
-    private(set) var adaptiveBufferPolicy = RelayAdaptiveBufferPolicy()
-    var recoveryPolicy = RelayStreamRecoveryPolicy()
-    private(set) var bufferedAheadSeconds: Double = 0
-    private(set) var isStallWatchdogActive: Bool = false
-
-    // Snapshot metadata preserved while hosted in TgStore during PiP.
-    var isUsingRemux: Bool = false
-    var remuxBaseOffset: Double = 0
-    var lastKnownDuration: Double = 0
-    var lastKnownPlayerItemSeconds: Double = 0
-    var lastKnownBufferedTime: Double = 0
-
-    var effectiveCurrentSeconds: Double {
-        let raw = player.currentTime().seconds
-        let itemSeconds = (raw.isFinite && raw >= 0) ? raw : lastKnownPlayerItemSeconds
-        return isUsingRemux ? (remuxBaseOffset + itemSeconds) : itemSeconds
-    }
-
-    var effectiveDurationSeconds: Double {
-        let itemDur = player.currentItem?.duration.seconds ?? 0
-        let validItemDur = (itemDur.isFinite && itemDur > 0) ? itemDur : 0
-        return max(lastKnownDuration, validItemDur)
-    }
-
-    private var preparedForLoadGeneration: UInt64?
-    private var hasUserSeekedSinceLoad = false
-    private var audioSessionActivated = false
-    private var hasAudioSessionObservers = false
-    private var wasPlayingBeforeInterruption = false
-    private weak var activePlayerLayer: AVPlayerLayer?
-    private let timeObserverBox = RelayTimeObserverBox()
-    private var statusObservation: NSKeyValueObservation?
-    private var timeControlObservation: NSKeyValueObservation?
-    private var bufferEmptyObservation: NSKeyValueObservation?
-    private var likelyToKeepUpObservation: NSKeyValueObservation?
-    private var lastReportedBuffering: Bool?
-    private let notificationBag = RelayNotificationTokenBag()
-    private let audioSessionNotificationBag = RelayNotificationTokenBag()
-    private let stallWatchdogLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
-
-    var onTimeUpdate: ((Double, Double, Double) -> Void)?
-    var onBufferingChanged: ((Bool) -> Void)?
-    var onError: ((String) -> Void)?
-    var onStallTimeout: (() -> Void)?
-    var onPlaybackEnded: (() -> Void)?
-    var onPlaybackPausedExternally: (() -> Void)?
-    var onPlaybackResumedExternally: (() -> Void)?
-    var onPiPStopped: (() -> Void)?
-    var onRestoreFromPiP: (() -> Void)?
-
-    override init() {
-        super.init()
-        player.automaticallyWaitsToMinimizeStalling = true
-        configureAudioSession()
-    }
-
-    deinit {
-        let task = stallWatchdogLock.withLock { current -> Task<Void, Never>? in
-            let existing = current
-            current = nil
-            return existing
-        }
-        task?.cancel()
-        timeObserverBox.remove()
-        notificationBag.removeAll()
-        audioSessionNotificationBag.removeAll()
-    }
-
-    func clearRestoringFromPiPFlag() {
-        isRestoringFromPiP = false
-    }
-
-    func configureAudioSession() {
-        let session = AVAudioSession.sharedInstance()
-        try? session.setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])
-        try? session.setActive(true)
-        audioSessionActivated = true
-        registerAudioSessionObserversIfNeeded()
-    }
-
-    private func registerAudioSessionObserversIfNeeded() {
-        guard !hasAudioSessionObservers else { return }
-        hasAudioSessionObservers = true
-
-        let interruptionToken = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.interruptionNotification,
-            object: AVAudioSession.sharedInstance(),
-            queue: .main
-        ) { [weak self] notification in
-            let typeValue = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
-            let optionsValue = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt
-            MainActor.assumeIsolated {
-                self?.handleAudioSessionInterruption(typeValue: typeValue, optionsValue: optionsValue)
-            }
-        }
-        audioSessionNotificationBag.add(interruptionToken)
-
-        let routeChangeToken = NotificationCenter.default.addObserver(
-            forName: AVAudioSession.routeChangeNotification,
-            object: AVAudioSession.sharedInstance(),
-            queue: .main
-        ) { [weak self] notification in
-            let reasonValue = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-            MainActor.assumeIsolated {
-                self?.handleAudioSessionRouteChange(reasonValue: reasonValue)
-            }
-        }
-        audioSessionNotificationBag.add(routeChangeToken)
-    }
-
-    private func handleAudioSessionInterruption(typeValue: UInt?, optionsValue: UInt?) {
-        guard let typeValue, let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
-            return
-        }
-        switch type {
-        case .began:
-            wasPlayingBeforeInterruption = shouldPlayWhenReady || player.timeControlStatus == .playing
-            shouldPlayWhenReady = false
-            player.pause()
-            refreshBufferingState(force: true)
-            onPlaybackPausedExternally?()
-        case .ended:
-            let shouldResume = optionsValue
-                .map { AVAudioSession.InterruptionOptions(rawValue: $0).contains(.shouldResume) } ?? false
-            let resume = wasPlayingBeforeInterruption && shouldResume
-            wasPlayingBeforeInterruption = false
-            if resume && player.currentItem != nil {
-                configureAudioSession()
-                shouldPlayWhenReady = true
-                player.playImmediately(atRate: desiredRate)
-                refreshBufferingState(force: true)
-                onPlaybackResumedExternally?()
-            }
-        @unknown default:
-            break
-        }
-    }
-
-    private func handleAudioSessionRouteChange(reasonValue: UInt?) {
-        guard let reasonValue, let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else {
-            return
-        }
-        if reason == .oldDeviceUnavailable {
-            wasPlayingBeforeInterruption = false
-            shouldPlayWhenReady = false
-            player.pause()
-            refreshBufferingState(force: true)
-            onPlaybackPausedExternally?()
-        }
-    }
-
-    func attachLayer(_ layer: AVPlayerLayer) {
-        activePlayerLayer = layer
-        layer.player = player
-        layer.videoGravity = .resizeAspect
-        if !isPiPActive && pipController?.playerLayer !== layer {
-            pipController?.delegate = nil
-            pipController = nil
-        }
-        if pipController == nil && AVPictureInPictureController.isPictureInPictureSupported() {
-            pipController = AVPictureInPictureController(playerLayer: layer)
-            pipController?.delegate = self
-            pipController?.canStartPictureInPictureAutomaticallyFromInline = true
-        }
-    }
-
-    private func rebindPiPControllerIfNeeded() {
-        guard !isPiPActive, let layer = activePlayerLayer else { return }
-        if pipController?.playerLayer !== layer {
-            pipController?.delegate = nil
-            pipController = nil
-            if AVPictureInPictureController.isPictureInPictureSupported() {
-                pipController = AVPictureInPictureController(playerLayer: layer)
-                pipController?.delegate = self
-                pipController?.canStartPictureInPictureAutomaticallyFromInline = true
-            }
-        }
-    }
-
-    /// Immediately pauses any previous stream, detaches all observers, advances `streamGeneration`,
-    /// and resets seek/buffer state BEFORE entering async ticket resolution so stale callbacks
-    /// cannot pollute `remuxBaseOffset` or `currentTime`.
-    @discardableResult
-    func prepareForStreamSwitch() -> UInt64 {
-        streamGeneration &+= 1
-        if streamGeneration == 0 {
-            streamGeneration = 1
-        }
-        preparedForLoadGeneration = streamGeneration
-        hasUserSeekedSinceLoad = false
-        stopStallWatchdog()
-        cleanupItemObservers()
-        player.currentItem?.cancelPendingSeeks()
-        player.pause()
-        player.replaceCurrentItem(with: nil)
-        seekStabilizer.reset()
-        adaptiveBufferPolicy.resetForNewStream()
-        bufferedAheadSeconds = 0
-        return streamGeneration
-    }
-
-    func beginScrub() {
-        seekStabilizer.beginScrub()
-        evaluateStallWatchdog()
-    }
-
-    func endScrubWithoutSeek() {
-        seekStabilizer.endScrubWithoutSeek()
-        evaluateStallWatchdog()
-    }
-
-    func evaluateTimeUpdate(
-        _ reportedSeconds: Double,
-        now: TimeInterval = Date().timeIntervalSinceReferenceDate
-    ) -> Bool {
-        seekStabilizer.shouldAcceptTimeUpdate(reportedSeconds, now: now)
-    }
-
-    @discardableResult
-    func seek(
-        to seconds: Double,
-        rate: Float? = nil,
-        shouldResume: Bool? = nil,
-        completion: (@MainActor (Bool) -> Void)? = nil
-    ) -> UInt64 {
-        let clamped = max(0, seconds.isFinite ? seconds : 0)
-        hasUserSeekedSinceLoad = true
-        player.currentItem?.cancelPendingSeeks()
-        let token = seekStabilizer.commitSeek(target: clamped)
-        adaptiveBufferPolicy.noteSeek()
-        if let item = player.currentItem {
-            adaptiveBufferPolicy.apply(to: item)
-        }
-
-        if let rate {
-            desiredRate = rate
-        }
-        let targetRate = rate ?? desiredRate
-        let resumePlaying = shouldResume ?? shouldPlayWhenReady
-        let loadGen = streamGeneration
-        let cm = CMTime(seconds: clamped, preferredTimescale: 600)
-
-        evaluateStallWatchdog()
-
-        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-            Task { @MainActor in
-                guard let self, self.streamGeneration == loadGen else { return }
-                let isCurrentToken = (self.seekStabilizer.activeToken == token)
-                self.seekStabilizer.markSeekCompletion(token: token, finished: finished)
-                guard isCurrentToken else { return }
-                if finished && resumePlaying && self.shouldPlayWhenReady {
-                    self.player.rate = targetRate
-                }
-                self.refreshBufferingState(force: true)
-                completion?(finished)
-            }
-        }
-        return token
-    }
-
-    func load(
-        url: URL,
-        initialSeekSeconds: Double,
-        isDirectRange: Bool,
-        playbackRate: Float,
-        autoPlay: Bool = true
-    ) {
-        if preparedForLoadGeneration != streamGeneration {
-            streamGeneration &+= 1
-            if streamGeneration == 0 {
-                streamGeneration = 1
-            }
-        }
-        preparedForLoadGeneration = nil
-        hasUserSeekedSinceLoad = false
-        wasPlayingBeforeInterruption = false
-        let loadGen = streamGeneration
-
-        configureAudioSession()
-        desiredRate = playbackRate
-        stopStallWatchdog()
-        shouldPlayWhenReady = autoPlay
-        stopStallWatchdog()
-        cleanupItemObservers()
-        player.currentItem?.cancelPendingSeeks()
-        if !autoPlay {
-            player.pause()
-        }
-        seekStabilizer.reset()
-        adaptiveBufferPolicy.resetForNewStream()
-        bufferedAheadSeconds = 0
-
-        let clampedInitialSeek = max(0, initialSeekSeconds.isFinite ? initialSeekSeconds : 0)
-        if isDirectRange && clampedInitialSeek > 1.5 {
-            _ = seekStabilizer.commitSeek(target: clampedInitialSeek)
-        }
-
-        let asset = AVURLAsset(url: url)
-        let item = AVPlayerItem(asset: asset)
-        adaptiveBufferPolicy.apply(to: item)
-        player.replaceCurrentItem(with: item)
-
-        statusObservation = item.observe(\.status, options: [.new, .initial]) { [weak self] observed, _ in
-            let currentStatus = observed.status
-            let errText = observed.error?.localizedDescription
-            Task { @MainActor in
-                guard let self, self.streamGeneration == loadGen else { return }
-                switch currentStatus {
-                case .readyToPlay:
-                    if isDirectRange && clampedInitialSeek > 1.5 && !self.hasUserSeekedSinceLoad {
-                        self.player.currentItem?.cancelPendingSeeks()
-                        let token = self.seekStabilizer.commitSeek(target: clampedInitialSeek)
-                        let target = CMTime(seconds: clampedInitialSeek, preferredTimescale: 600)
-                        self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-                            Task { @MainActor in
-                                guard let self, self.streamGeneration == loadGen else { return }
-                                let isCurrentToken = (self.seekStabilizer.activeToken == token)
-                                self.seekStabilizer.markSeekCompletion(token: token, finished: finished)
-                                guard isCurrentToken else { return }
-                                if finished && self.shouldPlayWhenReady {
-                                    self.player.playImmediately(atRate: self.desiredRate)
-                                }
-                                self.refreshBufferingState(force: true)
-                            }
-                        }
-                    } else {
-                        if self.shouldPlayWhenReady {
-                            self.player.playImmediately(atRate: self.desiredRate)
-                        }
-                        self.refreshBufferingState(force: true)
-                    }
-                case .failed:
-                    self.stopStallWatchdog()
-                    self.lastReportedBuffering = false
-                    self.onBufferingChanged?(false)
-                    self.onError?(errText ?? "视频流加载失败")
-                default:
-                    self.refreshBufferingState()
-                }
-            }
-        }
-
-        timeControlObservation = player.observe(\.timeControlStatus, options: [.new, .initial]) { [weak self] _, _ in
-            Task { @MainActor in
-                guard let self, self.streamGeneration == loadGen else { return }
-                self.refreshBufferingState()
-            }
-        }
-
-        bufferEmptyObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in
-                guard let self, self.streamGeneration == loadGen else { return }
-                self.refreshBufferingState()
-            }
-        }
-
-        likelyToKeepUpObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in
-                guard let self, self.streamGeneration == loadGen else { return }
-                self.refreshBufferingState()
-            }
-        }
-
-        let stallToken = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemPlaybackStalled,
-            object: item,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.streamGeneration == loadGen else { return }
-                self.handlePlaybackStall()
-            }
-        }
-        notificationBag.add(stallToken)
-
-        let failedToEndToken = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemFailedToPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { [weak self] notification in
-            let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
-            let message = err?.localizedDescription ?? "视频流播放中断"
-            MainActor.assumeIsolated {
-                guard let self, self.streamGeneration == loadGen else { return }
-                self.stopStallWatchdog()
-                self.lastReportedBuffering = false
-                self.onBufferingChanged?(false)
-                self.onError?(message)
-            }
-        }
-        notificationBag.add(failedToEndToken)
-
-        let didPlayToEndToken = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self, self.streamGeneration == loadGen else { return }
-                self.wasPlayingBeforeInterruption = false
-                self.shouldPlayWhenReady = false
-                self.stopStallWatchdog()
-                self.player.pause()
-                self.lastReportedBuffering = false
-                self.onBufferingChanged?(false)
-                self.onPlaybackEnded?()
-            }
-        }
-        notificationBag.add(didPlayToEndToken)
-
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
-        let observerToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            MainActor.assumeIsolated {
-                guard let self,
-                      self.streamGeneration == loadGen,
-                      let currentItem = self.player.currentItem else { return }
-                let cur = time.seconds.isFinite ? max(0, time.seconds) : 0
-                let durRaw = currentItem.duration.seconds
-                let dur = (durRaw.isFinite && durRaw > 0) ? durRaw : 0
-                var bufferedEnd: Double = 0
-                if let lastRange = currentItem.loadedTimeRanges.last?.timeRangeValue {
-                    let end = CMTimeGetSeconds(lastRange.start) + CMTimeGetSeconds(lastRange.duration)
-                    if end.isFinite { bufferedEnd = end }
-                }
-                self.lastKnownPlayerItemSeconds = cur
-                if dur > 0 && !self.isUsingRemux {
-                    self.lastKnownDuration = dur
-                }
-                self.lastKnownBufferedTime = self.isUsingRemux ? (self.remuxBaseOffset + bufferedEnd) : bufferedEnd
-                self.bufferedAheadSeconds = max(0, bufferedEnd - cur)
-
-                let isActivelyPlaying = self.shouldPlayWhenReady && self.player.timeControlStatus == .playing
-                let buffering = self.computeIsBuffering()
-                self.adaptiveBufferPolicy.notePlaybackProgress(
-                    isPlaying: isActivelyPlaying,
-                    isBuffering: buffering
-                )
-                self.adaptiveBufferPolicy.apply(to: currentItem)
-                if self.adaptiveBufferPolicy.phase == .steady {
-                    self.recoveryPolicy.resetReconnectAttempts()
-                }
-
-                guard self.evaluateTimeUpdate(cur) else { return }
-                self.onTimeUpdate?(cur, dur, bufferedEnd)
-            }
-        }
-        timeObserverBox.set(player: player, observer: observerToken)
-        evaluateStallWatchdog()
-    }
-
-    func handlePlaybackStall() {
-        adaptiveBufferPolicy.noteStall()
-        if let item = player.currentItem {
-            adaptiveBufferPolicy.apply(to: item)
-        }
-        if shouldPlayWhenReady {
-            lastReportedBuffering = true
-            onBufferingChanged?(true)
-        }
-        evaluateStallWatchdog()
-    }
-
-    func evaluateStallWatchdog() {
-        let buffering = lastReportedBuffering ?? computeIsBuffering()
-        let shouldRun = recoveryPolicy.shouldRunStallWatchdog(
-            shouldPlayWhenReady: shouldPlayWhenReady,
-            isBuffering: buffering,
-            isScrubbing: seekStabilizer.isScrubbing
-        )
-        guard shouldRun else {
-            stopStallWatchdog()
-            return
-        }
-        guard player.currentItem != nil, !isStallWatchdogActive else {
-            return
-        }
-
-        let watchdogGen = streamGeneration
-        let timeout = recoveryPolicy.stallWatchdogTimeout
-        isStallWatchdogActive = true
-        let task = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(timeout))
-            guard !Task.isCancelled,
-                  let self,
-                  self.streamGeneration == watchdogGen else { return }
-            self.stallWatchdogLock.withLock { $0 = nil }
-            self.isStallWatchdogActive = false
-            let stillBuffering = self.lastReportedBuffering ?? self.computeIsBuffering()
-            guard self.recoveryPolicy.shouldRunStallWatchdog(
-                shouldPlayWhenReady: self.shouldPlayWhenReady,
-                isBuffering: stillBuffering,
-                isScrubbing: self.seekStabilizer.isScrubbing
-            ) else {
-                return
-            }
-            self.adaptiveBufferPolicy.noteStall()
-            if let item = self.player.currentItem {
-                self.adaptiveBufferPolicy.apply(to: item)
-            }
-            self.onStallTimeout?()
-        }
-        stallWatchdogLock.withLock { $0 = task }
-    }
-
-    func stopStallWatchdog() {
-        let existing = stallWatchdogLock.withLock { current -> Task<Void, Never>? in
-            let t = current
-            current = nil
-            return t
-        }
-        existing?.cancel()
-        isStallWatchdogActive = false
-    }
-
-    func refreshBufferingState(force: Bool = false) {
-        let buffering = computeIsBuffering()
-        if force || lastReportedBuffering != buffering {
-            lastReportedBuffering = buffering
-            onBufferingChanged?(buffering)
-        }
-        evaluateStallWatchdog()
-    }
-
-    private func computeIsBuffering() -> Bool {
-        guard let item = player.currentItem else { return false }
-        if item.status == .failed { return false }
-        if item.status == .unknown {
-            return shouldPlayWhenReady
-        }
-        switch player.timeControlStatus {
-        case .paused:
-            return false
-        case .waitingToPlayAtSpecifiedRate:
-            return true
-        case .playing:
-            return item.isPlaybackBufferEmpty && !item.isPlaybackLikelyToKeepUp
-        @unknown default:
-            return false
-        }
-    }
-
-    func togglePiP() {
-        guard let pip = pipController else { return }
-        if pip.isPictureInPictureActive {
-            pip.stopPictureInPicture()
-        } else {
-            pip.startPictureInPicture()
-        }
-    }
-
-    func cleanupItemObservers() {
-        statusObservation?.invalidate()
-        statusObservation = nil
-        timeControlObservation?.invalidate()
-        timeControlObservation = nil
-        bufferEmptyObservation?.invalidate()
-        bufferEmptyObservation = nil
-        likelyToKeepUpObservation?.invalidate()
-        likelyToKeepUpObservation = nil
-        notificationBag.removeAll()
-        lastReportedBuffering = nil
-        timeObserverBox.remove()
-    }
-
-    func stop() {
-        if isPiPActive {
-            pipController?.stopPictureInPicture()
-            isPiPActive = false
-        }
-        isRestoringFromPiP = false
-        wasPlayingBeforeInterruption = false
-        shouldPlayWhenReady = false
-        stopStallWatchdog()
-        cleanupItemObservers()
-        audioSessionNotificationBag.removeAll()
-        hasAudioSessionObservers = false
-        seekStabilizer.reset()
-        adaptiveBufferPolicy.resetForNewStream()
-        bufferedAheadSeconds = 0
-        onTimeUpdate = nil
-        onBufferingChanged = nil
-        onError = nil
-        onStallTimeout = nil
-        onPlaybackEnded = nil
-        onPlaybackPausedExternally = nil
-        onPlaybackResumedExternally = nil
-        onPiPStopped = nil
-        onRestoreFromPiP = nil
-        player.pause()
-        player.replaceCurrentItem(with: nil)
-        if audioSessionActivated {
-            audioSessionActivated = false
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        }
-    }
-
-    // MARK: - AVPictureInPictureControllerDelegate
-
-    nonisolated func pictureInPictureControllerWillStartPictureInPicture(
-        _ pictureInPictureController: AVPictureInPictureController
-    ) {
-        MainActor.assumeIsolated {
-            self.isPiPActive = true
-        }
-    }
-
-    nonisolated func pictureInPictureControllerDidStopPictureInPicture(
-        _ pictureInPictureController: AVPictureInPictureController
-    ) {
-        MainActor.assumeIsolated {
-            self.isPiPActive = false
-            self.rebindPiPControllerIfNeeded()
-            self.onPiPStopped?()
-        }
-    }
-
-    nonisolated func pictureInPictureController(
-        _ pictureInPictureController: AVPictureInPictureController,
-        failedToStartPictureInPictureWithError error: Error
-    ) {
-        MainActor.assumeIsolated {
-            self.isPiPActive = false
-            self.isRestoringFromPiP = false
-        }
-    }
-
-    nonisolated func pictureInPictureController(
-        _ pictureInPictureController: AVPictureInPictureController,
-        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping @Sendable (Bool) -> Void
-    ) {
-        MainActor.assumeIsolated {
-            self.isRestoringFromPiP = true
-            self.onRestoreFromPiP?()
-        }
-        completionHandler(true)
-    }
-}
 
 /// Sendable `@MainActor` progress holder so background download progress updates cleanly under Swift 6.
 @MainActor
@@ -736,18 +18,21 @@ private final class TgVideoDownloadState {
     }
 }
 
-// MARK: - Silky-Smooth Fullscreen Telegram Hardware Player
+// MARK: - Silky-Smooth Fullscreen Telegram AetherEngine Player
 
 struct TgVideoPlayerView: View {
     let target: TgPlayingVideoTarget
 
     @Environment(TgStore.self) private var tg
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
-    @State private var coordinator: TgVideoPlayerCoordinator? = nil
+    @State private var coordinator: RelayAetherPlaybackCoordinator? = nil
     @State private var orientationLeaseId: UUID? = nil
     @State private var downloadState = TgVideoDownloadState()
-    @State private var speedTracker = RelayAVPlayerSpeedTracker()
+    @State private var speedTracker = RelayLiveSpeedTracker()
+    @State private var storyboardProvider = RelayStoryboardPreviewProvider()
+    @State private var scrubFrameExtractor: RelayAetherFrameExtractorAdapter? = nil
     @State private var gestureState = RelayVideoGestureStateMachine(isControlsVisible: true)
 
     @State private var isPlaying = true
@@ -758,13 +43,14 @@ struct TgVideoPlayerView: View {
     @State private var fillScreen = false
     @State private var isViewVisible = false
 
-    /// Dynamically tracks whether the active stream is using FFmpeg remux (including mid-playback fallback).
+    /// Tracks whether the active stream fell back to server-side FFmpeg remux (`/api/tg/remux`).
+    /// Always starts `false` so `AetherEngine` natively demuxes & hardware-decodes direct `/api/tg/stream`.
     @State private var usingRemux = false
 
     @State private var currentTime: Double = 0
     @State private var knownDuration: Double = 0
     @State private var bufferedTime: Double = 0
-    /// For live zero-copy FFmpeg remux streams (`?start=offset`), tracks the base offset in seconds.
+    /// For emergency FFmpeg remux fallback streams (`?start=offset`), tracks the base offset in seconds.
     @State private var remuxBaseOffset: Double = 0
 
     @State private var isScrubbing = false
@@ -777,10 +63,10 @@ struct TgVideoPlayerView: View {
 
     @State private var controlsHideTask: Task<Void, Never>? = nil
     @State private var streamLoadTask: Task<Void, Never>? = nil
+    @State private var storyboardTask: Task<Void, Never>? = nil
     @State private var remuxSeekDebounceTask: Task<Void, Never>? = nil
     @State private var streamGeneration: UInt64 = 0
     @State private var downloadTask: Task<Void, Never>? = nil
-    @State private var activeVideoAsset: AVAsset? = nil
     @State private var topBarHeight: CGFloat = 0
     @State private var bottomControlsHeight: CGFloat = 0
     @State private var stallGraceUsedForCurrentStream = false
@@ -807,19 +93,16 @@ struct TgVideoPlayerView: View {
         return candidate > 0 ? candidate : nil
     }
 
-    private var cachedPosterImage: UIImage? {
-        guard let thumbPath = target.media.thumbUrl, !thumbPath.isEmpty else {
-            return nil
-        }
-        return TgImageCache.shared.cachedImage(relativePath: thumbPath, api: tg.api)
-    }
-
     private var canSwitchToRemuxFallback: Bool {
         !usingRemux && (tg.status?.ffmpegAvailable != false)
     }
 
+    private var activeSpeedText: String? {
+        speedTracker.formattedSpeed ?? coordinator?.formattedLiveSpeed
+    }
+
     private var bufferingStatusText: String {
-        if let speedText = speedTracker.formattedSpeed {
+        if let speedText = activeSpeedText {
             if usingRemux {
                 return "重封装拉流中 · \(speedText)"
             }
@@ -842,12 +125,9 @@ struct TgVideoPlayerView: View {
                 Color.black.ignoresSafeArea()
 
                 if let coordinator {
-                    RelayPlayerLayerView(
-                        player: coordinator.player,
-                        videoGravity: fillScreen ? .resizeAspectFill : .resizeAspect,
-                        onLayerReady: { layer in
-                            coordinator.attachLayer(layer)
-                        }
+                    RelayAetherPlayerSurface(
+                        coordinator: coordinator,
+                        videoGravity: fillScreen ? .resizeAspectFill : .resizeAspect
                     )
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
@@ -908,7 +188,7 @@ struct TgVideoPlayerView: View {
                         HStack(spacing: 10) {
                             Button("重试") {
                                 errorMessage = nil
-                                coordinator?.recoveryPolicy.resetAll()
+                                coordinator?.resetRecoveryState()
                                 startStream(
                                     forceRemux: usingRemux,
                                     startAt: displayedCurrentTime,
@@ -925,7 +205,7 @@ struct TgVideoPlayerView: View {
                             if canSwitchToRemuxFallback {
                                 Button("切换重封装流") {
                                     errorMessage = nil
-                                    coordinator?.recoveryPolicy.resetAll()
+                                    coordinator?.resetRecoveryState()
                                     startStream(
                                         forceRemux: true,
                                         startAt: displayedCurrentTime,
@@ -966,6 +246,14 @@ struct TgVideoPlayerView: View {
             }
         }
         .statusBarHidden(!(showControls || errorMessage != nil))
+        .onChange(of: fillScreen) { _, newValue in
+            coordinator?.videoGravity = newValue ? .resizeAspectFill : .resizeAspect
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active, isViewVisible {
+                coordinator?.restoreForegroundVideoIfNeeded()
+            }
+        }
         .onAppear {
             isViewVisible = true
             if orientationLeaseId == nil {
@@ -973,8 +261,18 @@ struct TgVideoPlayerView: View {
             }
 
             if let existing = coordinator {
-                speedTracker.attach(player: existing.player)
+                if tg.activePiPCoordinator === existing {
+                    _ = tg.takeHostedPiPCoordinator(for: target)
+                    existing.reattachFromPiP()
+                }
+                existing.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
+                existing.bindSpeedTracker(speedTracker)
                 bindCoordinatorCallbacks(existing)
+                if scrubFrameExtractor == nil {
+                    rebuildScrubFrameExtractor(for: existing)
+                }
+                startStoryboardLoadingIfNeeded()
+                syncSpeedTrackerState()
                 return
             }
 
@@ -982,25 +280,26 @@ struct TgVideoPlayerView: View {
                 coordinator = hosted
                 usingRemux = hosted.isUsingRemux
                 remuxBaseOffset = hosted.remuxBaseOffset
-                knownDuration = max(hosted.lastKnownDuration, target.media.duration ?? 0)
-                selectedRate = hosted.desiredRate
+                knownDuration = max(hosted.effectiveDurationSeconds, target.media.duration ?? 0)
+                selectedRate = hosted.preferredRate
                 streamGeneration = hosted.streamGeneration
-                activeVideoAsset = hosted.player.currentItem?.asset
-                let rawSec = hosted.player.currentTime().seconds
-                currentTime = (rawSec.isFinite && rawSec >= 0) ? rawSec : hosted.lastKnownPlayerItemSeconds
-                bufferedTime = hosted.lastKnownBufferedTime
-                isPlaying = hosted.shouldPlayWhenReady || hosted.player.timeControlStatus == .playing
-                isBuffering = hosted.player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                currentTime = hosted.currentTime
+                bufferedTime = hosted.isUsingRemux
+                    ? (hosted.remuxBaseOffset + hosted.bufferedTime)
+                    : hosted.bufferedTime
+                isPlaying = hosted.isPlaying || hosted.shouldPlayWhenReady
+                isBuffering = hosted.isBuffering
                 isPreparingStream = false
                 errorMessage = nil
-                hasReachedPlaybackEnd = false
+                hasReachedPlaybackEnd = hosted.hasReachedPlaybackEnd
+                fillScreen = (hosted.videoGravity == .resizeAspectFill)
                 gestureState.setControlsVisible(showControls)
-                speedTracker.attach(player: hosted.player)
+                gestureState.updateSelectedRate(selectedRate)
+                hosted.bindSpeedTracker(speedTracker)
                 bindCoordinatorCallbacks(hosted)
-                if hosted.isPiPActive && !hosted.isRestoringFromPiP {
-                    hosted.pipController?.stopPictureInPicture()
-                }
-                hosted.clearRestoringFromPiPFlag()
+                hosted.reattachFromPiP()
+                rebuildScrubFrameExtractor(for: hosted)
+                startStoryboardLoadingIfNeeded()
                 syncSpeedTrackerState()
                 scheduleAutoHideControls()
                 return
@@ -1008,20 +307,23 @@ struct TgVideoPlayerView: View {
 
             // Stop any mismatched PiP player before starting a different video to prevent dual audio tracks.
             tg.stopHostedPiPPlayer()
+            RelayAetherPlaybackCoordinator.stopActivePiP()
 
-            let fresh = TgVideoPlayerCoordinator()
+            let fresh = RelayAetherPlaybackCoordinator()
             coordinator = fresh
             knownDuration = target.media.duration ?? 0
-            usingRemux = target.media.needsRemux
-            fresh.isUsingRemux = usingRemux
+            usingRemux = false
+            fresh.isUsingRemux = false
             fresh.lastKnownDuration = knownDuration
+            fresh.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
             gestureState.setControlsVisible(showControls)
-            speedTracker.attach(player: fresh.player)
+            fresh.bindSpeedTracker(speedTracker)
             bindCoordinatorCallbacks(fresh)
 
             let saved = tg.savedPosition(chatId: target.chatId, messageId: target.messageId)
-            fresh.recoveryPolicy.resetAll()
-            startStream(forceRemux: target.media.needsRemux, startAt: saved, refreshTicket: false, autoPlay: true)
+            fresh.resetRecoveryState()
+            startStream(forceRemux: false, startAt: saved, refreshTicket: false, autoPlay: true)
+            startStoryboardLoadingIfNeeded()
             scheduleAutoHideControls()
         }
         .onDisappear {
@@ -1029,9 +331,13 @@ struct TgVideoPlayerView: View {
             controlsHideTask?.cancel()
             remuxSeekDebounceTask?.cancel()
             streamLoadTask?.cancel()
+            storyboardTask?.cancel()
             downloadTask?.cancel()
             cancelLongPressBoostIfNeeded()
             speedTracker.stop()
+            scrubFrameExtractor?.cancelPending()
+            scrubFrameExtractor = nil
+            storyboardProvider.clear()
             tg.savePlaybackPosition(
                 chatId: target.chatId,
                 messageId: target.messageId,
@@ -1039,15 +345,13 @@ struct TgVideoPlayerView: View {
                 duration: effectiveDuration
             )
             if let activeCoordinator = coordinator {
+                activeCoordinator.releaseScrubPreviewDecoders()
                 activeCoordinator.isUsingRemux = usingRemux
                 activeCoordinator.remuxBaseOffset = remuxBaseOffset
                 activeCoordinator.lastKnownDuration = effectiveDuration
-                activeCoordinator.lastKnownPlayerItemSeconds = currentTime
-                activeCoordinator.lastKnownBufferedTime = bufferedTime
                 if activeCoordinator.isPiPActive {
                     hostCoordinatorInStoreForPiP(activeCoordinator)
                 } else {
-                    activeVideoAsset = nil
                     activeCoordinator.stop()
                     coordinator = nil
                 }
@@ -1059,34 +363,155 @@ struct TgVideoPlayerView: View {
         }
     }
 
-    private func bindCoordinatorCallbacks(_ activeCoordinator: TgVideoPlayerCoordinator) {
+    // MARK: - Storyboard Loading & Scrub Frame Extractor
+
+    private func startStoryboardLoadingIfNeeded() {
+        guard !storyboardProvider.isReady else { return }
+        storyboardTask?.cancel()
+        let chatId = target.chatId
+        let messageId = target.messageId
+        let store = tg
+        let provider = storyboardProvider
+
+        storyboardTask = Task { @MainActor in
+            let pollDelays: [Duration] = [
+                .milliseconds(1500),
+                .milliseconds(2500),
+                .milliseconds(3500),
+                .seconds(4),
+                .seconds(4),
+                .seconds(5),
+                .seconds(5),
+            ]
+            let maxAttempts = pollDelays.count + 1
+
+            for attempt in 0..<maxAttempts {
+                guard !Task.isCancelled else { return }
+                guard let manifest = await store.fetchStoryboardManifest(
+                    chatId: chatId,
+                    messageId: messageId
+                ) else {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+
+                if manifest.isReady {
+                    if let sheet = await store.fetchStoryboardSheetImage(
+                        chatId: chatId,
+                        messageId: messageId,
+                        sheetPath: manifest.sheetUrl
+                    ) {
+                        guard !Task.isCancelled else { return }
+                        provider.load(manifest: manifest, spriteSheet: sheet)
+                    }
+                    return
+                }
+
+                if manifest.isUnavailable {
+                    return
+                }
+
+                guard manifest.isGenerating, attempt < pollDelays.count else {
+                    return
+                }
+                do {
+                    try await Task.sleep(for: pollDelays[attempt])
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    private func rebuildScrubFrameExtractor(for activeCoordinator: RelayAetherPlaybackCoordinator) {
+        scrubFrameExtractor?.cancelPending()
+        let chatId = target.chatId
+        let messageId = target.messageId
+        let store = tg
+        let modeTag = usingRemux ? "remux" : "direct"
+        let cacheId = "tg:\(chatId):\(messageId):\(modeTag):\(activeCoordinator.streamGeneration)"
+        let fallbackFetcher: RelayAetherFrameExtractorAdapter.FallbackFrameFetcher = { seconds, _ in
+            await store.fetchVideoPreviewFrame(
+                chatId: chatId,
+                messageId: messageId,
+                seconds: seconds
+            )
+        }
+
+        if usingRemux {
+            // Remux fallback streams start at offset 0 on the server; query true timeline frames directly.
+            scrubFrameExtractor = RelayAetherFrameExtractorAdapter(
+                coordinator: nil,
+                cacheIdentifier: cacheId,
+                maxWidth: 320,
+                refined: false,
+                localSegmentResolver: nil,
+                fallbackFrameFetcher: fallbackFetcher
+            )
+        } else {
+            scrubFrameExtractor = activeCoordinator.makeScrubFrameExtractor(
+                cacheIdentifier: cacheId,
+                maxWidth: 320,
+                refined: false,
+                localSegmentResolver: nil,
+                fallbackFrameFetcher: fallbackFetcher
+            )
+        }
+    }
+
+    // MARK: - Coordinator Callback Binding & PiP Hosting
+
+    private func bindCoordinatorCallbacks(_ activeCoordinator: RelayAetherPlaybackCoordinator) {
         activeCoordinator.onTimeUpdate = { [weak activeCoordinator] cur, dur, buf in
             guard let activeCoordinator,
-                  activeCoordinator.streamGeneration == streamGeneration,
-                  !isPreparingStream else { return }
+                  !isPreparingStream,
+                  activeCoordinator.streamGeneration == streamGeneration else { return }
             currentTime = cur
             if dur > 0 && !usingRemux {
-                knownDuration = dur
+                knownDuration = max(knownDuration, dur)
             }
             bufferedTime = usingRemux ? (remuxBaseOffset + buf) : buf
+        }
+        activeCoordinator.onDurationChanged = { [weak activeCoordinator] dur in
+            guard let activeCoordinator,
+                  !isPreparingStream,
+                  activeCoordinator.streamGeneration == streamGeneration,
+                  dur > 0,
+                  !usingRemux else { return }
+            knownDuration = max(knownDuration, dur)
+        }
+        activeCoordinator.onBufferedTimeUpdate = { [weak activeCoordinator] buf in
+            guard let activeCoordinator,
+                  !isPreparingStream,
+                  activeCoordinator.streamGeneration == streamGeneration else { return }
+            bufferedTime = usingRemux ? (remuxBaseOffset + buf) : buf
+        }
+        activeCoordinator.onPlaybackStateChanged = { [weak activeCoordinator] _ in
+            guard let activeCoordinator, !isPreparingStream else { return }
+            streamGeneration = activeCoordinator.streamGeneration
         }
         activeCoordinator.onBufferingChanged = { waiting in
             isBuffering = waiting
             syncSpeedTrackerState()
         }
-        activeCoordinator.onError = { msg in
+        activeCoordinator.onError = { [weak activeCoordinator] msg, _ in
+            guard let activeCoordinator,
+                  activeCoordinator.streamGeneration == streamGeneration else { return }
             attemptStreamRecovery(reason: msg)
         }
-        activeCoordinator.onStallTimeout = { [weak activeCoordinator] in
+        activeCoordinator.onStallTimeout = { [weak activeCoordinator] reason in
             guard isViewVisible, !isScrubbing, !isPreparingStream else { return }
-            if speedTracker.isTracking,
-               speedTracker.bytesPerSecond > 64 * 1024,
+            let activeThroughput = max(
+                speedTracker.bytesPerSecond,
+                activeCoordinator?.liveThroughputBytesPerSecond ?? 0
+            )
+            if activeThroughput > 64 * 1024,
                !stallGraceUsedForCurrentStream {
                 stallGraceUsedForCurrentStream = true
                 activeCoordinator?.evaluateStallWatchdog()
                 return
             }
-            attemptStreamRecovery(reason: "视频流缓冲超时")
+            attemptStreamRecovery(reason: reason)
         }
         activeCoordinator.onPlaybackEnded = {
             hasReachedPlaybackEnd = true
@@ -1136,36 +561,31 @@ struct TgVideoPlayerView: View {
         }
     }
 
-    private func hostCoordinatorInStoreForPiP(_ activeCoordinator: TgVideoPlayerCoordinator) {
+    private func hostCoordinatorInStoreForPiP(_ activeCoordinator: RelayAetherPlaybackCoordinator) {
         let store = tg
         let hostedTarget = target
-        activeCoordinator.onTimeUpdate = nil
-        activeCoordinator.onBufferingChanged = nil
-        activeCoordinator.onError = nil
-        activeCoordinator.onStallTimeout = nil
-        activeCoordinator.onPlaybackEnded = nil
-        activeCoordinator.onPlaybackPausedExternally = nil
-        activeCoordinator.onPlaybackResumedExternally = nil
-        activeCoordinator.onRestoreFromPiP = { [weak store] in
-            guard let store else { return }
-            if store.activeVideo?.id != hostedTarget.id {
-                store.activeVideo = hostedTarget
+        activeCoordinator.detachForPiP(
+            onRestore: { [weak store] in
+                guard let store else { return }
+                if store.activeVideo?.id != hostedTarget.id {
+                    store.activeVideo = hostedTarget
+                }
+            },
+            onStopped: { [weak store, weak activeCoordinator] in
+                guard let store, let activeCoordinator else { return }
+                guard store.activePiPCoordinator === activeCoordinator else { return }
+                if activeCoordinator.isRestoringFromPiP || store.activeVideo?.id == hostedTarget.id {
+                    return
+                }
+                store.savePlaybackPosition(
+                    chatId: hostedTarget.chatId,
+                    messageId: hostedTarget.messageId,
+                    seconds: activeCoordinator.effectiveCurrentSeconds,
+                    duration: activeCoordinator.effectiveDurationSeconds
+                )
+                store.stopHostedPiPPlayer()
             }
-        }
-        activeCoordinator.onPiPStopped = { [weak store, weak activeCoordinator] in
-            guard let store, let activeCoordinator else { return }
-            guard store.activePiPCoordinator === activeCoordinator else { return }
-            if activeCoordinator.isRestoringFromPiP || store.activeVideo?.id == hostedTarget.id {
-                return
-            }
-            store.savePlaybackPosition(
-                chatId: hostedTarget.chatId,
-                messageId: hostedTarget.messageId,
-                seconds: activeCoordinator.effectiveCurrentSeconds,
-                duration: activeCoordinator.effectiveDurationSeconds
-            )
-            store.stopHostedPiPPlayer()
-        }
+        )
         store.hostPiPPlayer(activeCoordinator, target: hostedTarget)
     }
 
@@ -1173,11 +593,11 @@ struct TgVideoPlayerView: View {
     private var topStatusOverlay: some View {
         VStack {
             if gestureState.isLongPressSpeeding {
-                RelayLongPressSpeedBadge(
-                    rate: gestureState.activeBoostRate ?? RelayVideoGestureStateMachine.boostRate(for: selectedRate)
-                )
-                .padding(.top, showControls ? 64 : 18)
-                .transition(.opacity)
+                let rawBoost = gestureState.activeBoostRate ?? RelayVideoGestureStateMachine.boostRate(for: selectedRate)
+                let displayedBoost = min(rawBoost, coordinator?.maxSupportedRate ?? 2.0)
+                RelayLongPressSpeedBadge(rate: displayedBoost)
+                    .padding(.top, showControls ? 64 : 18)
+                    .transition(.opacity)
             } else if downloadState.isDownloading && !showControls {
                 let pct = Int(downloadState.progress * 100)
                 if let dlSpeed = downloadState.formattedSpeed {
@@ -1191,7 +611,7 @@ struct TgVideoPlayerView: View {
                 }
             } else if (isBuffering || isPreparingStream),
                       errorMessage == nil,
-                      let speedText = speedTracker.formattedSpeed {
+                      let speedText = activeSpeedText {
                 RelayBufferingSpeedPill(speedText: speedText)
                     .padding(.top, showControls ? 64 : 18)
                     .transition(.opacity)
@@ -1245,6 +665,7 @@ struct TgVideoPlayerView: View {
 
                 Button {
                     fillScreen.toggle()
+                    coordinator?.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
                     Haptics.selection()
                 } label: {
                     Image(systemName: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
@@ -1335,9 +756,10 @@ struct TgVideoPlayerView: View {
                         duration: scrubMaxDuration,
                         bufferedTime: scrubBufferedTime,
                         tintColor: TgTheme.tint,
-                        videoAsset: activeVideoAsset ?? coordinator?.player.currentItem?.asset,
-                        enableFramePreview: !usingRemux,
-                        fallbackPoster: cachedPosterImage,
+                        videoAsset: nil,
+                        enableFramePreview: true,
+                        storyboardProvider: storyboardProvider,
+                        frameExtractor: scrubFrameExtractor,
                         onScrubStateChanged: { active in
                             if active {
                                 scrubTarget = displayedCurrentTime
@@ -1347,6 +769,7 @@ struct TgVideoPlayerView: View {
                             } else {
                                 isScrubbing = false
                                 coordinator?.endScrubWithoutSeek()
+                                coordinator?.releaseScrubPreviewDecoders()
                                 scheduleAutoHideControls()
                             }
                         },
@@ -1354,6 +777,7 @@ struct TgVideoPlayerView: View {
                             scrubTarget = seconds
                         },
                         onSeekCommitted: { committedSeconds in
+                            coordinator?.releaseScrubPreviewDecoders()
                             seek(to: committedSeconds)
                         }
                     )
@@ -1378,14 +802,11 @@ struct TgVideoPlayerView: View {
                     Spacer()
 
                     Menu {
-                        ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0, 3.0], id: \.self) { rate in
+                        ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
                             Button {
                                 selectedRate = rate
-                                coordinator?.desiredRate = rate
+                                coordinator?.setPreferredRate(rate)
                                 gestureState.updateSelectedRate(rate)
-                                if isPlaying && !gestureState.isLongPressSpeeding {
-                                    coordinator?.player.rate = rate
-                                }
                                 scheduleAutoHideControls()
                             } label: {
                                 HStack {
@@ -1492,8 +913,9 @@ struct TgVideoPlayerView: View {
         if active {
             let action = gestureState.activateLongPressBoost(isPlaying: isPlaying, selectedRate: selectedRate)
             if case .startLongPressBoost(let boostRate) = action {
+                let clampedBoost = min(boostRate, coordinator.maxSupportedRate)
                 Haptics.tap(.light)
-                coordinator.player.rate = boostRate
+                coordinator.beginTemporaryBoost(rate: clampedBoost)
             }
         } else {
             cancelLongPressBoostIfNeeded()
@@ -1502,12 +924,8 @@ struct TgVideoPlayerView: View {
 
     private func cancelLongPressBoostIfNeeded() {
         let action = gestureState.cancelPress()
-        if case .endLongPressBoost(let restoreRate, _) = action {
-            if isPlaying {
-                coordinator?.player.rate = restoreRate
-            } else {
-                coordinator?.player.pause()
-            }
+        if case .endLongPressBoost(_, let shouldResumePlaying) = action {
+            coordinator?.endTemporaryBoost(restorePlaying: isPlaying && shouldResumePlaying)
         }
     }
 
@@ -1548,8 +966,7 @@ struct TgVideoPlayerView: View {
         isPreparingStream = false
         isBuffering = false
         isPlaying = false
-        coordinator?.shouldPlayWhenReady = false
-        coordinator?.player.pause()
+        coordinator?.pause()
         errorMessage = message
         controlsHideTask?.cancel()
         gestureState.setControlsVisible(true)
@@ -1572,7 +989,6 @@ struct TgVideoPlayerView: View {
 
         let gen = coordinator.prepareForStreamSwitch()
         streamGeneration = gen
-        activeVideoAsset = nil
         stallGraceUsedForCurrentStream = false
         hasReachedPlaybackEnd = false
 
@@ -1591,10 +1007,19 @@ struct TgVideoPlayerView: View {
         speedTracker.reset()
         syncSpeedTrackerState()
 
-        // Concurrent prewarm (30s per-video cooldown & concurrency window protected in TgStore)
+        // Concurrent server + client AetherEngine + storyboard prewarm (30s cooldown protected in TgStore)
         tg.prewarmVideo(chatId: target.chatId, messageId: target.messageId)
 
         let rate = selectedRate
+        let profile: RelayAetherStreamProfile = forceRemux ? .telegramRemuxFallback : .telegramSparseRange
+        let declaredDuration: Double? = forceRemux ? nil : target.media.duration
+        let loadConfig = RelayAetherLoadConfiguration.preset(
+            profile,
+            httpHeaders: [:],
+            autoplay: autoPlay,
+            declaredDurationSeconds: declaredDuration
+        )
+
         streamLoadTask = Task {
             do {
                 let url = try await tg.resolvedStreamURL(
@@ -1606,14 +1031,14 @@ struct TgVideoPlayerView: View {
                 )
                 guard !Task.isCancelled, gen == coordinator.streamGeneration else { return }
                 isPreparingStream = false
-                coordinator.load(
+                let loadedGen = coordinator.load(
                     url: url,
-                    initialSeekSeconds: forceRemux ? 0 : clampedStart,
-                    isDirectRange: !forceRemux,
-                    playbackRate: rate,
-                    autoPlay: autoPlay
+                    startPosition: forceRemux ? nil : (clampedStart > 1.5 ? clampedStart : nil),
+                    configuration: loadConfig,
+                    playbackRate: rate
                 )
-                activeVideoAsset = coordinator.player.currentItem?.asset
+                streamGeneration = loadedGen
+                rebuildScrubFrameExtractor(for: coordinator)
                 isPlaying = autoPlay
                 if !autoPlay {
                     isBuffering = false
@@ -1647,14 +1072,13 @@ struct TgVideoPlayerView: View {
     private func attemptStreamRecovery(reason: String) {
         guard isViewVisible, let coordinator else { return }
         let resumeAt = displayedCurrentTime
-        if let delay = coordinator.recoveryPolicy.nextReconnectDelay() {
+        if let delay = coordinator.consumeNextReconnectDelay() {
             remuxSeekDebounceTask?.cancel()
             remuxSeekDebounceTask = nil
             streamLoadTask?.cancel()
 
             let gen = coordinator.prepareForStreamSwitch()
             streamGeneration = gen
-            activeVideoAsset = nil
             stallGraceUsedForCurrentStream = false
             hasReachedPlaybackEnd = false
 
@@ -1672,6 +1096,15 @@ struct TgVideoPlayerView: View {
             syncSpeedTrackerState()
 
             let rate = selectedRate
+            let profile: RelayAetherStreamProfile = forceRemux ? .telegramRemuxFallback : .telegramSparseRange
+            let declaredDuration: Double? = forceRemux ? nil : target.media.duration
+            let loadConfig = RelayAetherLoadConfiguration.preset(
+                profile,
+                httpHeaders: [:],
+                autoplay: true,
+                declaredDurationSeconds: declaredDuration
+            )
+
             streamLoadTask = Task {
                 do {
                     try await Task.sleep(for: .seconds(delay))
@@ -1685,14 +1118,14 @@ struct TgVideoPlayerView: View {
                     )
                     guard !Task.isCancelled, gen == coordinator.streamGeneration else { return }
                     isPreparingStream = false
-                    coordinator.load(
+                    let loadedGen = coordinator.load(
                         url: url,
-                        initialSeekSeconds: forceRemux ? 0 : clampedResume,
-                        isDirectRange: !forceRemux,
-                        playbackRate: rate,
-                        autoPlay: true
+                        startPosition: forceRemux ? nil : (clampedResume > 1.5 ? clampedResume : nil),
+                        configuration: loadConfig,
+                        playbackRate: rate
                     )
-                    activeVideoAsset = coordinator.player.currentItem?.asset
+                    streamGeneration = loadedGen
+                    rebuildScrubFrameExtractor(for: coordinator)
                     isPlaying = true
                     syncSpeedTrackerState()
                 } catch is CancellationError {
@@ -1707,7 +1140,7 @@ struct TgVideoPlayerView: View {
                 }
             }
         } else if canSwitchToRemuxFallback {
-            coordinator.recoveryPolicy.resetReconnectAttempts()
+            coordinator.resetReconnectAttempts()
             startStream(forceRemux: true, startAt: resumeAt, refreshTicket: true, autoPlay: true)
         } else {
             enterTerminalErrorState(reason)
@@ -1718,30 +1151,28 @@ struct TgVideoPlayerView: View {
         guard let coordinator, errorMessage == nil else { return }
         Haptics.tap()
         if isPlaying {
-            coordinator.shouldPlayWhenReady = false
             cancelLongPressBoostIfNeeded()
-            coordinator.player.pause()
+            coordinator.pause()
             isPlaying = false
-            coordinator.refreshBufferingState(force: true)
             controlsHideTask?.cancel()
         } else {
             let atEnd = hasReachedPlaybackEnd
+                || coordinator.hasReachedPlaybackEnd
                 || (effectiveDuration > 1 && displayedCurrentTime >= effectiveDuration - 0.5)
             hasReachedPlaybackEnd = false
-            coordinator.configureAudioSession()
-            coordinator.shouldPlayWhenReady = true
-            coordinator.desiredRate = selectedRate
+            coordinator.setPreferredRate(selectedRate)
             isPlaying = true
             if atEnd {
                 if usingRemux {
                     startStream(forceRemux: true, startAt: 0, refreshTicket: false, autoPlay: true)
                 } else {
                     currentTime = 0
-                    _ = coordinator.seek(to: 0, rate: selectedRate, shouldResume: true)
+                    _ = coordinator.seek(to: 0, exact: false, shouldResume: true)
+                    streamGeneration = coordinator.streamGeneration
                 }
             } else {
-                coordinator.player.playImmediately(atRate: selectedRate)
-                coordinator.refreshBufferingState(force: true)
+                coordinator.play()
+                streamGeneration = coordinator.streamGeneration
             }
             if showControls {
                 scheduleAutoHideControls()
@@ -1755,12 +1186,11 @@ struct TgVideoPlayerView: View {
         hasReachedPlaybackEnd = false
         speedTracker.reset()
         if usingRemux {
-            // Debounce Remux seeks (150ms) and immediately fence off old stream callbacks to prevent FFmpeg storms
+            // Debounce emergency Remux fallback seeks (150ms) and fence off old stream callbacks to prevent FFmpeg storms
             remuxSeekDebounceTask?.cancel()
             streamLoadTask?.cancel()
             let gen = coordinator.prepareForStreamSwitch()
             streamGeneration = gen
-            activeVideoAsset = nil
             stallGraceUsedForCurrentStream = false
             remuxBaseOffset = clamped
             coordinator.remuxBaseOffset = clamped
@@ -1786,10 +1216,9 @@ struct TgVideoPlayerView: View {
                 isBuffering = true
                 syncSpeedTrackerState()
             }
-            let rate = gestureState.activeBoostRate ?? selectedRate
-            let shouldResume = isPlaying
-            coordinator.desiredRate = selectedRate
-            _ = coordinator.seek(to: clamped, rate: rate, shouldResume: shouldResume)
+            coordinator.setPreferredRate(selectedRate)
+            _ = coordinator.seek(to: clamped, exact: false, shouldResume: isPlaying)
+            streamGeneration = coordinator.streamGeneration
         }
         if showControls {
             scheduleAutoHideControls()
@@ -1815,10 +1244,12 @@ struct TgVideoPlayerView: View {
     }
 
     private func saveVideoToPhotoLibrary() async {
+        // Apple Photos requires MP4/MOV; use remux export only when the original container needs remuxing and FFmpeg is available.
+        let needsRemuxForPhotos = usingRemux || (target.media.needsRemux && tg.status?.ffmpegAvailable != false)
         guard let request = tg.authorizedMediaDownloadRequest(
             chatId: target.chatId,
             messageId: target.messageId,
-            forceRemux: usingRemux,
+            forceRemux: needsRemuxForPhotos,
             startSeconds: 0
         ) else {
             tg.onBanner("未配置服务端地址", true)

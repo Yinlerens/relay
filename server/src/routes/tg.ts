@@ -835,4 +835,98 @@ export function registerTgRoutes(
       throw err;
     }
   });
+
+  // MARK: - Storyboard Sprite Sheets & Fast Single-Frame Scrub Previews
+
+  app.get<{ Params: { chatId: string; msgId: string } }>(
+    "/api/tg/storyboard/:chatId/:msgId",
+    async (req, reply) => {
+      const chatId = parseChatId(req.params.chatId);
+      const msgId = parseMsgId(req.params.msgId);
+      const manifest = await bridge.getStoryboardManifest(chatId, msgId);
+      if (manifest.status === "generating") {
+        return reply
+          .code(202)
+          .header("Cache-Control", "no-store")
+          .send(manifest);
+      }
+      if (manifest.status === "ready") {
+        return reply
+          .code(200)
+          .header("Cache-Control", "private, max-age=3600")
+          .send(manifest);
+      }
+      return reply
+        .code(200)
+        .header("Cache-Control", "private, max-age=60")
+        .send(manifest);
+    }
+  );
+
+  app.get<{ Params: { chatId: string; msgId: string } }>(
+    "/api/tg/storyboard/:chatId/:msgId/sheet.jpg",
+    async (req, reply) => {
+      const chatId = parseChatId(req.params.chatId);
+      const msgId = parseMsgId(req.params.msgId);
+      const asset = await bridge.getStoryboardSheet(chatId, msgId);
+      if (!asset) {
+        return reply.code(404).send({ error: "Storyboard sheet not ready" });
+      }
+      applySafeMediaHeaders(reply, asset.mimeType || "image/jpeg", asset.fileName || "storyboard.jpg", {
+        alwaysDisposition: true,
+        defaultFileName: "storyboard.jpg",
+      });
+      const etagKey = asset.cacheKey || `${chatId}_${msgId}`;
+      return reply
+        .header("ETag", `W/"tg-sb-${etagKey}"`)
+        .header("Cache-Control", "private, max-age=86400")
+        .send(asset.bytes);
+    }
+  );
+
+  app.get<{
+    Params: { chatId: string; msgId: string };
+    Querystring: { t?: string };
+  }>("/api/tg/frame/:chatId/:msgId", async (req, reply) => {
+    const chatId = parseChatId(req.params.chatId);
+    const msgId = parseMsgId(req.params.msgId);
+
+    let timeSec = 0;
+    if (req.query.t !== undefined && req.query.t !== "") {
+      const trimmed = req.query.t.trim();
+      if (!/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        return reply.code(400).send({ error: "Invalid t parameter" });
+      }
+      const parsed = Number(trimmed);
+      if (!Number.isFinite(parsed) || parsed < 0) {
+        return reply.code(400).send({ error: "Invalid t parameter" });
+      }
+      timeSec = parsed;
+    }
+
+    const abort = new AbortController();
+    const onClose = () => abort.abort();
+    req.raw.on("close", onClose);
+
+    try {
+      const asset = await bridge.getVideoFrame(chatId, msgId, timeSec, abort.signal);
+      req.raw.off("close", onClose);
+      if (abort.signal.aborted) {
+        return reply.code(499).send();
+      }
+      if (!asset) {
+        return reply.code(404).send({ error: "Frame unavailable" });
+      }
+      applySafeMediaHeaders(reply, asset.mimeType || "image/jpeg", asset.fileName || "frame.jpg", {
+        alwaysDisposition: true,
+        defaultFileName: "frame.jpg",
+      });
+      return reply
+        .header("Cache-Control", "private, max-age=86400")
+        .send(asset.bytes);
+    } catch (err) {
+      req.raw.off("close", onClose);
+      throw err;
+    }
+  });
 }

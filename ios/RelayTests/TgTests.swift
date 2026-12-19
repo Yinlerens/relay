@@ -1102,7 +1102,7 @@ final class TgTests: XCTestCase {
             senderName: "Tester",
             media: videoMedia
         )
-        let pipCoord = TgVideoPlayerCoordinator()
+        let pipCoord = RelayAetherPlaybackCoordinator()
         store.hostPiPPlayer(pipCoord, target: videoTarget)
 
         store.status = TgStatus(state: "ready", hasCredentials: true)
@@ -1441,5 +1441,267 @@ final class TgTests: XCTestCase {
         XCTAssertNil(result, "Streaming image fetch exceeding maxImageBytes must be rejected")
         let usage = await imageCache.diskUsageBytes()
         XCTAssertEqual(usage, 0)
+    }
+
+    // MARK: - Storyboard Sprite Sheets & Fast Frame Preview (Model, URL Builders, 200/202 & Cache Reuse)
+
+    func testTgMediaInfoDecodesStoryboardUrlWhenPresentAndOmitted() throws {
+        let withStoryboardJSON = """
+        {
+          "kind": "video",
+          "mimeType": "video/mp4",
+          "duration": 125.5,
+          "isPlayableVideo": true,
+          "streamUrl": "/api/tg/stream/-1001/42",
+          "storyboardUrl": "/api/tg/storyboard/-1001/42"
+        }
+        """
+        let decodedWith = try JSONDecoder().decode(TgMediaInfo.self, from: Data(withStoryboardJSON.utf8))
+        XCTAssertEqual(decodedWith.kind, "video")
+        XCTAssertTrue(decodedWith.isPlayableVideo)
+        XCTAssertEqual(decodedWith.storyboardUrl, "/api/tg/storyboard/-1001/42")
+
+        let roundTripped = try JSONDecoder().decode(TgMediaInfo.self, from: try JSONEncoder().encode(decodedWith))
+        XCTAssertEqual(roundTripped.storyboardUrl, "/api/tg/storyboard/-1001/42")
+
+        let legacyServerJSON = """
+        {
+          "kind": "video",
+          "mimeType": "video/mp4",
+          "duration": 60,
+          "isPlayableVideo": true,
+          "streamUrl": "/api/tg/stream/-1001/43"
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(TgMediaInfo.self, from: Data(legacyServerJSON.utf8))
+        XCTAssertEqual(decodedLegacy.kind, "video")
+        XCTAssertNil(decodedLegacy.storyboardUrl)
+    }
+
+    func testTgStoreStoryboardAndFrameURLBuildersUseSigPOSIXAndRejectUnsafePaths() throws {
+        let baseURL = try XCTUnwrap(URL(string: "https://relay.example.com"))
+
+        // 1. canonicalStoryboardSheetPath strips query params and rejects external/traversal/non-storyboard paths
+        XCTAssertEqual(
+            TgStore.canonicalStoryboardSheetPath(
+                chatId: -100123,
+                messageId: 77,
+                sheetPath: "/api/tg/storyboard/-100123/77/sheet.jpg?v=2"
+            ),
+            "/api/tg/storyboard/-100123/77/sheet.jpg"
+        )
+        XCTAssertEqual(
+            TgStore.canonicalStoryboardSheetPath(
+                chatId: -100123,
+                messageId: 77,
+                sheetPath: "https://evil.example.com/sheet.jpg"
+            ),
+            "/api/tg/storyboard/-100123/77/sheet.jpg"
+        )
+        XCTAssertEqual(
+            TgStore.canonicalStoryboardSheetPath(
+                chatId: -100123,
+                messageId: 77,
+                sheetPath: "/api/tg/storyboard/../../etc/passwd"
+            ),
+            "/api/tg/storyboard/-100123/77/sheet.jpg"
+        )
+        XCTAssertEqual(
+            TgStore.canonicalStoryboardSheetPath(
+                chatId: -100123,
+                messageId: 77,
+                sheetPath: "/api/tg/media/-100123/77"
+            ),
+            "/api/tg/storyboard/-100123/77/sheet.jpg"
+        )
+
+        // 2. Manifest & sheet URLs carry ?sig= and never ?token=
+        let manifestURL = try XCTUnwrap(TgStore.buildStoryboardManifestURL(
+            baseURL: baseURL,
+            chatId: -100123,
+            messageId: 77,
+            sig: "sb_sig_1"
+        ))
+        let manifestComps = try XCTUnwrap(URLComponents(url: manifestURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(manifestComps.path, "/api/tg/storyboard/-100123/77")
+        XCTAssertEqual(manifestComps.queryItems?.first(where: { $0.name == "sig" })?.value, "sb_sig_1")
+        XCTAssertFalse(manifestURL.absoluteString.contains("token="))
+
+        let sheetURL = try XCTUnwrap(TgStore.buildStoryboardSheetURL(
+            baseURL: baseURL,
+            chatId: -100123,
+            messageId: 77,
+            sheetPath: "/api/tg/storyboard/-100123/77/sheet.jpg",
+            sig: "sb_sig_1"
+        ))
+        let sheetComps = try XCTUnwrap(URLComponents(url: sheetURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(sheetComps.path, "/api/tg/storyboard/-100123/77/sheet.jpg")
+        XCTAssertEqual(sheetComps.queryItems?.first(where: { $0.name == "sig" })?.value, "sb_sig_1")
+        XCTAssertFalse(sheetURL.absoluteString.contains("token="))
+
+        // 3. Fast single-frame URL formats `t` in POSIX locale (no comma) and clamps negative/NaN to 0.00
+        let frameURL = try XCTUnwrap(TgStore.buildVideoFrameURL(
+            baseURL: baseURL,
+            chatId: -100123,
+            messageId: 77,
+            seconds: 1234.56,
+            sig: "frame_sig_1"
+        ))
+        let frameComps = try XCTUnwrap(URLComponents(url: frameURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(frameComps.path, "/api/tg/frame/-100123/77")
+        XCTAssertEqual(frameComps.queryItems?.first(where: { $0.name == "t" })?.value, "1234.56")
+        XCTAssertEqual(frameComps.queryItems?.first(where: { $0.name == "sig" })?.value, "frame_sig_1")
+        XCTAssertFalse(frameURL.absoluteString.contains(","))
+        XCTAssertFalse(frameURL.absoluteString.contains("%2C"))
+        XCTAssertFalse(frameURL.absoluteString.contains("token="))
+
+        let clampedFrameURL = try XCTUnwrap(TgStore.buildVideoFrameURL(
+            baseURL: baseURL,
+            chatId: -100123,
+            messageId: 77,
+            seconds: -42.0,
+            sig: nil
+        ))
+        let clampedComps = try XCTUnwrap(URLComponents(url: clampedFrameURL, resolvingAgainstBaseURL: false))
+        XCTAssertEqual(clampedComps.queryItems?.first(where: { $0.name == "t" })?.value, "0.00")
+        XCTAssertNil(clampedComps.queryItems?.first(where: { $0.name == "sig" }))
+    }
+
+    @MainActor
+    func testTgStoreFetchStoryboardManifest202And200SheetCacheReuseAndPreviewFrame() async throws {
+        let (defaults, suite) = makeIsolatedDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let sampleJPEG = try XCTUnwrap(
+            UIGraphicsImageRenderer(size: CGSize(width: 160, height: 90)).image { ctx in
+                UIColor.systemIndigo.setFill()
+                ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 90))
+            }.jpegData(compressionQuality: 0.8)
+        )
+
+        let manifestAttempt = OSAllocatedUnfairLock(initialState: 0)
+        let sheetFetchCount = OSAllocatedUnfairLock(initialState: 0)
+        let frameFetchCount = OSAllocatedUnfairLock(initialState: 0)
+        let capturedRequests = OSAllocatedUnfairLock<[(path: String, query: String, auth: String?)]>(initialState: [])
+
+        TgMockURLProtocol.setHandler { req in
+            let url = req.url!
+            let path = url.path
+            let query = url.query ?? ""
+            let auth = req.value(forHTTPHeaderField: "Authorization")
+            capturedRequests.withLock { $0.append((path: path, query: query, auth: auth)) }
+
+            if path == "/api/tg/media-ticket" {
+                let json = Data(#"{"ok":true,"sig":"sb_ticket_xyz","expiresAt":4102444800000}"#.utf8)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                return (resp, json)
+            }
+
+            if path == "/api/tg/storyboard/-1001/77" {
+                let attempt = manifestAttempt.withLock { n -> Int in
+                    n += 1
+                    return n
+                }
+                if attempt == 1 {
+                    let json = Data(#"{"status":"generating","cacheKey":"doc_77","duration":60,"thumbWidth":160,"thumbHeight":90,"cols":0,"rows":0,"count":0,"intervalSeconds":0,"sheetUrl":null,"frames":[]}"#.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 202, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    return (resp, json)
+                } else {
+                    let json = Data(#"{"status":"ready","cacheKey":"doc_77","duration":60,"thumbWidth":160,"thumbHeight":90,"cols":2,"rows":1,"count":2,"intervalSeconds":30,"sheetUrl":"/api/tg/storyboard/-1001/77/sheet.jpg","frames":[{"time":0,"x":0,"y":0,"w":160,"h":90},{"time":30,"x":160,"y":0,"w":160,"h":90}]}"#.utf8)
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+                    return (resp, json)
+                }
+            }
+
+            if path == "/api/tg/storyboard/-1001/77/sheet.jpg" {
+                sheetFetchCount.withLock { $0 += 1 }
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: [
+                        "Content-Type": "image/jpeg",
+                        "Content-Length": "\(sampleJPEG.count)",
+                    ]
+                )!
+                return (resp, sampleJPEG)
+            }
+
+            if path == "/api/tg/frame/-1001/77" {
+                frameFetchCount.withLock { $0 += 1 }
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: [
+                        "Content-Type": "image/jpeg",
+                        "Content-Length": "\(sampleJPEG.count)",
+                    ]
+                )!
+                return (resp, sampleJPEG)
+            }
+
+            let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            return (resp, Data())
+        }
+
+        let api = RelayAPI(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.com")),
+            token: "tok",
+            session: TgMockURLProtocol.makeSession()
+        )
+        let store = TgStore(userDefaults: defaults, registerCacheCoordinator: false)
+        store.relayAPIProvider = { api }
+
+        // 1. 202 Accepted ("generating") decodes cleanly
+        let rawFirstManifest = await store.fetchStoryboardManifest(chatId: -1001, messageId: 77)
+        let firstManifest = try XCTUnwrap(rawFirstManifest)
+        XCTAssertTrue(firstManifest.isGenerating)
+        XCTAssertFalse(firstManifest.isReady)
+
+        // 2. 200 OK ("ready") decodes frames + sheetUrl
+        let rawReadyManifest = await store.fetchStoryboardManifest(chatId: -1001, messageId: 77)
+        let readyManifest = try XCTUnwrap(rawReadyManifest)
+        XCTAssertTrue(readyManifest.isReady)
+        XCTAssertEqual(readyManifest.frames.count, 2)
+        XCTAssertEqual(readyManifest.sheetUrl, "/api/tg/storyboard/-1001/77/sheet.jpg")
+
+        // 3. Sheet image downloads once with ?sig= + Bearer auth and hits cache on subsequent fetches
+        let rawSheetImage1 = await store.fetchStoryboardSheetImage(
+            chatId: -1001,
+            messageId: 77,
+            sheetPath: readyManifest.sheetUrl
+        )
+        let sheetImage1 = try XCTUnwrap(rawSheetImage1)
+        XCTAssertGreaterThan(sheetImage1.size.width, 0)
+        let rawSheetImage2 = await store.fetchStoryboardSheetImage(
+            chatId: -1001,
+            messageId: 77,
+            sheetPath: readyManifest.sheetUrl
+        )
+        let sheetImage2 = try XCTUnwrap(rawSheetImage2)
+        XCTAssertGreaterThan(sheetImage2.size.width, 0)
+        XCTAssertEqual(sheetFetchCount.withLock { $0 }, 1, "Second storyboard sheet fetch must hit in-memory/disk cache")
+
+        // 4. Single-frame fallback fetches /api/tg/frame with POSIX `t` and `?sig=`
+        let rawPreviewFrame = await store.fetchVideoPreviewFrame(chatId: -1001, messageId: 77, seconds: 12.5)
+        let previewFrame = try XCTUnwrap(rawPreviewFrame)
+        XCTAssertGreaterThan(previewFrame.size.width, 0)
+        XCTAssertEqual(frameFetchCount.withLock { $0 }, 1)
+
+        // 5. Verify wire requests carried `?sig=sb_ticket_xyz` and `Authorization: Bearer tok`
+        let reqs = capturedRequests.withLock { $0 }
+        let sbReq = try XCTUnwrap(reqs.first { $0.path == "/api/tg/storyboard/-1001/77" })
+        XCTAssertTrue(sbReq.query.contains("sig=sb_ticket_xyz"))
+        XCTAssertEqual(sbReq.auth, "Bearer tok")
+
+        let sheetReq = try XCTUnwrap(reqs.first { $0.path == "/api/tg/storyboard/-1001/77/sheet.jpg" })
+        XCTAssertTrue(sheetReq.query.contains("sig=sb_ticket_xyz"))
+        XCTAssertEqual(sheetReq.auth, "Bearer tok")
+
+        let frameReq = try XCTUnwrap(reqs.first { $0.path == "/api/tg/frame/-1001/77" })
+        XCTAssertTrue(frameReq.query.contains("t=12.50"))
+        XCTAssertTrue(frameReq.query.contains("sig=sb_ticket_xyz"))
+        XCTAssertEqual(frameReq.auth, "Bearer tok")
     }
 }

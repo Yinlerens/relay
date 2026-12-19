@@ -1,543 +1,107 @@
+import AetherEngine
 import AVFoundation
 import AVKit
-import os
 import SwiftUI
 import UIKit
 
-private struct ParkVideoNotificationTokenBox: @unchecked Sendable {
-    let token: NSObjectProtocol
+/// Short-lived snapshot of pre-resolved Park video streams passed from `ParkWorkDetailView`
+/// so opening the player skips redundant JS/network resolution and adopts prewarmed bytes.
+struct ParkPreResolvedVideoStreams: Sendable {
+    let episodeId: String
+    let streams: [ParkVideoStream]
+    let webTarget: ParkWebVideoTarget?
+    let resolvedAt: Date
+
+    func isFresh(now: Date = Date(), maxAge: TimeInterval = 90) -> Bool {
+        now.timeIntervalSince(resolvedAt) < maxAge
+    }
 }
 
-@MainActor
-final class ParkAVPlayerCoordinator: NSObject, AVPictureInPictureControllerDelegate {
-    private static var activePiPCoordinator: ParkAVPlayerCoordinator?
-
-    let player = AVPlayer()
-    var pipController: AVPictureInPictureController?
-    var isPiPActive = false
-    private var isDetachedForPiP = false
-    var preferredRate: Float = 1.0
-    var shouldPlayWhenReady = true
-
-    private(set) var seekStabilizer = RelaySeekStabilizer()
-    private(set) var bufferPolicy = RelayAdaptiveBufferPolicy()
-    private(set) var recoveryPolicy = RelayStreamRecoveryPolicy(
-        maxReconnectAttempts: 1,
-        reconnectDelays: [0.6],
-        stallWatchdogTimeout: 10.0
-    )
-    private(set) var currentPlaybackSeconds: Double = 0
-    private(set) var lastKnownDuration: Double = 0
-    private(set) var bufferedSeconds: Double = 0
-
-    var isStallWatchdogActive: Bool {
-        stallWatchdogLock.withLock { $0 != nil }
+/// Shared Park playback header builder & direct-stream prewarm helper so `ParkWorkDetailView`
+/// and `ParkVideoPlayerView` supply identical HTTP headers (required by `AetherEngine.prewarm`).
+enum ParkVideoStreamHeaders {
+    nonisolated static func isHLSStream(_ stream: ParkVideoStream, url: URL) -> Bool {
+        stream.format.lowercased() == "hls" || ParkHLSPlaylistRewriter.looksLikeHLSURL(url)
     }
 
-    private var timeObserver: Any?
-    private var statusObservation: NSKeyValueObservation?
-    private var timeControlObservation: NSKeyValueObservation?
-    private var bufferEmptyObservation: NSKeyValueObservation?
-    private var likelyToKeepUpObservation: NSKeyValueObservation?
-    private var stalledObserver: NSObjectProtocol?
-    private var failedToEndObserver: NSObjectProtocol?
-    private let notificationTokensLock = OSAllocatedUnfairLock<[ParkVideoNotificationTokenBox]>(initialState: [])
-    private let stallWatchdogLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
-    private var lastReportedBuffering: Bool?
-    private var streamGeneration: UInt64 = 0
-    private var didReportFailureForGeneration = false
-
-    var onTimeUpdate: ((Double, Double) -> Void)?
-    var onDurationChanged: ((Double) -> Void)?
-    var onBufferedTimeUpdate: ((Double) -> Void)?
-    var onBufferingChanged: ((Bool) -> Void)?
-    var onStreamFailed: ((String) -> Void)?
-    var onStreamStallTimeout: ((String) -> Void)?
-
-    override init() {
-        super.init()
-        player.automaticallyWaitsToMinimizeStalling = true
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [.allowAirPlay])
-        try? AVAudioSession.sharedInstance().setActive(true)
-    }
-
-    deinit {
-        let task = stallWatchdogLock.withLock { current -> Task<Void, Never>? in
-            let existing = current
-            current = nil
-            return existing
-        }
-        task?.cancel()
-
-        let tokens = notificationTokensLock.withLock { current -> [ParkVideoNotificationTokenBox] in
-            let existing = current
-            current.removeAll()
-            return existing
-        }
-        for box in tokens {
-            NotificationCenter.default.removeObserver(box.token)
-        }
-    }
-
-    func attach(layer: AVPlayerLayer) {
-        layer.player = player
-        layer.videoGravity = .resizeAspect
-        if pipController == nil && AVPictureInPictureController.isPictureInPictureSupported() {
-            pipController = AVPictureInPictureController(playerLayer: layer)
-            pipController?.delegate = self
-            pipController?.canStartPictureInPictureAutomaticallyFromInline = true
-        }
-    }
-
-    func loadStream(url: URL, headers: [String: String], resumeSeconds: Double) {
-        if let existingPiP = Self.activePiPCoordinator, existingPiP !== self {
-            existingPiP.stop()
-        }
-        isDetachedForPiP = false
-        shouldPlayWhenReady = true
-        streamGeneration &+= 1
-        let generation = streamGeneration
-        didReportFailureForGeneration = false
-
-        cleanupObservers()
-        seekStabilizer.reset()
-        bufferPolicy.resetForNewStream()
-        bufferedSeconds = 0
-
-        let options: [String: Any] = headers.isEmpty ? [:] : ["AVURLAssetHTTPHeaderFieldsKey": headers]
-        let asset = AVURLAsset(url: url, options: options)
-        let item = AVPlayerItem(asset: asset)
-        bufferPolicy.apply(to: item)
-        player.replaceCurrentItem(with: item)
-
-        statusObservation = item.observe(\.status, options: [.new, .initial]) { [weak self] observed, _ in
-            let st = observed.status
-            let errDesc = observed.error?.localizedDescription
-            let durRaw = observed.duration.seconds
-            Task { @MainActor in
-                guard let self, self.streamGeneration == generation else { return }
-                switch st {
-                case .readyToPlay:
-                    let dur = (durRaw.isFinite && durRaw > 0) ? durRaw : 0
-                    if dur > 0 {
-                        self.lastKnownDuration = dur
-                        self.onDurationChanged?(dur)
-                    }
-                    if resumeSeconds > 3 {
-                        let clampedResume = max(0, resumeSeconds)
-                        let token = self.seekStabilizer.commitSeek(target: clampedResume)
-                        self.currentPlaybackSeconds = clampedResume
-                        self.player.currentItem?.cancelPendingSeeks()
-                        let target = CMTime(seconds: clampedResume, preferredTimescale: 600)
-                        self.player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-                            Task { @MainActor in
-                                guard let self, self.streamGeneration == generation else { return }
-                                self.seekStabilizer.markSeekCompletion(token: token, finished: finished)
-                                guard token == self.seekStabilizer.activeToken else { return }
-                                if self.shouldPlayWhenReady {
-                                    self.player.playImmediately(atRate: self.preferredRate)
-                                }
-                                self.refreshBufferingState(force: true)
-                            }
-                        }
-                    } else {
-                        if self.shouldPlayWhenReady {
-                            self.player.playImmediately(atRate: self.preferredRate)
-                        }
-                        self.refreshBufferingState(force: true)
-                    }
-                case .failed:
-                    self.notifyStreamFailure(
-                        message: errDesc ?? "视频流加载失败",
-                        generation: generation
-                    )
-                default:
-                    self.refreshBufferingState()
-                }
+    @MainActor
+    static func build(
+        for stream: ParkVideoStream,
+        url: URL,
+        sourceKey: String
+    ) async -> [String: String] {
+        var headers: [String: String] = [:]
+        let mf = ParkJSRuntime.shared.cachedManifest(for: sourceKey)
+        if let hp = mf?.homepage, !hp.isEmpty {
+            headers["Referer"] = hp.hasSuffix("/") ? hp : (hp + "/")
+            if let hpURL = URL(string: hp), let scheme = hpURL.scheme, let host = hpURL.host {
+                headers["Origin"] = "\(scheme)://\(host)"
             }
         }
-
-        timeControlObservation = player.observe(\.timeControlStatus, options: [.new, .initial]) { [weak self] _, _ in
-            Task { @MainActor in
-                guard let self, self.streamGeneration == generation else { return }
-                self.refreshBufferingState()
-            }
+        for (k, v) in mf?.imageHeaders ?? [:] where headers[k] == nil {
+            headers[k] = v
         }
-
-        bufferEmptyObservation = item.observe(\.isPlaybackBufferEmpty, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in
-                guard let self, self.streamGeneration == generation else { return }
-                self.refreshBufferingState()
-            }
+        for (k, v) in stream.headers {
+            headers[k] = v
         }
-
-        likelyToKeepUpObservation = item.observe(\.isPlaybackLikelyToKeepUp, options: [.new]) { [weak self] _, _ in
-            Task { @MainActor in
-                guard let self, self.streamGeneration == generation else { return }
-                self.refreshBufferingState()
-            }
+        if !headers.keys.contains(where: { $0.caseInsensitiveCompare("user-agent") == .orderedSame }) {
+            headers["User-Agent"] = await ParkNetwork.shared.effectiveUserAgent(for: sourceKey)
         }
-
-        let stalledToken = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemPlaybackStalled,
-            object: item,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, self.streamGeneration == generation else { return }
-                self.handlePlaybackStalled()
-            }
+        if !headers.keys.contains(where: { $0.caseInsensitiveCompare("cookie") == .orderedSame }),
+           let cookie = await ParkNetwork.shared.cookieHeaderString(for: sourceKey, url: url) {
+            headers["Cookie"] = cookie
         }
-        stalledObserver = stalledToken
-
-        let failedToken = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemFailedToPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { [weak self] notification in
-            let errDesc = (notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription
-            Task { @MainActor in
-                guard let self, self.streamGeneration == generation else { return }
-                self.notifyStreamFailure(
-                    message: errDesc ?? "视频播放中断",
-                    generation: generation
-                )
-            }
-        }
-        failedToEndObserver = failedToken
-
-        let tokenBoxes = [
-            ParkVideoNotificationTokenBox(token: stalledToken),
-            ParkVideoNotificationTokenBox(token: failedToken),
-        ]
-        notificationTokensLock.withLock { tokens in
-            tokens = tokenBoxes
-        }
-
-        let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
-        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            Task { @MainActor in
-                guard let self, self.streamGeneration == generation else { return }
-                let cur = time.seconds.isFinite ? max(0, time.seconds) : 0
-                let currentItem = self.player.currentItem
-                let durRaw = currentItem?.duration.seconds ?? 0
-                let dur = (durRaw.isFinite && durRaw > 0) ? durRaw : 0
-                var bufferedEnd: Double = 0
-                if let lastRange = currentItem?.loadedTimeRanges.last?.timeRangeValue {
-                    let end = CMTimeGetSeconds(lastRange.start) + CMTimeGetSeconds(lastRange.duration)
-                    if end.isFinite && end > 0 {
-                        bufferedEnd = end
-                    }
-                }
-                self.bufferedSeconds = bufferedEnd
-                self.onBufferedTimeUpdate?(bufferedEnd)
-                _ = self.processTimeUpdate(seconds: cur, duration: dur)
-            }
-        }
-
-        evaluateStallWatchdog()
+        return headers
     }
 
-    func beginScrub() {
-        seekStabilizer.beginScrub()
-        evaluateStallWatchdog()
-    }
-
-    func endScrubWithoutSeek() {
-        seekStabilizer.endScrubWithoutSeek()
-        evaluateStallWatchdog()
-    }
-
-    func seek(to seconds: Double, resumeRate: Float? = nil, shouldResume: Bool) {
-        let clamped = (seconds.isFinite && seconds > 0) ? seconds : 0
-        currentPlaybackSeconds = clamped
-        let token = seekStabilizer.commitSeek(target: clamped)
-        bufferPolicy.noteSeek()
-
-        if let item = player.currentItem {
-            item.cancelPendingSeeks()
-            bufferPolicy.apply(to: item)
-        }
-
-        let target = CMTime(seconds: clamped, preferredTimescale: 600)
-        let targetRate = resumeRate ?? preferredRate
-        let generation = streamGeneration
-
-        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] finished in
-            Task { @MainActor in
-                guard let self, self.streamGeneration == generation else { return }
-                self.seekStabilizer.markSeekCompletion(token: token, finished: finished)
-                guard token == self.seekStabilizer.activeToken else { return }
-                if shouldResume && self.shouldPlayWhenReady {
-                    self.player.rate = targetRate
-                }
-                self.refreshBufferingState(force: true)
-            }
-        }
-
-        evaluateStallWatchdog()
-    }
-
-    @discardableResult
-    func processTimeUpdate(
-        seconds cur: Double,
-        duration dur: Double,
-        now: TimeInterval = Date().timeIntervalSinceReferenceDate
-    ) -> Bool {
-        let safeDur = (dur.isFinite && dur > 0) ? dur : 0
-        if safeDur > 0 {
-            lastKnownDuration = safeDur
-            onDurationChanged?(safeDur)
-        }
-
-        let buffering = computeIsBuffering()
-        let activelyPlaying = shouldPlayWhenReady && player.timeControlStatus == .playing && !buffering
-        bufferPolicy.notePlaybackProgress(isPlaying: activelyPlaying, isBuffering: buffering, now: now)
-        if let item = player.currentItem {
-            bufferPolicy.apply(to: item)
-        }
-        if bufferPolicy.phase == .steady {
-            recoveryPolicy.resetReconnectAttempts()
-        }
-
-        let safeCur = (cur.isFinite && cur > 0) ? cur : 0
-        guard seekStabilizer.shouldAcceptTimeUpdate(safeCur, now: now) else {
-            return false
-        }
-
-        currentPlaybackSeconds = safeCur
-        onTimeUpdate?(safeCur, safeDur > 0 ? safeDur : lastKnownDuration)
-        return true
-    }
-
-    func refreshBufferingState(force: Bool = false) {
-        let buffering = computeIsBuffering()
-        if force || lastReportedBuffering != buffering {
-            lastReportedBuffering = buffering
-            onBufferingChanged?(buffering)
-        }
-        evaluateStallWatchdog()
-    }
-
-    func evaluateStallWatchdog() {
-        let buffering = computeIsBuffering()
-        let shouldRun = recoveryPolicy.shouldRunStallWatchdog(
-            shouldPlayWhenReady: shouldPlayWhenReady,
-            isBuffering: buffering,
-            isScrubbing: seekStabilizer.isScrubbing
-        )
-        guard shouldRun, player.currentItem != nil else {
-            cancelStallWatchdog()
+    /// Lightweight non-blocking head prewarm for a known direct (non-HLS) Park stream.
+    /// Validates public URL security first and never touches `ParkHLSCacheProxy`.
+    @MainActor
+    static func prewarmDirectStreamIfEligible(
+        _ stream: ParkVideoStream,
+        sourceKey: String
+    ) async {
+        guard let streamURL = URL(string: stream.url) else { return }
+        guard !isHLSStream(stream, url: streamURL) else { return }
+        guard (try? ParkNetworkSecurity.validatePublicURL(streamURL, sourceKey: sourceKey)) != nil else {
             return
         }
-        guard !isStallWatchdogActive else { return }
+        guard !RelayAetherPlaybackCoordinator.isPrewarmed(url: streamURL) else { return }
+        let headers = await build(for: stream, url: streamURL, sourceKey: sourceKey)
+        guard !Task.isCancelled else { return }
+        _ = await RelayAetherPlaybackCoordinator.prewarm(
+            url: streamURL,
+            httpHeaders: headers,
+            byteBudget: RelayAetherLoadConfiguration.defaultPrewarmByteBudget
+        )
+    }
+}
 
-        let timeout = recoveryPolicy.stallWatchdogTimeout
-        let generation = streamGeneration
-        let task = Task { @MainActor [weak self] in
-            do {
-                try await Task.sleep(for: .seconds(timeout))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, let self, self.streamGeneration == generation else { return }
-            let stillBuffering = self.computeIsBuffering()
-            guard self.recoveryPolicy.shouldRunStallWatchdog(
-                shouldPlayWhenReady: self.shouldPlayWhenReady,
-                isBuffering: stillBuffering,
-                isScrubbing: self.seekStabilizer.isScrubbing
-            ) else {
-                self.stallWatchdogLock.withLock { $0 = nil }
-                return
-            }
-            self.stallWatchdogLock.withLock { $0 = nil }
-            self.bufferPolicy.noteStall()
-            if let item = self.player.currentItem {
-                self.bufferPolicy.apply(to: item)
-            }
-            self.onStreamStallTimeout?("视频流缓冲超时，正在尝试切换线路…")
-        }
-        stallWatchdogLock.withLock { $0 = task }
+/// Tracks ownership of the single active `ParkHLSCacheProxy` session so PiP handoffs and
+/// player switches never let a retiring player tear down a newly registered proxy session.
+@MainActor
+private enum ParkHLSProxySessionLease {
+    private static var currentOwnerToken: UUID? = nil
+
+    static var hasActiveLease: Bool {
+        currentOwnerToken != nil
     }
 
-    func resetRecoveryState() {
-        recoveryPolicy.resetAll()
+    static func claim() -> UUID {
+        let token = UUID()
+        currentOwnerToken = token
+        return token
     }
 
-    func markStreamTried(_ index: Int) {
-        recoveryPolicy.markStreamTried(index)
+    static func releaseIfOwned(_ token: UUID?) {
+        guard let token, currentOwnerToken == token else { return }
+        currentOwnerToken = nil
+        Task { await ParkHLSCacheProxy.shared.stopSession() }
     }
 
-    func consumeNextReconnectDelay() -> TimeInterval? {
-        recoveryPolicy.nextReconnectDelay()
-    }
-
-    func selectNextUntriedStream(currentIndex: Int, totalCount: Int) -> Int? {
-        recoveryPolicy.selectNextUntriedStream(currentIndex: currentIndex, totalCount: totalCount)
-    }
-
-    func resetReconnectAttempts() {
-        recoveryPolicy.resetReconnectAttempts()
-    }
-
-    private func handlePlaybackStalled() {
-        bufferPolicy.noteStall()
-        if let item = player.currentItem {
-            bufferPolicy.apply(to: item)
-        }
-        refreshBufferingState(force: true)
-    }
-
-    private func notifyStreamFailure(message: String, generation: UInt64) {
-        guard streamGeneration == generation, !didReportFailureForGeneration else { return }
-        didReportFailureForGeneration = true
-        cancelStallWatchdog()
-        lastReportedBuffering = false
-        onBufferingChanged?(false)
-        onStreamFailed?(message)
-    }
-
-    private func cancelStallWatchdog() {
-        let existing = stallWatchdogLock.withLock { current -> Task<Void, Never>? in
-            let task = current
-            current = nil
-            return task
-        }
-        existing?.cancel()
-    }
-
-    private func computeIsBuffering() -> Bool {
-        guard let item = player.currentItem else { return false }
-        if item.status == .failed { return false }
-        if item.status == .unknown {
-            return shouldPlayWhenReady
-        }
-        switch player.timeControlStatus {
-        case .paused:
-            return false
-        case .waitingToPlayAtSpecifiedRate:
-            return true
-        case .playing:
-            return item.isPlaybackBufferEmpty && !item.isPlaybackLikelyToKeepUp
-        @unknown default:
-            return false
-        }
-    }
-
-    func togglePiP() {
-        guard let pip = pipController else { return }
-        if pip.isPictureInPictureActive { pip.stopPictureInPicture() }
-        else { pip.startPictureInPicture() }
-    }
-
-    func detachForPiP() {
-        isDetachedForPiP = true
-        onTimeUpdate = nil
-        onDurationChanged = nil
-        onBufferedTimeUpdate = nil
-        onBufferingChanged = nil
-        onStreamFailed = nil
-        onStreamStallTimeout = nil
-        Self.activePiPCoordinator = self
-    }
-
-    func stop() {
-        isDetachedForPiP = false
-        if Self.activePiPCoordinator === self {
-            Self.activePiPCoordinator = nil
-        }
-        if let pip = pipController, pip.isPictureInPictureActive {
-            pip.stopPictureInPicture()
-        }
-        pipController?.delegate = nil
-        pipController = nil
-        isPiPActive = false
-        shouldPlayWhenReady = false
-        streamGeneration &+= 1
-        player.pause()
-        cleanupObservers()
-        seekStabilizer.reset()
-        bufferPolicy.resetForNewStream()
-        bufferedSeconds = 0
-        onTimeUpdate = nil
-        onDurationChanged = nil
-        onBufferedTimeUpdate = nil
-        onBufferingChanged = nil
-        onStreamFailed = nil
-        onStreamStallTimeout = nil
-        player.replaceCurrentItem(with: nil)
-    }
-
-    private func cleanupObservers() {
-        cancelStallWatchdog()
-        statusObservation?.invalidate()
-        statusObservation = nil
-        timeControlObservation?.invalidate()
-        timeControlObservation = nil
-        bufferEmptyObservation?.invalidate()
-        bufferEmptyObservation = nil
-        likelyToKeepUpObservation?.invalidate()
-        likelyToKeepUpObservation = nil
-        if let stalledObserver {
-            NotificationCenter.default.removeObserver(stalledObserver)
-            self.stalledObserver = nil
-        }
-        if let failedToEndObserver {
-            NotificationCenter.default.removeObserver(failedToEndObserver)
-            self.failedToEndObserver = nil
-        }
-        notificationTokensLock.withLock { $0.removeAll() }
-        lastReportedBuffering = nil
-        if let obs = timeObserver {
-            player.removeTimeObserver(obs)
-            timeObserver = nil
-        }
-    }
-
-    // MARK: - AVPictureInPictureControllerDelegate
-
-    nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.isPiPActive = true
-            Self.activePiPCoordinator = self
-        }
-    }
-
-    nonisolated func pictureInPictureController(
-        _ pictureInPictureController: AVPictureInPictureController,
-        failedToStartPictureInPictureWithError error: Error
-    ) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.isPiPActive = false
-            if Self.activePiPCoordinator === self {
-                Self.activePiPCoordinator = nil
-            }
-            if self.isDetachedForPiP {
-                self.stop()
-            }
-        }
-    }
-
-    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            self.isPiPActive = false
-            if Self.activePiPCoordinator === self {
-                Self.activePiPCoordinator = nil
-            }
-            if self.isDetachedForPiP {
-                self.stop()
-            }
-        }
-    }
-
-    nonisolated func pictureInPictureController(
-        _ pictureInPictureController: AVPictureInPictureController,
-        restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping @Sendable (Bool) -> Void
-    ) {
-        completionHandler(true)
+    static func stopSessionNow() {
+        currentOwnerToken = nil
+        Task { await ParkHLSCacheProxy.shared.stopSession() }
     }
 }
 
@@ -545,18 +109,28 @@ struct ParkVideoPlayerView: View {
     let workItem: ParkWorkItem
     let episodeId: String
     let episodeTitle: String
+    var preResolvedStreams: ParkPreResolvedVideoStreams? = nil
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(ParkStore.self) private var parkStore
 
-    @State private var coordinator = ParkAVPlayerCoordinator()
-    @State private var speedTracker = RelayAVPlayerSpeedTracker()
+    @State private var coordinator: RelayAetherPlaybackCoordinator? = nil
+    @State private var speedTracker = RelayLiveSpeedTracker()
     @State private var gestureState = RelayVideoGestureStateMachine(isControlsVisible: true)
+    @State private var orientationLeaseId: UUID? = nil
+    @State private var fillScreen = false
+    @State private var frameExtractor: RelayAetherFrameExtractorAdapter? = nil
+    @State private var proxyLeaseToken: UUID? = nil
+    @State private var isCurrentStreamProxied = false
+
     @State private var streams: [ParkVideoStream] = []
     @State private var activeStreamIndex: Int = 0
     @State private var webVideoFallback: ParkWebVideoTarget?
     @State private var isResolving = true
     @State private var errorMessage: String?
+    @State private var usedPreResolvedStreams = false
+    @State private var hasRetriedFreshAfterPreResolve = false
 
     @State private var isPlaying = true
     @State private var isBuffering = true
@@ -576,36 +150,15 @@ struct ParkVideoPlayerView: View {
     @State private var recoveryTask: Task<Void, Never>?
     @State private var isDismissed = false
 
-    private var isCurrentStreamHLS: Bool {
-        if streams.indices.contains(activeStreamIndex) {
-            let st = streams[activeStreamIndex]
-            if st.format.lowercased() == "hls" || st.url.lowercased().contains(".m3u8") {
-                return true
-            }
-        }
-        if let urlAsset = coordinator.player.currentItem?.asset as? AVURLAsset {
-            return RelayVideoThumbnailProvider.isHLSAsset(urlAsset)
-        }
-        return false
-    }
-
-    private var cachedFallbackPoster: UIImage? {
-        guard !(parkStore.coverBlurEnabled || workItem.coverBlurred),
-              !workItem.effectiveCover.isEmpty else {
-            return nil
-        }
-        return ParkImageLoader.shared.cachedImage(
-            urlString: workItem.effectiveCover,
-            sourceKey: workItem.sourceKey,
-            decrypt: parkStore.imageDecrypt(for: workItem.sourceKey)
-        )
+    private var activeFormattedSpeed: String? {
+        speedTracker.formattedSpeed ?? coordinator?.formattedLiveSpeed
     }
 
     private var bufferingStatusText: String {
         if isResolving {
             return "正在解析高清片源…"
         }
-        if let speedText = speedTracker.formattedSpeed {
+        if let speedText = activeFormattedSpeed {
             return currentSeconds <= 0.1
                 ? "正在加载 · \(speedText)"
                 : "缓冲中 · \(speedText)"
@@ -631,15 +184,23 @@ struct ParkVideoPlayerView: View {
                 nativePlayerBody
             }
         }
-        .statusBarHidden(!showControls && webVideoFallback == nil)
+        .statusBarHidden(!(showControls || errorMessage != nil) && webVideoFallback == nil)
         .onAppear {
             isDismissed = false
-            RelayOrientationLock.unlockForPlayer()
+            if orientationLeaseId == nil {
+                orientationLeaseId = RelayOrientationLock.unlockForPlayer()
+            }
             gestureState.setControlsVisible(showControls)
-            speedTracker.attach(player: coordinator.player)
-            wireCoordinatorCallbacks()
+            let activeCoordinator = ensureCoordinator()
+            activeCoordinator.bindSpeedTracker(speedTracker)
+            wireCoordinatorCallbacks(activeCoordinator)
             syncSpeedTrackerState()
             scheduleAutoHideControls()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active, !isDismissed, webVideoFallback == nil {
+                coordinator?.restoreForegroundVideoIfNeeded()
+            }
         }
         .onDisappear {
             isDismissed = true
@@ -653,30 +214,75 @@ struct ParkVideoPlayerView: View {
             speedTracker.stop()
             savePlaybackProgress()
             parkStore.flushPendingLibrarySaves()
-            if coordinator.isPiPActive {
-                coordinator.detachForPiP()
-            } else {
-                coordinator.stop()
+
+            let extractorToShutdown = frameExtractor
+            frameExtractor = nil
+            if let extractorToShutdown {
+                Task { await extractorToShutdown.shutdown() }
             }
-            RelayOrientationLock.restorePortrait()
+
+            if let activeCoordinator = coordinator {
+                if activeCoordinator.isPiPActive {
+                    let detachedLease = proxyLeaseToken
+                    let wasProxied = isCurrentStreamProxied
+                    proxyLeaseToken = nil
+                    activeCoordinator.detachForPiP(
+                        onStopped: wasProxied ? {
+                            ParkHLSProxySessionLease.releaseIfOwned(detachedLease)
+                        } : nil
+                    )
+                } else {
+                    let ownedLease = proxyLeaseToken
+                    activeCoordinator.stop()
+                    coordinator = nil
+                    proxyLeaseToken = nil
+                    isCurrentStreamProxied = false
+                    ParkHLSProxySessionLease.releaseIfOwned(ownedLease)
+                }
+            } else {
+                let ownedLease = proxyLeaseToken
+                proxyLeaseToken = nil
+                isCurrentStreamProxied = false
+                ParkHLSProxySessionLease.releaseIfOwned(ownedLease)
+            }
+
+            if let leaseId = orientationLeaseId {
+                RelayOrientationLock.restorePortrait(leaseId: leaseId)
+                orientationLeaseId = nil
+            }
         }
         .task {
-            await resolveAndStart()
+            await resolveAndStart(forceFresh: false)
         }
+    }
+
+    @discardableResult
+    private func ensureCoordinator() -> RelayAetherPlaybackCoordinator {
+        if let existing = coordinator {
+            return existing
+        }
+        let fresh = RelayAetherPlaybackCoordinator(
+            recoveryPolicy: RelayStreamRecoveryPolicy(
+                maxReconnectAttempts: 1,
+                reconnectDelays: [0.6],
+                stallWatchdogTimeout: 10.0
+            )
+        )
+        coordinator = fresh
+        return fresh
     }
 
     private var nativePlayerBody: some View {
         GeometryReader { geo in
             ZStack {
-                RelayPlayerLayerView(
-                    player: coordinator.player,
-                    videoGravity: .resizeAspect,
-                    onLayerReady: { layer in
-                        coordinator.attach(layer: layer)
-                    }
-                )
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
+                if let coordinator {
+                    RelayAetherPlayerSurface(
+                        coordinator: coordinator,
+                        videoGravity: fillScreen ? .resizeAspectFill : .resizeAspect
+                    )
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+                }
 
                 RelayVideoGestureOverlay(
                     onSingleTap: {
@@ -697,8 +303,8 @@ struct ParkVideoPlayerView: View {
                     onVerticalDismissEnded: {
                         dismissPlayer()
                     },
-                    excludedTopHeight: showControls ? (geo.safeAreaInsets.top + topControlsHeight) : 0,
-                    excludedBottomHeight: showControls ? (geo.safeAreaInsets.bottom + bottomControlsHeight) : 0
+                    excludedTopHeight: (showControls || errorMessage != nil) ? (geo.safeAreaInsets.top + topControlsHeight) : 0,
+                    excludedBottomHeight: (showControls || errorMessage != nil) ? (geo.safeAreaInsets.bottom + bottomControlsHeight) : 0
                 )
                 .ignoresSafeArea()
 
@@ -725,7 +331,7 @@ struct ParkVideoPlayerView: View {
 
                         HStack(spacing: 12) {
                             Button("重试解析") {
-                                Task { await resolveAndStart() }
+                                Task { await resolveAndStart(forceFresh: true) }
                             }
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(.white)
@@ -735,15 +341,7 @@ struct ParkVideoPlayerView: View {
 
                             if let hp = ParkJSRuntime.shared.cachedManifest(for: workItem.sourceKey)?.homepage {
                                 Button("改用内置网页播放") {
-                                    controlsHideTask?.cancel()
-                                    streamSwitchTask?.cancel()
-                                    streamSwitchTask = nil
-                                    recoveryTask?.cancel()
-                                    recoveryTask = nil
-                                    cancelLongPressBoostIfNeeded()
-                                    speedTracker.stop()
-                                    coordinator.stop()
-                                    webVideoFallback = ParkWebVideoTarget(dict: ["url": hp])
+                                    switchToWebFallback(ParkWebVideoTarget(dict: ["url": hp]))
                                 }
                                 .font(.system(size: 13.5, weight: .medium))
                                 .foregroundStyle(.white)
@@ -769,7 +367,7 @@ struct ParkVideoPlayerView: View {
                     .allowsHitTesting(false)
                 }
 
-                if showControls {
+                if showControls || errorMessage != nil {
                     VStack {
                         topControls
                         Spacer()
@@ -785,15 +383,15 @@ struct ParkVideoPlayerView: View {
     private var topStatusOverlay: some View {
         VStack {
             if gestureState.isLongPressSpeeding {
-                RelayLongPressSpeedBadge(
-                    rate: gestureState.activeBoostRate ?? RelayVideoGestureStateMachine.boostRate(for: playbackRate)
-                )
-                .padding(.top, showControls ? 64 : 18)
-                .transition(.opacity)
+                let rawBoost = gestureState.activeBoostRate ?? RelayVideoGestureStateMachine.boostRate(for: playbackRate)
+                let displayedBoost = min(rawBoost, coordinator?.maxSupportedRate ?? rawBoost)
+                RelayLongPressSpeedBadge(rate: displayedBoost)
+                    .padding(.top, showControls ? 64 : 18)
+                    .transition(.opacity)
             } else if isBuffering,
                       !isResolving,
                       errorMessage == nil,
-                      let speedText = speedTracker.formattedSpeed {
+                      let speedText = activeFormattedSpeed {
                 RelayBufferingSpeedPill(speedText: speedText)
                     .padding(.top, showControls ? 64 : 18)
                     .transition(.opacity)
@@ -804,7 +402,7 @@ struct ParkVideoPlayerView: View {
     }
 
     private var topControls: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
             Button {
                 dismissPlayer()
             } label: {
@@ -814,6 +412,7 @@ struct ParkVideoPlayerView: View {
                     .frame(width: 36, height: 36)
                     .background(.black.opacity(0.55), in: Circle())
             }
+            .accessibilityLabel("关闭播放器")
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(workItem.title)
@@ -826,7 +425,7 @@ struct ParkVideoPlayerView: View {
                     .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
 
             // Quality / Line Selector
             if streams.count > 1 {
@@ -847,8 +446,10 @@ struct ParkVideoPlayerView: View {
                     let currentLabel = streams.indices.contains(activeStreamIndex) ? streams[activeStreamIndex].label : "画质"
                     Text(currentLabel)
                         .font(.system(size: 12.5, weight: .bold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 11)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(.black.opacity(0.6), in: Capsule())
                 }
@@ -859,11 +460,8 @@ struct ParkVideoPlayerView: View {
                 ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
                     Button {
                         playbackRate = rate
-                        coordinator.preferredRate = rate
+                        coordinator?.setPreferredRate(rate)
                         gestureState.updateSelectedRate(rate)
-                        if isPlaying && !gestureState.isLongPressSpeeding {
-                            coordinator.player.rate = rate
-                        }
                         scheduleAutoHideControls()
                     } label: {
                         HStack {
@@ -875,23 +473,44 @@ struct ParkVideoPlayerView: View {
             } label: {
                 Text(String(format: "%.2gx", playbackRate))
                     .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
                     .background(.black.opacity(0.6), in: Capsule())
             }
 
+            if AVPictureInPictureController.isPictureInPictureSupported() {
+                Button {
+                    coordinator?.togglePiP()
+                } label: {
+                    Image(systemName: "pip.enter")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 36, height: 36)
+                        .background(.black.opacity(0.55), in: Circle())
+                }
+                .disabled(coordinator == nil || errorMessage != nil || isResolving)
+                .accessibilityLabel("画中画")
+            }
+
             Button {
-                coordinator.togglePiP()
+                fillScreen.toggle()
+                coordinator?.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
+                Haptics.selection()
+                scheduleAutoHideControls()
             } label: {
-                Image(systemName: "pip.enter")
-                    .font(.system(size: 15, weight: .semibold))
+                Image(systemName: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 36, height: 36)
                     .background(.black.opacity(0.55), in: Circle())
             }
+            .accessibilityLabel(fillScreen ? "适应画面" : "铺满屏幕")
 
             Button {
+                Haptics.tap()
                 RelayOrientationLock.toggleLandscape()
             } label: {
                 Image(systemName: "rotate.right")
@@ -900,6 +519,7 @@ struct ParkVideoPlayerView: View {
                     .frame(width: 36, height: 36)
                     .background(.black.opacity(0.55), in: Circle())
             }
+            .accessibilityLabel("横竖屏切换")
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
@@ -933,9 +553,9 @@ struct ParkVideoPlayerView: View {
                 duration: durationSeconds,
                 bufferedTime: bufferedSeconds > 0 ? bufferedSeconds : nil,
                 tintColor: ParkTheme.tint,
-                videoAsset: coordinator.player.currentItem?.asset,
-                enableFramePreview: !isCurrentStreamHLS,
-                fallbackPoster: cachedFallbackPoster,
+                videoAsset: nil,
+                enableFramePreview: true,
+                frameExtractor: frameExtractor,
                 onScrubStateChanged: { active in
                     if active {
                         isScrubbing = true
@@ -943,10 +563,11 @@ struct ParkVideoPlayerView: View {
                         controlsHideTask?.cancel()
                         recoveryTask?.cancel()
                         recoveryTask = nil
-                        coordinator.beginScrub()
+                        coordinator?.beginScrub()
                     } else {
                         isScrubbing = false
-                        coordinator.endScrubWithoutSeek()
+                        coordinator?.endScrubWithoutSeek()
+                        coordinator?.releaseScrubPreviewDecoders()
                         if showControls {
                             scheduleAutoHideControls()
                         }
@@ -958,6 +579,7 @@ struct ParkVideoPlayerView: View {
                 onSeekCommitted: { committedSec in
                     isScrubbing = false
                     scrubPreviewSeconds = committedSec
+                    coordinator?.releaseScrubPreviewDecoders()
                     performSeek(to: committedSec)
                 }
             )
@@ -1014,7 +636,7 @@ struct ParkVideoPlayerView: View {
                     bottomControlsHeight = proxy.size.height
                 }
                 .onChange(of: proxy.size.height) { _, newHeight in
-                    bottomControlsHeight = proxy.size.height
+                    bottomControlsHeight = newHeight
                 }
             }
         )
@@ -1023,7 +645,7 @@ struct ParkVideoPlayerView: View {
     // MARK: - Gesture Handlers & Playback Helpers
 
     private func handleSingleTap() {
-        guard !isScrubbing else { return }
+        guard !isScrubbing, errorMessage == nil else { return }
         let action = gestureState.handleSingleTap()
         if case .toggleControls(let visible) = action {
             withAnimation(.easeInOut(duration: 0.2)) {
@@ -1038,6 +660,7 @@ struct ParkVideoPlayerView: View {
     }
 
     private func handleDoubleTap() {
+        guard errorMessage == nil else { return }
         let action = gestureState.handleDoubleTap()
         if case .togglePlayPause = action {
             togglePlayPause()
@@ -1049,7 +672,7 @@ struct ParkVideoPlayerView: View {
             let action = gestureState.activateLongPressBoost(isPlaying: isPlaying, selectedRate: playbackRate)
             if case .startLongPressBoost(let boostRate) = action {
                 Haptics.tap(.light)
-                coordinator.player.rate = boostRate
+                coordinator?.beginTemporaryBoost(rate: boostRate)
             }
         } else {
             cancelLongPressBoostIfNeeded()
@@ -1059,11 +682,8 @@ struct ParkVideoPlayerView: View {
     private func cancelLongPressBoostIfNeeded() {
         let action = gestureState.cancelPress()
         if case .endLongPressBoost(let restoreRate, _) = action {
-            if isPlaying {
-                coordinator.player.rate = restoreRate
-            } else {
-                coordinator.player.pause()
-            }
+            coordinator?.setPreferredRate(restoreRate)
+            coordinator?.endTemporaryBoost(restorePlaying: isPlaying)
         }
     }
 
@@ -1072,7 +692,9 @@ struct ParkVideoPlayerView: View {
         if panSeekOriginSeconds == nil {
             panSeekOriginSeconds = currentSeconds
             controlsHideTask?.cancel()
-            coordinator.beginScrub()
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            coordinator?.beginScrub()
         }
         let base = panSeekOriginSeconds ?? currentSeconds
         let delta = Double(translationX / 3.0)
@@ -1086,7 +708,7 @@ struct ParkVideoPlayerView: View {
         if committed, let dest {
             performSeek(to: dest)
         } else {
-            coordinator.endScrubWithoutSeek()
+            coordinator?.endScrubWithoutSeek()
             if showControls {
                 scheduleAutoHideControls()
             }
@@ -1095,21 +717,18 @@ struct ParkVideoPlayerView: View {
 
     private func togglePlayPause() {
         Haptics.tap()
+        guard let coordinator else { return }
         if isPlaying {
             recoveryTask?.cancel()
             recoveryTask = nil
-            coordinator.shouldPlayWhenReady = false
             cancelLongPressBoostIfNeeded()
-            coordinator.player.pause()
+            coordinator.pause()
             isPlaying = false
-            coordinator.refreshBufferingState(force: true)
             controlsHideTask?.cancel()
         } else {
-            coordinator.shouldPlayWhenReady = true
-            coordinator.preferredRate = playbackRate
-            coordinator.player.playImmediately(atRate: playbackRate)
+            coordinator.setPreferredRate(playbackRate)
+            coordinator.play()
             isPlaying = true
-            coordinator.refreshBufferingState(force: true)
             if showControls {
                 scheduleAutoHideControls()
             }
@@ -1125,9 +744,9 @@ struct ParkVideoPlayerView: View {
             isBuffering = true
             syncSpeedTrackerState()
         }
-        coordinator.seek(
+        coordinator?.seek(
             to: clamped,
-            resumeRate: gestureState.activeBoostRate ?? playbackRate,
+            exact: false,
             shouldResume: isPlaying
         )
         if showControls {
@@ -1137,10 +756,10 @@ struct ParkVideoPlayerView: View {
 
     private func scheduleAutoHideControls() {
         controlsHideTask?.cancel()
-        guard showControls, isPlaying, !isScrubbing else { return }
+        guard showControls, isPlaying, !isScrubbing, errorMessage == nil else { return }
         controlsHideTask = Task {
             try? await Task.sleep(for: .seconds(3.8))
-            guard !Task.isCancelled, isPlaying, !isScrubbing else { return }
+            guard !Task.isCancelled, isPlaying, !isScrubbing, errorMessage == nil else { return }
             gestureState.setControlsVisible(false)
             withAnimation(.easeOut(duration: 0.25)) {
                 showControls = false
@@ -1158,50 +777,98 @@ struct ParkVideoPlayerView: View {
         speedTracker.setActive(shouldTrack)
     }
 
-    // MARK: - Stream Resolution & Header Injection
+    private func switchToWebFallback(_ target: ParkWebVideoTarget?) {
+        guard let target else { return }
+        controlsHideTask?.cancel()
+        controlsHideTask = nil
+        streamSwitchTask?.cancel()
+        streamSwitchTask = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        cancelLongPressBoostIfNeeded()
+        speedTracker.stop()
+        let extractorToShutdown = frameExtractor
+        frameExtractor = nil
+        if let extractorToShutdown {
+            Task { await extractorToShutdown.shutdown() }
+        }
+        coordinator?.stop()
+        RelayAetherPlaybackCoordinator.stopActivePiP()
+        proxyLeaseToken = nil
+        isCurrentStreamProxied = false
+        ParkHLSProxySessionLease.stopSessionNow()
+        webVideoFallback = target
+    }
 
-    private func wireCoordinatorCallbacks() {
-        coordinator.onTimeUpdate = { cur, dur in
+    // MARK: - Coordinator Wiring & Stream Resolution
+
+    private func wireCoordinatorCallbacks(_ activeCoordinator: RelayAetherPlaybackCoordinator) {
+        activeCoordinator.onTimeUpdate = { cur, dur, buffered in
             if !isScrubbing && gestureSeekPreview == nil {
                 currentSeconds = cur
             }
             if dur > 0 {
                 durationSeconds = dur
             }
+            if buffered > 0 {
+                bufferedSeconds = buffered
+            }
         }
-        coordinator.onDurationChanged = { dur in
+        activeCoordinator.onDurationChanged = { dur in
             if dur > 0 {
                 durationSeconds = dur
             }
         }
-        coordinator.onBufferedTimeUpdate = { buffered in
+        activeCoordinator.onBufferedTimeUpdate = { buffered in
             bufferedSeconds = buffered
         }
-        coordinator.onBufferingChanged = { waiting in
+        activeCoordinator.onBufferingChanged = { waiting in
             isBuffering = waiting
             syncSpeedTrackerState()
         }
-        coordinator.onStreamFailed = { msg in
+        activeCoordinator.onError = { msg, _ in
             handleStreamRecovery(reason: msg)
         }
-        coordinator.onStreamStallTimeout = { msg in
-            handleStreamRecovery(reason: msg)
+        activeCoordinator.onStallTimeout = { _ in
+            handleStreamRecovery(reason: "视频流缓冲超时，正在尝试切换线路…")
+        }
+        activeCoordinator.onPlaybackEnded = {
+            isPlaying = false
+            isBuffering = false
+            cancelLongPressBoostIfNeeded()
+            controlsHideTask?.cancel()
+            gestureState.setControlsVisible(true)
+            withAnimation(.easeInOut(duration: 0.2)) {
+                showControls = true
+            }
+            syncSpeedTrackerState()
+            savePlaybackProgress()
+        }
+        activeCoordinator.onPlaybackPausedExternally = {
+            isPlaying = false
+            cancelLongPressBoostIfNeeded()
+            controlsHideTask?.cancel()
+        }
+        activeCoordinator.onPlaybackResumedExternally = {
+            isPlaying = true
+            if showControls {
+                scheduleAutoHideControls()
+            }
         }
     }
 
     private func handleStreamRecovery(reason: String) {
         guard !isDismissed, !isResolving, webVideoFallback == nil else { return }
+        let activeCoordinator = ensureCoordinator()
         guard !streams.isEmpty else {
-            isBuffering = false
-            errorMessage = reason
-            syncSpeedTrackerState()
+            presentTerminalError(reason)
             return
         }
 
         recoveryTask?.cancel()
         recoveryTask = nil
 
-        if let delay = coordinator.consumeNextReconnectDelay(),
+        if let delay = activeCoordinator.consumeNextReconnectDelay(),
            streams.indices.contains(activeStreamIndex) {
             isBuffering = true
             errorMessage = nil
@@ -1215,7 +882,7 @@ struct ParkVideoPlayerView: View {
             return
         }
 
-        while let nextIdx = coordinator.selectNextUntriedStream(
+        while let nextIdx = activeCoordinator.selectNextUntriedStream(
             currentIndex: activeStreamIndex,
             totalCount: streams.count
         ) {
@@ -1224,31 +891,69 @@ struct ParkVideoPlayerView: View {
             }
         }
 
+        // If all pre-resolved streams failed (e.g. short-lived signed URL expired), re-resolve fresh once.
+        if usedPreResolvedStreams && !hasRetriedFreshAfterPreResolve {
+            hasRetriedFreshAfterPreResolve = true
+            recoveryTask = Task { @MainActor in
+                await resolveAndStart(forceFresh: true)
+            }
+            return
+        }
+
+        presentTerminalError(reason)
+    }
+
+    private func presentTerminalError(_ reason: String) {
         isBuffering = false
         errorMessage = reason
+        controlsHideTask?.cancel()
+        gestureState.setControlsVisible(true)
+        withAnimation(.easeInOut(duration: 0.2)) {
+            showControls = true
+        }
         syncSpeedTrackerState()
     }
 
-    private func resolveAndStart() async {
+    private func resolveAndStart(forceFresh: Bool) async {
+        let activeCoordinator = ensureCoordinator()
+        activeCoordinator.bindSpeedTracker(speedTracker)
+        wireCoordinatorCallbacks(activeCoordinator)
+
         isResolving = true
         errorMessage = nil
         recoveryTask?.cancel()
         recoveryTask = nil
-        coordinator.resetRecoveryState()
+        activeCoordinator.resetRecoveryState()
         speedTracker.reset()
         syncSpeedTrackerState()
+
         do {
-            let (resolvedStreams, webTarget) = try await parkStore.loadVideoStreams(
-                sourceKey: workItem.sourceKey,
-                workId: workItem.workId,
-                episodeId: episodeId
-            )
+            let resolvedStreams: [ParkVideoStream]
+            let webTarget: ParkWebVideoTarget?
+
+            if !forceFresh,
+               !usedPreResolvedStreams,
+               let pre = preResolvedStreams,
+               pre.episodeId == episodeId,
+               pre.isFresh() {
+                usedPreResolvedStreams = true
+                resolvedStreams = pre.streams
+                webTarget = pre.webTarget
+            } else {
+                usedPreResolvedStreams = false
+                let fetched = try await parkStore.loadVideoStreams(
+                    sourceKey: workItem.sourceKey,
+                    workId: workItem.workId,
+                    episodeId: episodeId
+                )
+                resolvedStreams = fetched.0
+                webTarget = fetched.1
+            }
+
+            guard !Task.isCancelled, !isDismissed else { return }
             isResolving = false
             if let webTarget, resolvedStreams.isEmpty {
-                controlsHideTask?.cancel()
-                cancelLongPressBoostIfNeeded()
-                speedTracker.stop()
-                webVideoFallback = webTarget
+                switchToWebFallback(webTarget)
                 return
             }
             streams = resolvedStreams
@@ -1257,10 +962,9 @@ struct ParkVideoPlayerView: View {
                 handleStreamRecovery(reason: errorMessage ?? "视频流地址无效")
             }
         } catch {
+            guard !Task.isCancelled, !isDismissed else { return }
             isResolving = false
-            isBuffering = false
-            errorMessage = error.localizedDescription
-            syncSpeedTrackerState()
+            presentTerminalError(error.localizedDescription)
         }
     }
 
@@ -1274,23 +978,25 @@ struct ParkVideoPlayerView: View {
               streams.indices.contains(index),
               let streamURL = URL(string: streams[index].url) else { return false }
 
-        coordinator.markStreamTried(index)
+        let activeCoordinator = ensureCoordinator()
+        activeCoordinator.markStreamTried(index)
         if resetReconnectAttempts {
-            coordinator.resetReconnectAttempts()
+            activeCoordinator.resetReconnectAttempts()
         }
 
         do {
             try ParkNetworkSecurity.validatePublicURL(streamURL, sourceKey: workItem.sourceKey)
         } catch {
-            isBuffering = false
-            errorMessage = error.localizedDescription
-            syncSpeedTrackerState()
+            presentTerminalError(error.localizedDescription)
             return false
         }
 
         recoveryTask?.cancel()
         recoveryTask = nil
         cancelLongPressBoostIfNeeded()
+        RelayAetherPlaybackCoordinator.stopActivePiPIfDifferent(from: activeCoordinator)
+        activeCoordinator.prepareForStreamSwitch()
+
         activeStreamIndex = index
         errorMessage = nil
         isBuffering = true
@@ -1305,15 +1011,81 @@ struct ParkVideoPlayerView: View {
             }
             return 0
         }()
+        let resumeTarget: Double? = keepPosition
+            ? (savedResume > 2 ? savedResume : nil)
+            : (savedResume > 3 ? savedResume : nil)
 
         let selectedStream = streams[index]
         let desiredRate = playbackRate
+        let sourceKey = workItem.sourceKey
+
         streamSwitchTask?.cancel()
         streamSwitchTask = Task { @MainActor in
-            let headers = await buildPlaybackHeaders(for: selectedStream, url: streamURL)
+            let headers = await ParkVideoStreamHeaders.build(
+                for: selectedStream,
+                url: streamURL,
+                sourceKey: sourceKey
+            )
             guard !Task.isCancelled, !isDismissed else { return }
-            coordinator.preferredRate = desiredRate
-            coordinator.loadStream(url: streamURL, headers: headers, resumeSeconds: savedResume)
+
+            let isHLSStream = ParkVideoStreamHeaders.isHLSStream(selectedStream, url: streamURL)
+            let leaseToken: UUID?
+            if isHLSStream {
+                leaseToken = ParkHLSProxySessionLease.claim()
+                proxyLeaseToken = leaseToken
+            } else {
+                proxyLeaseToken = nil
+                if ParkHLSProxySessionLease.hasActiveLease {
+                    ParkHLSProxySessionLease.stopSessionNow()
+                }
+                leaseToken = nil
+            }
+
+            let playbackURL = await ParkHLSCacheProxy.shared.registerStream(
+                url: streamURL,
+                headers: headers,
+                sourceKey: sourceKey,
+                isHLS: isHLSStream ? true : nil
+            )
+            guard !Task.isCancelled, !isDismissed else {
+                ParkHLSProxySessionLease.releaseIfOwned(leaseToken)
+                return
+            }
+
+            let isProxied = ParkHLSCacheProxy.isProxiedURL(playbackURL)
+            if !isProxied {
+                ParkHLSProxySessionLease.releaseIfOwned(leaseToken)
+                if proxyLeaseToken == leaseToken {
+                    proxyLeaseToken = nil
+                }
+            }
+            isCurrentStreamProxied = isProxied
+
+            let effectiveHeaders = isProxied ? [:] : headers
+            let loadConfiguration: RelayAetherLoadConfiguration = (isHLSStream || isProxied)
+                ? .preset(.parkRemoteHLS, httpHeaders: effectiveHeaders, autoplay: true)
+                : .preset(.parkDirectStream, httpHeaders: effectiveHeaders, autoplay: true)
+
+            let previousExtractor = frameExtractor
+            let segmentResolver: RelayAetherFrameExtractorAdapter.LocalSegmentResolver? = isProxied
+                ? { @Sendable seconds in ParkHLSCacheProxy.shared.cachedSegmentFileURL(atSeconds: seconds) }
+                : nil
+            let newExtractor = activeCoordinator.makeScrubFrameExtractor(
+                cacheIdentifier: streamURL.absoluteString,
+                localSegmentResolver: segmentResolver
+            )
+            frameExtractor = newExtractor
+            if let previousExtractor {
+                Task { await previousExtractor.shutdown() }
+            }
+
+            activeCoordinator.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
+            activeCoordinator.load(
+                url: playbackURL,
+                startPosition: resumeTarget,
+                configuration: loadConfiguration,
+                playbackRate: desiredRate
+            )
             isPlaying = true
             syncSpeedTrackerState()
             if showControls {
@@ -1321,31 +1093,6 @@ struct ParkVideoPlayerView: View {
             }
         }
         return true
-    }
-
-    private func buildPlaybackHeaders(for stream: ParkVideoStream, url: URL) async -> [String: String] {
-        var headers: [String: String] = [:]
-        let mf = ParkJSRuntime.shared.cachedManifest(for: workItem.sourceKey)
-        if let hp = mf?.homepage, !hp.isEmpty {
-            headers["Referer"] = hp.hasSuffix("/") ? hp : (hp + "/")
-            if let hpURL = URL(string: hp), let scheme = hpURL.scheme, let host = hpURL.host {
-                headers["Origin"] = "\(scheme)://\(host)"
-            }
-        }
-        for (k, v) in mf?.imageHeaders ?? [:] where headers[k] == nil {
-            headers[k] = v
-        }
-        for (k, v) in stream.headers {
-            headers[k] = v
-        }
-        if !headers.keys.contains(where: { $0.caseInsensitiveCompare("user-agent") == .orderedSame }) {
-            headers["User-Agent"] = await ParkNetwork.shared.effectiveUserAgent(for: workItem.sourceKey)
-        }
-        if !headers.keys.contains(where: { $0.caseInsensitiveCompare("cookie") == .orderedSame }),
-           let cookie = await ParkNetwork.shared.cookieHeaderString(for: workItem.sourceKey, url: url) {
-            headers["Cookie"] = cookie
-        }
-        return headers
     }
 
     private func savePlaybackProgress() {

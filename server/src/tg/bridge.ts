@@ -28,9 +28,15 @@ import {
 } from "./remux.js";
 import {
   parseHttpByteRange,
+  SPARSE_BLOCK_SIZE,
   SparseVideoCache,
   type SparseFileDescriptor,
 } from "./sparse-cache.js";
+import {
+  StoryboardManager,
+  type StoryboardManagerOptions,
+  type StoryboardVideoSource,
+} from "./storyboard.js";
 import type {
   TgAuthState,
   TgBinaryAsset,
@@ -50,6 +56,7 @@ import type {
   TgReplyHeader,
   TgSharedMediaFilter,
   TgStatus,
+  TgStoryboardManifest,
   TgStreamDescriptor,
   TgTextEntity,
   TgUserSummary,
@@ -120,6 +127,7 @@ export interface TgBridgeOptions {
   smallMediaMaxBytes?: number;
   restoreRetryBaseMs?: number;
   remuxSpawner?: typeof spawnLiveFmp4Remux;
+  storyboardManagerOptions?: Partial<Omit<StoryboardManagerOptions, "storyboardsDir">>;
 }
 
 interface ResolvedMediaTarget {
@@ -450,12 +458,16 @@ export function detectAllowedVideoContainerFormat(head: Buffer): string | null {
 export class TgBridge implements TgBridgeLike {
   private readonly tgDir: string;
   private readonly thumbsDir: string;
+  private readonly storyboardsDir: string;
   private readonly tmpDir: string;
   private readonly credsPath: string;
   private readonly sessionPath: string;
   private readonly enabled: boolean;
   private readonly downloadPoolSize: number;
+  private readonly backgroundFillEnabled: boolean;
+  private readonly backgroundFillMaxBytes: number;
   private readonly sparseCache: SparseVideoCache;
+  private readonly storyboardManager: StoryboardManager;
   private readonly thumbsMaxBytes: number;
   private readonly targetCacheMaxEntries: number;
   private readonly targetCacheTtlMs: number;
@@ -509,11 +521,15 @@ export class TgBridge implements TgBridgeLike {
   ) {
     this.tgDir = config.tgDir || path.join(config.dataDir, "tg");
     this.thumbsDir = path.join(this.tgDir, "thumbs");
+    this.storyboardsDir = path.join(this.tgDir, "storyboards");
     this.tmpDir = path.join(this.tgDir, "tmp");
     this.credsPath = path.join(this.tgDir, "credentials.json");
     this.sessionPath = path.join(this.tgDir, "session.sqlite");
     this.enabled = config.tgEnabled !== false;
-    this.downloadPoolSize = config.tgDownloadPoolSize ?? 8;
+    this.downloadPoolSize = config.tgDownloadPoolSize ?? 12;
+    this.backgroundFillEnabled = config.tgBackgroundFillEnabled !== false;
+    this.backgroundFillMaxBytes =
+      config.tgBackgroundFillMaxBytes ?? 2 * 1024 * 1024 * 1024;
     this.thumbsMaxBytes = options?.thumbsMaxBytes ?? DEFAULT_THUMBS_MAX_BYTES;
     this.targetCacheMaxEntries = options?.targetCacheMaxEntries ?? DEFAULT_TARGET_CACHE_MAX_ENTRIES;
     this.targetCacheTtlMs = options?.targetCacheTtlMs ?? DEFAULT_TARGET_CACHE_TTL_MS;
@@ -524,8 +540,9 @@ export class TgBridge implements TgBridgeLike {
 
     fs.mkdirSync(this.tgDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.thumbsDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(this.storyboardsDir, { recursive: true, mode: 0o700 });
     fs.mkdirSync(this.tmpDir, { recursive: true, mode: 0o700 });
-    for (const dir of [this.tgDir, this.thumbsDir, this.tmpDir]) {
+    for (const dir of [this.tgDir, this.thumbsDir, this.storyboardsDir, this.tmpDir]) {
       try {
         fs.chmodSync(dir, 0o700);
       } catch {
@@ -544,6 +561,14 @@ export class TgBridge implements TgBridgeLike {
       cacheDir: this.tgDir,
       maxBytes: config.tgCacheMaxBytes ?? 40 * 1024 * 1024 * 1024,
       streamWorkers: this.downloadPoolSize,
+      backgroundFillMaxFileBytes: this.backgroundFillMaxBytes,
+    });
+    this.storyboardManager = new StoryboardManager({
+      storyboardsDir: this.storyboardsDir,
+      maxBytes: config.tgStoryboardCacheMaxBytes,
+      shouldYieldToPlayback: () => this.sparseCache.isForegroundBusy(),
+      waitForPlaybackIdle: (sig) => this.sparseCache.waitForForegroundIdle(sig),
+      ...(options?.storyboardManagerOptions ?? {}),
     });
     this.thumbsCacheBytes = this.measureThumbsDirSync();
 
@@ -972,7 +997,8 @@ export class TgBridge implements TgBridgeLike {
       passwordHint: this.passwordHint,
       user: this.me,
       downloadPoolSize: this.downloadPoolSize,
-      cacheBytesUsed: this.sparseCache.usedBytes + this.thumbsCacheBytes,
+      cacheBytesUsed:
+        this.sparseCache.usedBytes + this.thumbsCacheBytes + this.storyboardManager.usedBytes,
       cacheQuotaBytes: this.sparseCache.quotaBytes,
       activeStreams: this.sparseCache.activeStreams,
       ffmpegAvailable: Boolean(resolveFfmpegPath()),
@@ -1234,6 +1260,7 @@ export class TgBridge implements TgBridgeLike {
       fs.rmSync(`${this.sessionPath}${suffix}`, { force: true });
     }
     await this.sparseCache.clearAll().catch(() => {});
+    await this.storyboardManager.clearAll().catch(() => {});
     try {
       for (const f of fs.readdirSync(this.thumbsDir)) {
         fs.rmSync(path.join(this.thumbsDir, f), { force: true });
@@ -1250,6 +1277,7 @@ export class TgBridge implements TgBridgeLike {
 
   async clearMediaCache(): Promise<{ clearedBytes: number; status: TgStatus }> {
     const sparseCleared = await this.sparseCache.clearAll();
+    const storyboardCleared = await this.storyboardManager.clearAll();
     const thumbsCleared = this.thumbsCacheBytes;
     try {
       for (const f of fs.readdirSync(this.thumbsDir)) {
@@ -1260,7 +1288,10 @@ export class TgBridge implements TgBridgeLike {
     }
     this.thumbsCacheBytes = 0;
     this.emitStatus();
-    return { clearedBytes: sparseCleared + thumbsCleared, status: this.getStatus() };
+    return {
+      clearedBytes: sparseCleared + storyboardCleared + thumbsCleared,
+      status: this.getStatus(),
+    };
   }
 
   // MARK: - Dialogs & Folders
@@ -2074,6 +2105,9 @@ export class TgBridge implements TgBridgeLike {
     const target = await this.resolveVideoTarget(chatId, msgId);
     const desc = this.buildSparseDescriptor(chatId, msgId, target);
     await this.sparseCache.prewarmHeadAndTail(desc);
+    if (this.backgroundFillEnabled) {
+      this.sparseCache.startBackgroundFill(desc, this.backgroundFillMaxBytes);
+    }
   }
 
   async openRangeStream(
@@ -2100,6 +2134,16 @@ export class TgBridge implements TgBridgeLike {
       parsed.end,
       signal
     );
+
+    if (
+      this.backgroundFillEnabled &&
+      parsed.end - parsed.start + 1 > SPARSE_BLOCK_SIZE
+    ) {
+      this.sparseCache.startBackgroundFill(desc, {
+        maxBytes: this.backgroundFillMaxBytes,
+        startBlock: Math.floor(parsed.start / SPARSE_BLOCK_SIZE),
+      });
+    }
 
     return {
       cacheKey: target.cacheKey,
@@ -2132,6 +2176,9 @@ export class TgBridge implements TgBridgeLike {
 
     // Prewarm remaining head+tail blocks (MKV EBML header + Cues seek index) in background
     void this.sparseCache.prewarmHeadAndTail(desc);
+    if (this.backgroundFillEnabled) {
+      this.sparseCache.startBackgroundFill(desc, this.backgroundFillMaxBytes);
+    }
 
     // Issue a per-video scoped HMAC token (2h TTL aligned with remux max lifetime)
     const scopedRawToken = signScopedToken(
@@ -2153,6 +2200,75 @@ export class TgBridge implements TgBridgeLike {
       mimeType: "video/mp4",
       stream,
     };
+  }
+
+  // MARK: - Storyboard Sprite Sheets & Fast Single-Frame Previews
+
+  private async resolveStoryboardSource(
+    chatId: number,
+    msgId: number,
+    target: ResolvedMediaTarget,
+    signal?: AbortSignal
+  ): Promise<StoryboardVideoSource | null> {
+    const desc = this.buildSparseDescriptor(chatId, msgId, target);
+    const headBlock = await this.sparseCache.ensureBlock(desc, 0, signal);
+    const inputFormat = detectAllowedVideoContainerFormat(headBlock);
+    if (!inputFormat) {
+      return null;
+    }
+
+    // Ensure head+tail (moov / MKV Cues) are prewarmed so keyframe seeks hit RAM/SSD directly
+    void this.sparseCache.prewarmHeadAndTail(desc);
+
+    const localFilePath = this.sparseCache.getCachedFilePath(target.cacheKey);
+    const scopedRawToken = signScopedToken(
+      this.internalMcpToken,
+      `tg:raw:${chatId}:${msgId}`,
+      TG_RAW_SCOPED_TOKEN_TTL_SEC
+    );
+    const internalRawUrl = `${this.getBaseUrl()}/internal/tg/raw/${chatId}/${msgId}`;
+
+    return {
+      cacheKey: target.cacheKey,
+      duration: target.duration,
+      fileSize: target.fileSize,
+      inputFormat,
+      localFilePath,
+      inputUrl: internalRawUrl,
+      internalToken: scopedRawToken,
+    };
+  }
+
+  async getStoryboardManifest(chatId: number, msgId: number): Promise<TgStoryboardManifest> {
+    const target = await this.resolveVideoTarget(chatId, msgId);
+    const sheetUrl = `/api/tg/storyboard/${chatId}/${msgId}/sheet.jpg`;
+    return this.storyboardManager.getOrTriggerManifest({
+      cacheKey: target.cacheKey,
+      duration: target.duration,
+      sheetUrl,
+      resolveSource: () => this.resolveStoryboardSource(chatId, msgId, target),
+    });
+  }
+
+  async getStoryboardSheet(chatId: number, msgId: number): Promise<TgBinaryAsset | null> {
+    const target = await this.resolveVideoTarget(chatId, msgId);
+    return this.storyboardManager.getSheet(target.cacheKey);
+  }
+
+  async getVideoFrame(
+    chatId: number,
+    msgId: number,
+    timeSeconds: number,
+    signal?: AbortSignal
+  ): Promise<TgBinaryAsset | null> {
+    const target = await this.resolveVideoTarget(chatId, msgId);
+    return this.storyboardManager.getFrame({
+      cacheKey: target.cacheKey,
+      duration: target.duration,
+      timeSeconds,
+      resolveSource: () => this.resolveStoryboardSource(chatId, msgId, target, signal),
+      signal,
+    });
   }
 
   // MARK: - Serialization Helpers
@@ -2453,6 +2569,7 @@ export class TgBridge implements TgBridgeLike {
     const fullMediaPath = `/api/tg/media/${chatId}/${msgId}`;
     const streamPath = `/api/tg/stream/${chatId}/${msgId}`;
     const remuxPath = `/api/tg/remux/${chatId}/${msgId}`;
+    const storyboardPath = `/api/tg/storyboard/${chatId}/${msgId}`;
 
     if (media.type === "photo") {
       return {
@@ -2475,6 +2592,7 @@ export class TgBridge implements TgBridgeLike {
         mediaUrl: fullMediaPath,
         streamUrl: null,
         remuxUrl: null,
+        storyboardUrl: null,
         webpage: null,
         poll: null,
       };
@@ -2502,6 +2620,7 @@ export class TgBridge implements TgBridgeLike {
         mediaUrl: media.fileSize && media.fileSize <= 15 * 1024 * 1024 ? fullMediaPath : null,
         streamUrl: streamPath,
         remuxUrl: remuxPath,
+        storyboardUrl: storyboardPath,
         webpage: null,
         poll: null,
       };
@@ -2536,6 +2655,7 @@ export class TgBridge implements TgBridgeLike {
         mediaUrl: media.fileSize && media.fileSize <= 25 * 1024 * 1024 ? fullMediaPath : null,
         streamUrl: streamPath,
         remuxUrl: cls.isPlayableVideo ? remuxPath : null,
+        storyboardUrl: cls.isPlayableVideo ? storyboardPath : null,
         webpage: null,
         poll: null,
       };
@@ -2564,6 +2684,7 @@ export class TgBridge implements TgBridgeLike {
         mediaUrl: isTgs ? (media.thumbnails.length > 0 ? thumbPath : null) : fullMediaPath,
         streamUrl: null,
         remuxUrl: null,
+        storyboardUrl: null,
         webpage: null,
         poll: null,
       };
@@ -2593,6 +2714,7 @@ export class TgBridge implements TgBridgeLike {
         mediaUrl: media.fileSize && media.fileSize <= 25 * 1024 * 1024 ? fullMediaPath : null,
         streamUrl: streamPath,
         remuxUrl: null,
+        storyboardUrl: null,
         webpage: null,
         poll: null,
       };
@@ -2621,6 +2743,7 @@ export class TgBridge implements TgBridgeLike {
           mediaUrl: null,
           streamUrl: null,
           remuxUrl: null,
+          storyboardUrl: null,
           webpage: {
             url: wp.url,
             displayUrl: wp.displayUrl || null,
@@ -2654,6 +2777,7 @@ export class TgBridge implements TgBridgeLike {
         mediaUrl: null,
         streamUrl: null,
         remuxUrl: null,
+        storyboardUrl: null,
         webpage: null,
         poll: {
           question: extractTitleText(media.question),
@@ -2690,6 +2814,7 @@ export class TgBridge implements TgBridgeLike {
       mediaUrl: null,
       streamUrl: null,
       remuxUrl: null,
+      storyboardUrl: null,
       webpage: null,
       poll: null,
     };
@@ -2700,6 +2825,7 @@ export class TgBridge implements TgBridgeLike {
     this.clearRestoreRetryTimer();
     this.cancelPendingQr();
     await disposeActiveFfmpegProcesses();
+    await this.storyboardManager.close();
     await this.sparseCache.close();
     if (this.client) {
       const old = this.client;

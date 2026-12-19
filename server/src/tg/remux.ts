@@ -128,8 +128,8 @@ export async function disposeActiveFfmpegProcesses(): Promise<void> {
   );
 }
 
-const DEFAULT_REMUX_PROBE_SIZE_BYTES = 1_048_576; // 1 MB (reduces FFmpeg default 5 MB probe latency)
-const DEFAULT_REMUX_ANALYZE_DURATION_US = 1_200_000; // 1.2s (reduces FFmpeg default 5s analyze latency)
+const DEFAULT_REMUX_PROBE_SIZE_BYTES = 524_288; // 512 KB (tight low-latency fallback probe)
+const DEFAULT_REMUX_ANALYZE_DURATION_US = 800_000; // 800 ms (tight low-latency fallback analyze)
 const DEFAULT_REMUX_RECONNECT_DELAY_MAX_SEC = 2;
 
 const ALLOWED_REMUX_DEMUXERS = new Set([

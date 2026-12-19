@@ -44,6 +44,9 @@ export interface AppConfig {
   tgEnabled?: boolean;
   tgCacheMaxBytes?: number;
   tgDownloadPoolSize?: number;
+  tgStoryboardCacheMaxBytes?: number;
+  tgBackgroundFillMaxBytes?: number;
+  tgBackgroundFillEnabled?: boolean;
   silverPalaceLogDir?: string | null;
 }
 
@@ -182,10 +185,21 @@ export function loadConfig(): AppConfig {
     Number.isFinite(rawCacheGb) && rawCacheGb >= 1
       ? Math.round(rawCacheGb * 1024 * 1024 * 1024)
       : 40 * 1024 * 1024 * 1024;
-  const rawPoolSize = Number.parseInt(process.env.TG_DOWNLOAD_POOL_SIZE || "8", 10);
+  const rawPoolSize = Number.parseInt(process.env.TG_DOWNLOAD_POOL_SIZE || "12", 10);
   const tgDownloadPoolSize = Number.isFinite(rawPoolSize)
-    ? Math.min(12, Math.max(2, rawPoolSize))
-    : 8;
+    ? Math.min(24, Math.max(2, rawPoolSize))
+    : 12;
+  const rawStoryboardGb = Number.parseFloat(process.env.TG_STORYBOARD_CACHE_MAX_GB || "2");
+  const tgStoryboardCacheMaxBytes =
+    Number.isFinite(rawStoryboardGb) && rawStoryboardGb >= 0.1
+      ? Math.round(rawStoryboardGb * 1024 * 1024 * 1024)
+      : 2 * 1024 * 1024 * 1024;
+  const rawBgFillGb = Number.parseFloat(process.env.TG_BACKGROUND_FILL_MAX_GB || "2");
+  const tgBackgroundFillMaxBytes =
+    Number.isFinite(rawBgFillGb) && rawBgFillGb >= 0.1
+      ? Math.round(rawBgFillGb * 1024 * 1024 * 1024)
+      : 2 * 1024 * 1024 * 1024;
+  const tgBackgroundFillEnabled = parseBoolEnv(process.env.TG_BACKGROUND_FILL_ENABLED, true);
 
   const rawSilverLogDir = (process.env.SILVER_PALACE_LOG_DIR || "").trim();
   let silverPalaceLogDir: string | null = null;
@@ -233,6 +247,9 @@ export function loadConfig(): AppConfig {
     tgEnabled,
     tgCacheMaxBytes,
     tgDownloadPoolSize,
+    tgStoryboardCacheMaxBytes,
+    tgBackgroundFillMaxBytes,
+    tgBackgroundFillEnabled,
     silverPalaceLogDir,
   };
 }

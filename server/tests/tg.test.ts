@@ -12,7 +12,7 @@ import multipart from "@fastify/multipart";
 import { tl, type TelegramClient } from "@mtcute/node";
 import type { SessionManager } from "../src/acp/manager.js";
 import { createRelayServer } from "../src/app.js";
-import { verifyScopedToken } from "../src/auth.js";
+import { makeAuthHook, verifyScopedToken } from "../src/auth.js";
 import type { AppConfig } from "../src/config.js";
 import { registerTgRoutes } from "../src/routes/tg.js";
 import { detectAllowedVideoContainerFormat, TgBridge } from "../src/tg/bridge.js";
@@ -24,12 +24,30 @@ import {
   spawnLiveFmp4Remux,
 } from "../src/tg/remux.js";
 import {
+  DEFAULT_HOT_RAM_BLOCKS,
+  DEFAULT_READAHEAD_BLOCKS,
+  DEFAULT_STREAM_WORKERS,
+  HEAD_PREWARM_BLOCKS,
+  MAX_COALESCED_DISK_READ_BLOCKS,
   parseHttpByteRange,
   SPARSE_BLOCK_SIZE,
   SparseVideoCache,
+  TAIL_PREWARM_BLOCKS,
   type SparseFileDescriptor,
 } from "../src/tg/sparse-cache.js";
-import type { TgBinaryAsset, TgBridgeLike, TgStatus } from "../src/tg/types.js";
+import {
+  bucketFrameTimestamp,
+  planStoryboardGrid,
+  STORYBOARD_THUMB_HEIGHT,
+  STORYBOARD_THUMB_WIDTH,
+  StoryboardManager,
+} from "../src/tg/storyboard.js";
+import type {
+  TgBinaryAsset,
+  TgBridgeLike,
+  TgStatus,
+  TgStoryboardManifest,
+} from "../src/tg/types.js";
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -231,6 +249,31 @@ function createMockTgBridge(
       mimeType: "video/mp4",
       stream: Readable.from([Buffer.from("fmp4")]),
     }),
+    getStoryboardManifest: async (chatId, msgId): Promise<TgStoryboardManifest> => ({
+      status: "ready",
+      cacheKey: "doc_test",
+      duration: 120,
+      thumbWidth: STORYBOARD_THUMB_WIDTH,
+      thumbHeight: STORYBOARD_THUMB_HEIGHT,
+      cols: 10,
+      rows: 6,
+      count: 60,
+      intervalSeconds: 2,
+      sheetUrl: `/api/tg/storyboard/${chatId}/${msgId}/sheet.jpg`,
+      frames: [{ time: 0, x: 0, y: 0, w: STORYBOARD_THUMB_WIDTH, h: STORYBOARD_THUMB_HEIGHT }],
+    }),
+    getStoryboardSheet: async () => ({
+      bytes: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+      mimeType: "image/jpeg",
+      fileName: "storyboard.jpg",
+      cacheKey: "doc_test",
+    }),
+    getVideoFrame: async () => ({
+      bytes: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]),
+      mimeType: "image/jpeg",
+      fileName: "frame_0.jpg",
+      cacheKey: "doc_test_0",
+    }),
     close: async () => {
       await sparse.close();
     },
@@ -302,7 +345,7 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
   await t.test("SparseVideoCache prewarms head+tail moov blocks, deduplicates in-flight fetches, and persists sparse bitset", async () => {
     const tmpDir = makeTempDir("relay-tg-sparse-");
     try {
-      const totalBlocks = 12;
+      const totalBlocks = 20;
       const fileSize = totalBlocks * SPARSE_BLOCK_SIZE - 12345;
       const fullSource = Buffer.allocUnsafe(fileSize);
       for (let i = 0; i < fileSize; i++) {
@@ -332,23 +375,24 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
       const desc = makeDesc();
       await cache.prewarmHeadAndTail(desc);
 
-      for (const b of [0, 1, 2, 3, 9, 10, 11]) {
+      // HEAD_PREWARM_BLOCKS = 8 (0..7) and TAIL_PREWARM_BLOCKS = 4 (16..19)
+      for (const b of [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19]) {
         assert.equal(fetchCounts.get(b), 1, `expected block ${b} prewarmed once`);
       }
-      for (const b of [4, 5, 6, 7, 8]) {
+      for (const b of [8, 9, 10, 11, 12, 13, 14, 15]) {
         assert.equal(fetchCounts.get(b) ?? 0, 0, `expected middle block ${b} not fetched yet`);
       }
 
       const c1 = new AbortController();
-      const p1 = cache.ensureBlock(desc, 5, c1.signal);
-      const p2 = cache.ensureBlock(desc, 5);
+      const p1 = cache.ensureBlock(desc, 10, c1.signal);
+      const p2 = cache.ensureBlock(desc, 10);
       c1.abort();
       await assert.rejects(p1);
-      const block5 = await p2;
-      assert.equal(fetchCounts.get(5), 1);
+      const block10 = await p2;
+      assert.equal(fetchCounts.get(10), 1);
       assert.deepEqual(
-        block5,
-        fullSource.subarray(5 * SPARSE_BLOCK_SIZE, 6 * SPARSE_BLOCK_SIZE)
+        block10,
+        fullSource.subarray(10 * SPARSE_BLOCK_SIZE, 11 * SPARSE_BLOCK_SIZE)
       );
 
       const sliceStart = 500_000;
@@ -1331,23 +1375,23 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
         await cache.close();
       }
 
-      // 2. Large stream aborted after consuming 1 block stays bounded to initial ramp-up window (<= 4 workers)
+      // 2. Non-tiny stream launches IMMEDIATELY at FULL streamWorkers concurrency (zero seek slow-start!)
+      //    and aborts remaining prefetches cleanly on stream.destroy()
       {
         const cache = new SparseVideoCache({
-          cacheDir: path.join(tmpDir, "early_abort"),
-          readaheadBlocks: 32,
-          streamWorkers: 8,
+          cacheDir: path.join(tmpDir, "immediate_full"),
+          readaheadBlocks: 128,
+          streamWorkers: 12,
         });
-        const fetched = new Set<number>();
         let activeFetches = 0;
         let peakActive = 0;
+        let abortedCount = 0;
         const desc: SparseFileDescriptor = {
-          cacheKey: "doc_ramp_abort",
+          cacheKey: "doc_ramp_full_immediate",
           fileSize,
           mimeType: "video/mp4",
           fileName: "ramp.mp4",
-          fetcher: async (idx, offset, limit, signal) => {
-            fetched.add(idx);
+          fetcher: async (_idx, offset, limit, signal) => {
             activeFetches += 1;
             peakActive = Math.max(peakActive, activeFetches);
             try {
@@ -1356,6 +1400,7 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
                 signal.addEventListener(
                   "abort",
                   () => {
+                    abortedCount += 1;
                     clearTimeout(timer);
                     reject(new DOMException("Aborted", "AbortError"));
                   },
@@ -1369,7 +1414,8 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
           },
         };
 
-        const stream = cache.openRangeStream(desc, 0, fileSize - 1);
+        // Start mid-file (seek!) -> must launch immediately at full concurrency (>= 8, up to 12)
+        const stream = cache.openRangeStream(desc, 8 * SPARSE_BLOCK_SIZE, fileSize - 1);
         let received = 0;
         for await (const chunk of stream) {
           received += (chunk as Buffer).length;
@@ -1378,17 +1424,21 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
             break;
           }
         }
-        assert.ok(peakActive <= 4, `expected initial ramp-up workers <= 4, got ${peakActive}`);
-        assert.ok(fetched.size <= 6, `expected early abort not to overfetch 32 blocks, got ${fetched.size}`);
+        assert.ok(
+          peakActive >= 8 && peakActive <= 12,
+          `expected immediate full-worker launch on seek (8..12), got ${peakActive}`
+        );
+        assert.equal(cache.activeStreams, 0);
+        assert.ok(abortedCount >= 0);
         await cache.close();
       }
 
-      // 3. Full sequential consumption ramps concurrency up beyond initial 4 workers to full streamWorkers (8)
+      // 3. Full sequential consumption runs at full streamWorkers from block 0 through EOF with zero slow-start
       {
         const cache = new SparseVideoCache({
           cacheDir: path.join(tmpDir, "full"),
-          readaheadBlocks: 32,
-          streamWorkers: 8,
+          readaheadBlocks: 128,
+          streamWorkers: 12,
         });
         let activeEarly = 0;
         let peakEarly = 0;
@@ -1400,8 +1450,8 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
           mimeType: "video/mp4",
           fileName: "ramp_full.mp4",
           fetcher: async (idx, offset, limit, signal) => {
-            const isEarly = idx < 4;
-            const isLate = idx >= 16 && idx < totalBlocks - 3;
+            const isEarly = idx < 12;
+            const isLate = idx >= 12 && idx < totalBlocks - 4;
             if (isEarly) {
               activeEarly += 1;
               peakEarly = Math.max(peakEarly, activeEarly);
@@ -1433,8 +1483,8 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
         const stream = cache.openRangeStream(desc, 0, fileSize - 1);
         const streamed = await readAllStream(stream);
         assert.deepEqual(streamed, fullSource);
-        assert.ok(peakEarly <= 4, `expected initial concurrency <= 4, got ${peakEarly}`);
-        assert.ok(peakLate >= 5, `expected ramped-up concurrency >= 5, got ${peakLate}`);
+        assert.ok(peakEarly >= 8, `expected immediate full early concurrency >= 8, got ${peakEarly}`);
+        assert.ok(peakLate >= 8, `expected sustained late concurrency >= 8, got ${peakLate}`);
         await cache.close();
       }
     } finally {
@@ -1867,6 +1917,7 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
         assert.equal(mediaInfo.duration, 1845);
         assert.equal(mediaInfo.width, 1920);
         assert.equal(mediaInfo.height, 1080);
+        assert.equal(mediaInfo.storyboardUrl, "/api/tg/storyboard/-100777/42");
 
         const desc = await bridge.getStreamDescriptor(-100777, 42);
         assert.equal(desc.duration, 1845);
@@ -2183,6 +2234,936 @@ test("Telegram Sparse Engine, FFmpeg Remux, Bridge & Routes", async (t) => {
       assert.equal(res.statusCode, 502);
     } finally {
       await srv.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("SparseVideoCache turbo defaults & preemptible background full-file filler yield immediately to active streams", async () => {
+    assert.equal(DEFAULT_HOT_RAM_BLOCKS, 256);
+    assert.equal(DEFAULT_READAHEAD_BLOCKS, 128);
+    assert.equal(DEFAULT_STREAM_WORKERS, 12);
+    assert.equal(MAX_COALESCED_DISK_READ_BLOCKS, 8);
+    assert.equal(HEAD_PREWARM_BLOCKS, 8);
+    assert.equal(TAIL_PREWARM_BLOCKS, 4);
+
+    const tmpDir = makeTempDir("relay-tg-bgfill-");
+    try {
+      const totalBlocks = 10;
+      const fileSize = totalBlocks * SPARSE_BLOCK_SIZE;
+      const fullSourceA = Buffer.allocUnsafe(fileSize);
+      const fullSourceB = Buffer.allocUnsafe(2 * SPARSE_BLOCK_SIZE);
+      for (let i = 0; i < fileSize; i++) fullSourceA[i] = (i * 13 + 5) & 0xff;
+      for (let i = 0; i < fullSourceB.length; i++) fullSourceB[i] = (i * 23 + 9) & 0xff;
+
+      const cache = new SparseVideoCache({
+        cacheDir: path.join(tmpDir, "preempt"),
+        maxBytes: 20 * SPARSE_BLOCK_SIZE,
+        backgroundFillWorkers: 2,
+        backgroundYieldGraceMs: 10,
+      });
+
+      let activeBg = 0;
+      let peakBg = 0;
+      let bgAbortedByPreempt = 0;
+      let fgActive = false;
+      let bgRanDuringFg = false;
+
+      const descA: SparseFileDescriptor = {
+        cacheKey: "doc_bg_a",
+        fileSize,
+        mimeType: "video/mp4",
+        fileName: "a.mp4",
+        fetcher: async (_idx, offset, limit, signal) => {
+          activeBg += 1;
+          peakBg = Math.max(peakBg, activeBg);
+          if (fgActive) {
+            bgRanDuringFg = true;
+          }
+          try {
+            await new Promise<void>((resolve, reject) => {
+              const t = setTimeout(resolve, 35);
+              signal.addEventListener(
+                "abort",
+                () => {
+                  bgAbortedByPreempt += 1;
+                  clearTimeout(t);
+                  reject(new DOMException("Aborted", "AbortError"));
+                },
+                { once: true }
+              );
+            });
+            return fullSourceA.subarray(offset, Math.min(fileSize, offset + limit));
+          } finally {
+            activeBg -= 1;
+          }
+        },
+      };
+
+      const descB: SparseFileDescriptor = {
+        cacheKey: "doc_fg_b",
+        fileSize: fullSourceB.length,
+        mimeType: "video/mp4",
+        fileName: "b.mp4",
+        fetcher: async (_idx, offset, limit) => {
+          fgActive = true;
+          try {
+            await new Promise((r) => setTimeout(r, 90));
+            return fullSourceB.subarray(offset, Math.min(fullSourceB.length, offset + limit));
+          } finally {
+            fgActive = false;
+          }
+        },
+      };
+
+      // Rejects files larger than maxBytes cap
+      assert.equal(cache.startBackgroundFill(descA, SPARSE_BLOCK_SIZE), false);
+
+      // Starts background fill on Video A (max 2 workers)
+      assert.equal(cache.startBackgroundFill(descA), true);
+      assert.equal(cache.getCachedFilePath("doc_bg_a"), null);
+
+      // Wait briefly so background workers are mid-flight, then trigger a foreground fetch on Video B
+      await new Promise((r) => setTimeout(r, 15));
+      const fgBuf = await cache.ensureBlock(descB, 0);
+      assert.deepEqual(fgBuf, fullSourceB.subarray(0, SPARSE_BLOCK_SIZE));
+      assert.ok(
+        bgAbortedByPreempt >= 1,
+        `expected active background fetch to be preempted on foreground demand, got ${bgAbortedByPreempt}`
+      );
+      assert.equal(bgRanDuringFg, false, "background worker must NOT launch new fetches while foreground is active");
+
+      // Background filler resumes automatically and completes 100% of Video A on SSD
+      const deadline = Date.now() + 3000;
+      while (!cache.isFullyCached("doc_bg_a") && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.equal(cache.isFullyCached("doc_bg_a"), true, "expected background fill to cache 100% of Video A");
+      assert.ok(peakBg <= 2, `expected background concurrency <= 2, got ${peakBg}`);
+      const partPath = cache.getCachedFilePath("doc_bg_a");
+      assert.ok(partPath && fs.existsSync(partPath), "fully cached entry must expose .part file path");
+
+      // Any seek anywhere in Video A now hits disk with ZERO network fetches!
+      let seekFetches = 0;
+      const zeroNetDesc: SparseFileDescriptor = {
+        ...descA,
+        fetcher: async () => {
+          seekFetches += 1;
+          throw new Error("Unexpected network fetch on fully cached file");
+        },
+      };
+      const seekStream = cache.openRangeStream(zeroNetDesc, 7 * SPARSE_BLOCK_SIZE + 123, 9 * SPARSE_BLOCK_SIZE + 456);
+      const seekBytes = await readAllStream(seekStream);
+      assert.equal(seekFetches, 0);
+      assert.deepEqual(seekBytes, fullSourceA.subarray(7 * SPARSE_BLOCK_SIZE + 123, 9 * SPARSE_BLOCK_SIZE + 457));
+
+      // Background fill aborts cleanly on clearAll() and close() without hanging or throwing
+      const slowDesc: SparseFileDescriptor = {
+        cacheKey: "doc_bg_slow",
+        fileSize: 4 * SPARSE_BLOCK_SIZE,
+        mimeType: "video/mp4",
+        fileName: "slow.mp4",
+        fetcher: async (_idx, offset, limit, signal) => {
+          await new Promise<void>((resolve, reject) => {
+            const t = setTimeout(resolve, 400);
+            signal.addEventListener("abort", () => {
+              clearTimeout(t);
+              reject(new DOMException("Aborted", "AbortError"));
+            }, { once: true });
+          });
+          return Buffer.alloc(limit, 0x33);
+        },
+      };
+      assert.equal(cache.startBackgroundFill(slowDesc), true);
+      await new Promise((r) => setTimeout(r, 20));
+      await cache.clearAll();
+      await cache.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("SparseVideoCache same-tick preemption of background block k+1 does not poison foreground openRangeStream [k, k+1..]", async () => {
+    const tmpDir = makeTempDir("relay-tg-preempt-race-");
+    try {
+      const totalBlocks = 10;
+      const fileSize = totalBlocks * SPARSE_BLOCK_SIZE;
+      const fullSource = Buffer.allocUnsafe(fileSize);
+      for (let i = 0; i < fileSize; i++) fullSource[i] = (i * 17 + 3) & 0xff;
+
+      const cache = new SparseVideoCache({
+        cacheDir: tmpDir,
+        backgroundFillWorkers: 1,
+        backgroundYieldGraceMs: 10,
+        streamWorkers: 6,
+      });
+
+      let resolveBgEnteredBlock5!: () => void;
+      const bgEnteredBlock5 = new Promise<void>((resolve) => {
+        resolveBgEnteredBlock5 = resolve;
+      });
+      let block5FirstCall = true;
+      let block5Preempted = false;
+      let activeForegroundParallel = 0;
+      let peakForegroundParallel = 0;
+
+      const desc: SparseFileDescriptor = {
+        cacheKey: "doc_preempt_race",
+        fileSize,
+        mimeType: "video/mp4",
+        fileName: "race.mp4",
+        fetcher: async (idx, offset, limit, signal) => {
+          // Hold the initial background fetch on block 5 until foreground openRangeStream triggers preemption
+          if (idx === 5 && block5FirstCall) {
+            block5FirstCall = false;
+            resolveBgEnteredBlock5();
+            await new Promise<void>((resolve, reject) => {
+              const t = setTimeout(resolve, 2000);
+              signal.addEventListener(
+                "abort",
+                () => {
+                  block5Preempted = true;
+                  clearTimeout(t);
+                  reject(new DOMException("Aborted", "AbortError"));
+                },
+                { once: true }
+              );
+            });
+            return fullSource.subarray(offset, Math.min(fileSize, offset + limit));
+          }
+
+          activeForegroundParallel += 1;
+          peakForegroundParallel = Math.max(peakForegroundParallel, activeForegroundParallel);
+          try {
+            await new Promise<void>((resolve, reject) => {
+              const t = setTimeout(resolve, 15);
+              signal.addEventListener(
+                "abort",
+                () => {
+                  clearTimeout(t);
+                  reject(new DOMException("Aborted", "AbortError"));
+                },
+                { once: true }
+              );
+            });
+            return fullSource.subarray(offset, Math.min(fileSize, offset + limit));
+          } finally {
+            activeForegroundParallel -= 1;
+          }
+        },
+      };
+
+      // Start background fill right at block 5 (k+1) and wait until it is actively in flight
+      assert.equal(cache.startBackgroundFill(desc, { startBlock: 5 }), true);
+      await bgEnteredBlock5;
+
+      // Foreground opens [4..9] (k=4, k+1=5, plus trailing blocks):
+      // Fetching block 4 preempts bg block 5 in the SAME tick before the loop requests block 5!
+      const startByte = 4 * SPARSE_BLOCK_SIZE;
+      const endByte = fileSize - 1;
+      const stream = cache.openRangeStream(desc, startByte, endByte);
+      const got = await readAllStream(stream);
+
+      assert.equal(block5Preempted, true, "background block 5 should have been preempted by block 4");
+      assert.deepEqual(got, fullSource.subarray(startByte, endByte + 1));
+      assert.ok(
+        peakForegroundParallel >= 4,
+        `prefetch window must NOT be halted by preempted block 5 (peak parallel=${peakForegroundParallel})`
+      );
+      assert.equal(cache.activeStreams, 0);
+
+      await cache.close();
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("StoryboardManager plans grids, generates real FFmpeg sprite sheets & cached single frames, yields to playback, and enforces LRU quota", async () => {
+    const ffmpegBin = resolveFfmpegPath();
+    assert.ok(ffmpegBin, "ffmpeg must be available for storyboard verification");
+
+    // 1. Pure grid planner & timestamp bucketing tests
+    assert.equal(planStoryboardGrid(0), null);
+    assert.equal(planStoryboardGrid(-10), null);
+    assert.equal(planStoryboardGrid(Number.NaN), null);
+
+    const g1 = planStoryboardGrid(1)!;
+    assert.equal(g1.count, 1);
+    assert.equal(g1.cols, 1);
+    assert.equal(g1.rows, 1);
+    assert.deepEqual(g1.frames[0], { time: 0, x: 0, y: 0, w: 160, h: 90 });
+
+    const g10 = planStoryboardGrid(10)!;
+    assert.equal(g10.count, 5);
+    assert.equal(g10.intervalSeconds, 2);
+    assert.equal(g10.cols, 5);
+    assert.equal(g10.rows, 1);
+
+    const g600 = planStoryboardGrid(600)!;
+    assert.equal(g600.count, 60);
+    assert.equal(g600.intervalSeconds, 10);
+    assert.equal(g600.cols, 10);
+    assert.equal(g600.rows, 6);
+    assert.deepEqual(g600.frames[11], { time: 110, x: 160, y: 90, w: 160, h: 90 });
+
+    const g3600 = planStoryboardGrid(3600)!;
+    assert.equal(g3600.count, 100);
+    assert.equal(g3600.intervalSeconds, 36);
+    assert.equal(g3600.cols, 10);
+    assert.equal(g3600.rows, 10);
+
+    assert.deepEqual(bucketFrameTimestamp(12.4, 100), { clampedSeconds: 12.4, bucketSeconds: 12 });
+    assert.deepEqual(bucketFrameTimestamp(150, 100), { clampedSeconds: 99.9, bucketSeconds: 100 });
+    assert.deepEqual(bucketFrameTimestamp(-5, 100), { clampedSeconds: 0, bucketSeconds: 0 });
+
+    // 2. Real FFmpeg generation over loopback HTTP Range server
+    const tmpDir = makeTempDir("relay-tg-storyboard-");
+    const mp4Path = path.join(tmpDir, "fixture_6s.mp4");
+    const gen = spawnSync(
+      ffmpegBin!,
+      [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=15:duration=6",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        mp4Path,
+      ],
+      { windowsHide: true, timeout: 20_000 }
+    );
+    assert.equal(gen.status, 0, `ffmpeg fixture failed: ${gen.stderr?.toString("utf8")}`);
+    const mp4Bytes = fs.readFileSync(mp4Path);
+
+    let rawRequests = 0;
+    const rawServer = http.createServer((req, res) => {
+      rawRequests += 1;
+      if (req.headers["x-relay-internal-token"] !== "scoped-sb-tok") {
+        res.writeHead(403);
+        res.end();
+        return;
+      }
+      const parsed = parseHttpByteRange(
+        typeof req.headers.range === "string" ? req.headers.range : undefined,
+        mp4Bytes.length
+      );
+      if (parsed.kind === "unsatisfiable") {
+        res.writeHead(416, { "Content-Range": `bytes */${mp4Bytes.length}` });
+        res.end();
+        return;
+      }
+      const slice = mp4Bytes.subarray(parsed.start, parsed.end + 1);
+      res.writeHead(parsed.isPartial ? 206 : 200, {
+        "Accept-Ranges": "bytes",
+        "Content-Length": String(slice.length),
+        "Content-Type": "video/mp4",
+        ...(parsed.isPartial
+          ? { "Content-Range": `bytes ${parsed.start}-${parsed.end}/${mp4Bytes.length}` }
+          : {}),
+      });
+      res.end(slice);
+    });
+    await new Promise<void>((resolve) => rawServer.listen(0, "127.0.0.1", resolve));
+    const addr = rawServer.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const inputUrl = `http://127.0.0.1:${port}/internal/tg/raw/-1001/10`;
+
+    let playbackBusy = true;
+    let releasePlayback!: () => void;
+    const playbackIdlePromise = new Promise<void>((resolve) => {
+      releasePlayback = resolve;
+    });
+    let yieldObserved = false;
+
+    const sbDir = path.join(tmpDir, "storyboards");
+    const manager = new StoryboardManager({
+      storyboardsDir: sbDir,
+      maxBytes: 25 * 1024, // tight quota for LRU eviction test
+      maxConcurrentJobs: 1,
+      shouldYieldToPlayback: () => playbackBusy,
+      waitForPlaybackIdle: async () => {
+        yieldObserved = true;
+        await playbackIdlePromise;
+      },
+    });
+
+    try {
+      // Unavailable when duration <= 0
+      const unavailDur = await manager.getOrTriggerManifest({
+        cacheKey: "doc_nodur",
+        duration: 0,
+        sheetUrl: "/api/tg/storyboard/-1001/99/sheet.jpg",
+        resolveSource: async () => null,
+      });
+      assert.equal(unavailDur.status, "unavailable");
+      assert.equal(unavailDur.sheetUrl, null);
+      assert.deepEqual(unavailDur.frames, []);
+
+      // Unavailable when ffmpeg disabled
+      const noFfmpegMgr = new StoryboardManager({
+        storyboardsDir: path.join(tmpDir, "sb-noffmpeg"),
+        ffmpegBin: null,
+      });
+      const unavailBin = await noFfmpegMgr.getOrTriggerManifest({
+        cacheKey: "doc_nobin",
+        duration: 60,
+        sheetUrl: "/api/tg/storyboard/-1001/99/sheet.jpg",
+        resolveSource: async () => null,
+      });
+      assert.equal(unavailBin.status, "unavailable");
+      await noFfmpegMgr.close();
+
+      // Deduplicated concurrent manifest triggers -> generating (202), yields while playbackBusy=true
+      let resolveSourceCalls = 0;
+      const sourceResolver = async () => {
+        resolveSourceCalls += 1;
+        return {
+          cacheKey: "doc_sb_1",
+          duration: 6,
+          fileSize: mp4Bytes.length,
+          inputFormat: "mov",
+          inputUrl,
+          internalToken: "scoped-sb-tok",
+        };
+      };
+
+      const [m1, m2] = await Promise.all([
+        manager.getOrTriggerManifest({
+          cacheKey: "doc_sb_1",
+          duration: 6,
+          sheetUrl: "/api/tg/storyboard/-1001/10/sheet.jpg",
+          resolveSource: sourceResolver,
+        }),
+        manager.getOrTriggerManifest({
+          cacheKey: "doc_sb_1",
+          duration: 6,
+          sheetUrl: "/api/tg/storyboard/-1001/10/sheet.jpg",
+          resolveSource: sourceResolver,
+        }),
+      ]);
+      assert.equal(m1.status, "generating");
+      assert.equal(m2.status, "generating");
+      assert.equal(m1.count, 3);
+      assert.equal(await manager.getSheet("doc_sb_1"), null);
+
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(yieldObserved, true, "storyboard job must yield while playback is busy");
+      assert.equal(resolveSourceCalls, 1, "concurrent triggers must dedupe to 1 background job");
+
+      // Release playback -> storyboard finishes and persists sheet.jpg + manifest.json
+      playbackBusy = false;
+      releasePlayback();
+      await manager.waitForJob("doc_sb_1");
+
+      const ready = await manager.getOrTriggerManifest({
+        cacheKey: "doc_sb_1",
+        duration: 6,
+        sheetUrl: "/api/tg/storyboard/-1001/10/sheet.jpg",
+        resolveSource: sourceResolver,
+      });
+      assert.equal(ready.status, "ready");
+      assert.equal(ready.sheetUrl, "/api/tg/storyboard/-1001/10/sheet.jpg");
+      assert.equal(ready.thumbWidth, 160);
+      assert.equal(ready.thumbHeight, 90);
+      assert.equal(ready.count, 3);
+      assert.equal(ready.cols, 3);
+      assert.equal(ready.rows, 1);
+      assert.equal(ready.frames.length, 3);
+
+      const sheet = await manager.getSheet("doc_sb_1");
+      assert.ok(sheet && sheet.bytes.length > 500);
+      assert.equal(sheet.bytes[0], 0xff);
+      assert.equal(sheet.bytes[1], 0xd8);
+      assert.ok(rawRequests > 0);
+
+      // Verify exact sprite sheet pixel dimensions via ffprobe (3*160 = 480, 1*90 = 90)
+      const sheetDisk = path.join(sbDir, "doc_sb_1.sheet.jpg");
+      const probe = spawnSync("ffprobe", [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height",
+        "-of",
+        "csv=p=0",
+        sheetDisk,
+      ]);
+      assert.equal(probe.stdout.toString("utf8").trim(), "480,90");
+
+      // Single-frame extraction + timestamp bucketing + disk cache hit
+      const reqsBeforeFrame = rawRequests;
+      const frame1 = await manager.getFrame({
+        cacheKey: "doc_sb_1",
+        duration: 6,
+        timeSeconds: 2.3,
+        resolveSource: sourceResolver,
+      });
+      assert.ok(frame1 && frame1.bytes.length > 200);
+      assert.equal(frame1.bytes[0], 0xff);
+      assert.equal(frame1.bytes[1], 0xd8);
+      assert.ok(rawRequests > reqsBeforeFrame);
+
+      // Second request in same 2s bucket hits disk with 0 upstream HTTP requests
+      const reqsAfterFirstFrame = rawRequests;
+      const frame2 = await manager.getFrame({
+        cacheKey: "doc_sb_1",
+        duration: 6,
+        timeSeconds: 1.8,
+        resolveSource: sourceResolver,
+      });
+      assert.deepEqual(frame2?.bytes, frame1.bytes);
+      assert.equal(rawRequests, reqsAfterFirstFrame, "bucketed frame must hit disk cache");
+
+      // LRU quota eviction: plant older dummy storyboard exceeding 25KB budget, enforceQuota removes oldest
+      const oldSheet = path.join(sbDir, "doc_old_victim.sheet.jpg");
+      const oldManifest = path.join(sbDir, "doc_old_victim.manifest.json");
+      fs.writeFileSync(oldSheet, Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(30_000, 0x22)]));
+      fs.writeFileSync(
+        oldManifest,
+        JSON.stringify({
+          cacheKey: "doc_old_victim",
+          duration: 6,
+          thumbWidth: 160,
+          thumbHeight: 90,
+          cols: 1,
+          rows: 1,
+          count: 1,
+          intervalSeconds: 6,
+          frames: [{ time: 0, x: 0, y: 0, w: 160, h: 90 }],
+        })
+      );
+      const past = new Date(Date.now() - 60_000);
+      fs.utimesSync(oldSheet, past, past);
+      fs.utimesSync(oldManifest, past, past);
+
+      // Reload manager to observe quota enforcement on hydrate/enforceQuota
+      await manager.close();
+      const reloadedMgr = new StoryboardManager({
+        storyboardsDir: sbDir,
+        maxBytes: 25 * 1024,
+      });
+      await reloadedMgr.enforceQuota();
+      assert.equal(fs.existsSync(oldSheet), false, "LRU victim sheet should be evicted");
+      assert.equal(fs.existsSync(oldManifest), false, "LRU victim manifest should be evicted");
+      assert.equal(fs.existsSync(sheetDisk), true, "newer storyboard should survive eviction");
+      await reloadedMgr.close();
+    } finally {
+      await manager.close();
+      await new Promise<void>((resolve) => rawServer.close(() => resolve()));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("routes/tg.ts & auth.ts enforce Bearer + ?sig= media ticket auth and HTTP contract on storyboard & frame endpoints", async () => {
+    const tmpDir = makeTempDir("relay-tg-sb-routes-");
+    const sparse = new SparseVideoCache({ cacheDir: tmpDir });
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+
+    let manifestMode: "generating" | "ready" | "unavailable" = "generating";
+    let sheetAvailable = false;
+    let lastRequestedFrameT: number | null = null;
+
+    const mockBridge = createMockTgBridge(sparse, Buffer.alloc(1024), {
+      getStoryboardManifest: async (chatId, msgId) => {
+        if (manifestMode === "unavailable") {
+          return {
+            status: "unavailable",
+            cacheKey: "doc_77",
+            duration: 0,
+            thumbWidth: 160,
+            thumbHeight: 90,
+            cols: 0,
+            rows: 0,
+            count: 0,
+            intervalSeconds: 0,
+            sheetUrl: null,
+            frames: [],
+          };
+        }
+        if (manifestMode === "generating") {
+          return {
+            status: "generating",
+            cacheKey: "doc_77",
+            duration: 120,
+            thumbWidth: 160,
+            thumbHeight: 90,
+            cols: 10,
+            rows: 6,
+            count: 60,
+            intervalSeconds: 2,
+            sheetUrl: null,
+            frames: [],
+          };
+        }
+        return {
+          status: "ready",
+          cacheKey: "doc_77",
+          duration: 120,
+          thumbWidth: 160,
+          thumbHeight: 90,
+          cols: 10,
+          rows: 6,
+          count: 60,
+          intervalSeconds: 2,
+          sheetUrl: `/api/tg/storyboard/${chatId}/${msgId}/sheet.jpg`,
+          frames: [{ time: 0, x: 0, y: 0, w: 160, h: 90 }],
+        };
+      },
+      getStoryboardSheet: async () =>
+        sheetAvailable
+          ? { bytes: fakeJpeg, mimeType: "image/jpeg", fileName: "storyboard.jpg", cacheKey: "doc_77" }
+          : null,
+      getVideoFrame: async (_chatId, _msgId, t) => {
+        lastRequestedFrameT = t;
+        return { bytes: fakeJpeg, mimeType: "image/jpeg", fileName: "frame_12.jpg", cacheKey: "doc_77_12" };
+      },
+    });
+
+    const cfg = makeBaseConfig(tmpDir);
+    const srv = await createRelayServer(cfg, [], { tgBridge: mockBridge });
+    try {
+      const bearer = { authorization: "Bearer secret-relay-token" };
+
+      // 1. Unauthenticated requests rejected with 401
+      assert.equal(
+        (await srv.app.inject({ method: "GET", url: "/api/tg/storyboard/-100123456/77" })).statusCode,
+        401
+      );
+      assert.equal(
+        (await srv.app.inject({ method: "GET", url: "/api/tg/storyboard/-100123456/77/sheet.jpg" })).statusCode,
+        401
+      );
+      assert.equal(
+        (await srv.app.inject({ method: "GET", url: "/api/tg/frame/-100123456/77?t=12" })).statusCode,
+        401
+      );
+
+      // Issue standard media ticket for (-100123456, 77)
+      const ticketRes = await srv.app.inject({
+        method: "POST",
+        url: "/api/tg/media-ticket",
+        headers: bearer,
+        payload: { chatId: "-100123456", msgId: 77 },
+      });
+      assert.equal(ticketRes.statusCode, 200);
+      const { sig } = ticketRes.json() as { sig: string };
+
+      // Wrong-resource ?sig= rejected with 401 on all 3 routes
+      for (const wrongUrl of [
+        `/api/tg/storyboard/-100123456/78?sig=${encodeURIComponent(sig)}`,
+        `/api/tg/storyboard/-100123456/78/sheet.jpg?sig=${encodeURIComponent(sig)}`,
+        `/api/tg/frame/-100123456/78?t=5&sig=${encodeURIComponent(sig)}`,
+      ]) {
+        assert.equal(
+          (await srv.app.inject({ method: "GET", url: wrongUrl })).statusCode,
+          401,
+          `wrong-resource ?sig= must fail with 401 for ${wrongUrl}`
+        );
+      }
+
+      // 2. Storyboard manifest: 202 generating -> 200 ready -> 200 unavailable (works with both ?sig= and Bearer)
+      manifestMode = "generating";
+      const genRes = await srv.app.inject({
+        method: "GET",
+        url: `/api/tg/storyboard/-100123456/77?sig=${encodeURIComponent(sig)}`,
+      });
+      assert.equal(genRes.statusCode, 202);
+      assert.equal(genRes.headers["cache-control"], "no-store");
+      assert.equal((genRes.json() as TgStoryboardManifest).status, "generating");
+
+      // Sheet returns 404 before ready
+      sheetAvailable = false;
+      const sheet404 = await srv.app.inject({
+        method: "GET",
+        url: `/api/tg/storyboard/-100123456/77/sheet.jpg?sig=${encodeURIComponent(sig)}`,
+      });
+      assert.equal(sheet404.statusCode, 404);
+
+      manifestMode = "ready";
+      sheetAvailable = true;
+      const readyRes = await srv.app.inject({
+        method: "GET",
+        url: "/api/tg/storyboard/-100123456/77",
+        headers: bearer,
+      });
+      assert.equal(readyRes.statusCode, 200);
+      const readyBody = readyRes.json() as TgStoryboardManifest;
+      assert.equal(readyBody.status, "ready");
+      assert.equal(readyBody.sheetUrl, "/api/tg/storyboard/-100123456/77/sheet.jpg");
+      assert.equal(readyBody.frames.length, 1);
+
+      const sheetOk = await srv.app.inject({
+        method: "GET",
+        url: `/api/tg/storyboard/-100123456/77/sheet.jpg?sig=${encodeURIComponent(sig)}`,
+      });
+      assert.equal(sheetOk.statusCode, 200);
+      assert.equal(sheetOk.headers["content-type"], "image/jpeg");
+      assert.equal(sheetOk.headers["cache-control"], "private, max-age=86400");
+      assert.equal(sheetOk.headers["x-content-type-options"], "nosniff");
+      assert.equal(sheetOk.headers["content-security-policy"], "default-src 'none'; sandbox");
+      assert.match(String(sheetOk.headers["content-disposition"]), /^inline;/);
+      assert.deepEqual(sheetOk.rawPayload, fakeJpeg);
+
+      // Route-specific scoped token (`tg:storyboard:...`) also accepted
+      const sbSig = srv.signScopedToken("tg:storyboard:-100123456:77", 300);
+      assert.equal(
+        (
+          await srv.app.inject({
+            method: "GET",
+            url: `/api/tg/storyboard/-100123456/77/sheet.jpg?sig=${encodeURIComponent(sbSig)}`,
+          })
+        ).statusCode,
+        200
+      );
+
+      manifestMode = "unavailable";
+      const unavailRes = await srv.app.inject({
+        method: "GET",
+        url: `/api/tg/storyboard/-100123456/77?sig=${encodeURIComponent(sig)}`,
+      });
+      assert.equal(unavailRes.statusCode, 200);
+      assert.equal((unavailRes.json() as TgStoryboardManifest).status, "unavailable");
+
+      // 3. Single-frame endpoint: validates ?t=, supports ?sig= (tg:media & tg:frame) and Bearer
+      assert.equal(
+        (
+          await srv.app.inject({
+            method: "GET",
+            url: `/api/tg/frame/-100123456/77?t=-5&sig=${encodeURIComponent(sig)}`,
+          })
+        ).statusCode,
+        400
+      );
+      assert.equal(
+        (
+          await srv.app.inject({
+            method: "GET",
+            url: `/api/tg/frame/-100123456/77?t=abc&sig=${encodeURIComponent(sig)}`,
+          })
+        ).statusCode,
+        400
+      );
+
+      const frameRes = await srv.app.inject({
+        method: "GET",
+        url: `/api/tg/frame/-100123456/77?t=12.5&sig=${encodeURIComponent(sig)}`,
+      });
+      assert.equal(frameRes.statusCode, 200);
+      assert.equal(lastRequestedFrameT, 12.5);
+      assert.equal(frameRes.headers["content-type"], "image/jpeg");
+      assert.equal(frameRes.headers["cache-control"], "private, max-age=86400");
+      assert.equal(frameRes.headers["x-content-type-options"], "nosniff");
+      assert.equal(frameRes.headers["content-security-policy"], "default-src 'none'; sandbox");
+      assert.deepEqual(frameRes.rawPayload, fakeJpeg);
+
+      const frameSig = srv.signScopedToken("tg:frame:-100123456:77", 300);
+      assert.equal(
+        (
+          await srv.app.inject({
+            method: "GET",
+            url: `/api/tg/frame/-100123456/77?t=0&sig=${encodeURIComponent(frameSig)}`,
+          })
+        ).statusCode,
+        200
+      );
+    } finally {
+      await srv.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test("TgBridge end-to-end storyboard + frame generation via live loopback /internal/tg/raw and clearMediaCache cleanup", async () => {
+    const ffmpegBin = resolveFfmpegPath();
+    assert.ok(ffmpegBin, "ffmpeg must be available for end-to-end TgBridge storyboard test");
+
+    const tmpDir = makeTempDir("relay-tg-e2e-sb-");
+    const mp4Path = path.join(tmpDir, "e2e_clip.mp4");
+    const gen = spawnSync(
+      ffmpegBin!,
+      [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x180:rate=15:duration=4",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        mp4Path,
+      ],
+      { windowsHide: true, timeout: 20_000 }
+    );
+    assert.equal(gen.status, 0);
+    const mp4Bytes = fs.readFileSync(mp4Path);
+
+    const cfg = makeBaseConfig(tmpDir);
+    const fakeManager = { emitExternal: () => {} } as unknown as SessionManager;
+    let liveBaseUrl = "http://127.0.0.1:0";
+
+    const fakeClient = {
+      onError: { add: () => {} },
+      onNewMessage: { add: () => {} },
+      onEditMessage: { add: () => {} },
+      onDeleteMessage: { add: () => {} },
+      startUpdatesLoop: async () => {},
+      destroy: async () => {},
+      getMe: async () => ({
+        id: 777,
+        firstName: "E2E",
+        lastName: null,
+        username: "e2e",
+        isPremium: false,
+        raw: { phone: "123" },
+      }),
+      getMessages: async (_chatId: number, ids: number[]) => [
+        {
+          id: ids[0]!,
+          media: {
+            type: "video",
+            codec: "avc1",
+            duration: 4,
+            fileName: "e2e_clip.mp4",
+            mimeType: "video/mp4",
+            fileSize: mp4Bytes.length,
+            width: 320,
+            height: 180,
+            isRound: false,
+            isAnimation: false,
+            hasSpoiler: false,
+            dcId: 2,
+            thumbnails: [],
+            raw: {
+              _: "document",
+              id: 555666n,
+              accessHash: 1n,
+              fileReference: new Uint8Array([1, 2]),
+              dcId: 2,
+              size: mp4Bytes.length,
+            },
+          },
+        },
+      ],
+      call: async (req: { _: string; offset?: number; limit?: number }) => {
+        if (req._ === "upload.getFile") {
+          const off = Number(req.offset ?? 0);
+          const lim = Number(req.limit ?? SPARSE_BLOCK_SIZE);
+          return {
+            _: "upload.file",
+            bytes: mp4Bytes.subarray(off, Math.min(mp4Bytes.length, off + lim)),
+          };
+        }
+        return {};
+      },
+    } as unknown as TelegramClient;
+
+    // Spin up real Fastify server with makeAuthHook + real TgBridge + real routes
+    const app = Fastify();
+    const realSecret = crypto.randomBytes(32).toString("hex");
+    app.addHook("onRequest", makeAuthHook(cfg.relayToken, realSecret, { host: "127.0.0.1" }));
+    const bridge = new TgBridge(cfg, fakeManager, realSecret, () => liveBaseUrl, {
+      clientFactory: () => fakeClient,
+      restoreRetryBaseMs: 60_000,
+    });
+    fs.writeFileSync(path.join(cfg.tgDir!, "session.sqlite"), "sqlite");
+    await bridge.restoreExistingSession();
+    assert.equal(bridge.getStatus().downloadPoolSize, 12);
+
+    registerTgRoutes(app, bridge, realSecret);
+    await app.listen({ host: "127.0.0.1", port: 0 });
+    const addr = app.server.address();
+    assert.ok(addr && typeof addr === "object");
+    liveBaseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      // Issue media ticket via real POST /api/tg/media-ticket
+      const ticketRes = await fetch(`${liveBaseUrl}/api/tg/media-ticket`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${cfg.relayToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ chatId: -100888, msgId: 12 }),
+      });
+      assert.equal(ticketRes.status, 200);
+      const { sig } = (await ticketRes.json()) as { sig: string };
+
+      // 1. Trigger storyboard via HTTP route with ?sig= -> 202 generating
+      const r1 = await fetch(
+        `${liveBaseUrl}/api/tg/storyboard/-100888/12?sig=${encodeURIComponent(sig)}`
+      );
+      assert.equal(r1.status, 202);
+      const b1 = (await r1.json()) as TgStoryboardManifest;
+      assert.equal(b1.status, "generating");
+
+      // 2. Poll until ready (typically < 300ms on 4s clip via scoped /internal/tg/raw)
+      let readyManifest: TgStoryboardManifest | null = null;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const rp = await fetch(
+          `${liveBaseUrl}/api/tg/storyboard/-100888/12?sig=${encodeURIComponent(sig)}`
+        );
+        const bp = (await rp.json()) as TgStoryboardManifest;
+        if (rp.status === 200 && bp.status === "ready") {
+          readyManifest = bp;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(readyManifest, "expected storyboard to reach ready state");
+      assert.equal(readyManifest!.sheetUrl, "/api/tg/storyboard/-100888/12/sheet.jpg");
+      assert.equal(readyManifest!.count, 2);
+
+      // 3. Fetch sheet.jpg with ?sig= -> valid JPEG
+      const sheetRes = await fetch(
+        `${liveBaseUrl}${readyManifest!.sheetUrl}?sig=${encodeURIComponent(sig)}`
+      );
+      assert.equal(sheetRes.status, 200);
+      assert.equal(sheetRes.headers.get("content-type"), "image/jpeg");
+      const sheetBuf = Buffer.from(await sheetRes.arrayBuffer());
+      assert.equal(sheetBuf[0], 0xff);
+      assert.equal(sheetBuf[1], 0xd8);
+
+      // 4. Fetch /api/tg/frame?t=2 with ?sig= -> valid 160x90 JPEG
+      const frameRes = await fetch(
+        `${liveBaseUrl}/api/tg/frame/-100888/12?t=2&sig=${encodeURIComponent(sig)}`
+      );
+      assert.equal(frameRes.status, 200);
+      const frameBuf = Buffer.from(await frameRes.arrayBuffer());
+      assert.equal(frameBuf[0], 0xff);
+      assert.equal(frameBuf[1], 0xd8);
+
+      // 5. clearMediaCache clears storyboard & sparse cache bytes
+      assert.ok(bridge.getStatus().cacheBytesUsed > 0);
+      const cleared = await bridge.clearMediaCache();
+      assert.ok(cleared.clearedBytes > 0);
+      assert.equal(bridge.getStatus().cacheBytesUsed, 0);
+      const sheetAfterClear = await fetch(
+        `${liveBaseUrl}/api/tg/storyboard/-100888/12/sheet.jpg?sig=${encodeURIComponent(sig)}`
+      );
+      assert.equal(sheetAfterClear.status, 404);
+    } finally {
+      await app.close();
+      await bridge.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });

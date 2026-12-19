@@ -330,6 +330,24 @@ function resolveExternalMediaScopes(pathname: string): string[] {
     const mid = tryDecodeSegment(m[2]);
     return cid && mid ? [`tg:remux:${cid}:${mid}`, `tg:media:${cid}:${mid}`] : [];
   }
+  m = /^\/api\/tg\/storyboard\/([^/]+)\/([^/]+)$/.exec(pathname);
+  if (m) {
+    const cid = tryDecodeSegment(m[1]);
+    const mid = tryDecodeSegment(m[2]);
+    return cid && mid ? [`tg:storyboard:${cid}:${mid}`, `tg:media:${cid}:${mid}`] : [];
+  }
+  m = /^\/api\/tg\/storyboard\/([^/]+)\/([^/]+)\/sheet\.jpg$/.exec(pathname);
+  if (m) {
+    const cid = tryDecodeSegment(m[1]);
+    const mid = tryDecodeSegment(m[2]);
+    return cid && mid ? [`tg:storyboard:${cid}:${mid}`, `tg:media:${cid}:${mid}`] : [];
+  }
+  m = /^\/api\/tg\/frame\/([^/]+)\/([^/]+)$/.exec(pathname);
+  if (m) {
+    const cid = tryDecodeSegment(m[1]);
+    const mid = tryDecodeSegment(m[2]);
+    return cid && mid ? [`tg:frame:${cid}:${mid}`, `tg:media:${cid}:${mid}`] : [];
+  }
   m = /^\/api\/tg\/avatar\/([^/]+)$/.exec(pathname);
   if (m) {
     const peerId = tryDecodeSegment(m[1]);

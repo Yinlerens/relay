@@ -32,6 +32,8 @@ struct ParkWorkDetailView: View {
     @State private var showVoiceBrowser = false
     @State private var webSheetRequest: ParkWebSheetRequest?
     @State private var showCommentsSheet = false
+    @State private var preResolvedVideo: ParkPreResolvedVideoStreams?
+    @State private var prewarmTask: Task<Void, Never>?
 
     // Game resources state
     @State private var gameResources: [ParkGameResource] = []
@@ -148,10 +150,14 @@ struct ParkWorkDetailView: View {
             )
         }
         .fullScreenCover(item: $videoLaunch) { ctx in
+            let cached = (preResolvedVideo?.episodeId == ctx.episodeId && preResolvedVideo?.isFresh() == true)
+                ? preResolvedVideo
+                : nil
             ParkVideoPlayerView(
                 workItem: detail?.item ?? initialItem,
                 episodeId: ctx.episodeId,
-                episodeTitle: ctx.title
+                episodeTitle: ctx.title,
+                preResolvedStreams: cached
             )
         }
         .sheet(isPresented: $showVoiceBrowser) {
@@ -169,6 +175,12 @@ struct ParkWorkDetailView: View {
         }
         .task(id: initialItem.id) {
             await fetchDetail()
+        }
+        .onDisappear {
+            if videoLaunch == nil {
+                prewarmTask?.cancel()
+                prewarmTask = nil
+            }
         }
     }
 
@@ -444,7 +456,7 @@ struct ParkWorkDetailView: View {
             if mf?.capabilities.voiceDirectory == true {
                 showVoiceBrowser = true
             } else {
-                videoLaunch = ParkVideoLaunchContext(episodeId: targetChapter.id, title: detail.item.title)
+                launchVideo(episodeId: targetChapter.id, title: detail.item.title, sourceKey: detail.item.sourceKey)
             }
             return
         }
@@ -453,7 +465,7 @@ struct ParkWorkDetailView: View {
         case "novel":
             novelLaunch = ParkChapterLaunchContext(chapter: targetChapter, allChapters: detail.effectiveChapters)
         case "video":
-            videoLaunch = ParkVideoLaunchContext(episodeId: targetChapter.id, title: targetChapter.title)
+            launchVideo(episodeId: targetChapter.id, title: targetChapter.title, sourceKey: detail.item.sourceKey)
         case "game":
             let mf = ParkJSRuntime.shared.cachedManifest(for: detail.item.sourceKey)
             if mf?.capabilities.onlineGame == true {
@@ -473,7 +485,7 @@ struct ParkWorkDetailView: View {
         case "article":
             if let firstVid = detail.blocks.first(where: { $0.type == "video" && $0.videoId != nil }),
                let vid = firstVid.videoId {
-                videoLaunch = ParkVideoLaunchContext(episodeId: vid, title: detail.item.title)
+                launchVideo(episodeId: vid, title: detail.item.title, sourceKey: detail.item.sourceKey)
             }
         default:
             comicLaunch = ParkChapterLaunchContext(chapter: targetChapter, allChapters: detail.effectiveChapters)
@@ -515,7 +527,7 @@ struct ParkWorkDetailView: View {
                 case "video":
                     if let vid = block.videoId {
                         Button {
-                            videoLaunch = ParkVideoLaunchContext(episodeId: vid, title: detail.item.title)
+                            launchVideo(episodeId: vid, title: detail.item.title, sourceKey: detail.item.sourceKey)
                         } label: {
                             HStack(spacing: 12) {
                                 Image(systemName: "play.circle.fill")
@@ -973,11 +985,79 @@ struct ParkWorkDetailView: View {
         .cardSurface(radius: 16)
     }
 
+    private func launchVideo(episodeId: String, title: String, sourceKey: String) {
+        if let pre = preResolvedVideo, pre.episodeId == episodeId, pre.isFresh() {
+            // Keep any in-flight direct-stream head prewarm alive for AetherEngine to adopt,
+            // or trigger a lightweight non-blocking prewarm right as the player opens.
+            if prewarmTask == nil,
+               let preferred = pre.streams.first(where: { $0.preferred }) ?? pre.streams.first {
+                prewarmTask = Task { @MainActor in
+                    await ParkVideoStreamHeaders.prewarmDirectStreamIfEligible(preferred, sourceKey: sourceKey)
+                }
+            }
+        } else {
+            prewarmTask?.cancel()
+            prewarmTask = nil
+        }
+        videoLaunch = ParkVideoLaunchContext(episodeId: episodeId, title: title)
+    }
+
+    private func scheduleVideoPrewarmIfEligible(for detail: ParkWorkDetail, manifest: ParkSourceManifest?) {
+        guard detail.item.mediaKind == "video",
+              detail.voiceRoot == nil,
+              manifest?.capabilities.videos == true,
+              videoLaunch == nil else {
+            return
+        }
+
+        let saved = parkStore.savedRecord(for: detail.item)
+        let chapters = detail.effectiveChapters
+        let targetChapter: ParkChapter = {
+            if let lastId = saved?.lastChapterId, let hit = chapters.first(where: { $0.id == lastId }) {
+                return hit
+            }
+            return chapters.first ?? ParkChapter(id: detail.singleChapterId, title: "正篇")
+        }()
+
+        let sourceKey = detail.item.sourceKey
+        let workId = detail.item.workId
+        let episodeId = targetChapter.id
+
+        prewarmTask?.cancel()
+        prewarmTask = Task(priority: .utility) { @MainActor in
+            guard !Task.isCancelled, videoLaunch == nil else { return }
+            guard let (streams, webTarget) = try? await parkStore.loadVideoStreams(
+                sourceKey: sourceKey,
+                workId: workId,
+                episodeId: episodeId
+            ) else {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            preResolvedVideo = ParkPreResolvedVideoStreams(
+                episodeId: episodeId,
+                streams: streams,
+                webTarget: webTarget,
+                resolvedAt: Date()
+            )
+            guard let preferred = streams.first(where: { $0.preferred }) ?? streams.first else {
+                return
+            }
+            await ParkVideoStreamHeaders.prewarmDirectStreamIfEligible(
+                preferred,
+                sourceKey: sourceKey
+            )
+        }
+    }
+
     // MARK: - Async Loaders
 
     private func fetchDetail() async {
         isLoading = true
         loadError = nil
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        preResolvedVideo = nil
         do {
             // Shortvideo sites (`tikporn`, `redgifs`, etc.) sometimes don't implement `detail`
             let entry = parkStore.entry(for: initialItem.sourceKey)
@@ -993,6 +1073,7 @@ struct ParkWorkDetailView: View {
                 )
                 detail = synthetic
                 isLoading = false
+                scheduleVideoPrewarmIfEligible(for: synthetic, manifest: mf)
                 return
             }
 
@@ -1001,6 +1082,8 @@ struct ParkWorkDetailView: View {
             isLoading = false
             if loaded.item.mediaKind == "game" && mf?.capabilities.gameResources == true {
                 await fetchGameResources(for: loaded)
+            } else {
+                scheduleVideoPrewarmIfEligible(for: loaded, manifest: mf)
             }
         } catch let pErr as ParkPluginError {
             loadError = pErr

@@ -312,9 +312,48 @@ struct RelayThroughputEstimator: Sendable {
         }
         return smoothedBytesPerSecond
     }
+
+    /// Records a direct instantaneous throughput sample (`bytes/sec`, e.g. from `AetherEngine`
+    /// live telemetry). Applies EMA smoothing to suppress jitter and decays/zeros cleanly on stalls.
+    @discardableResult
+    mutating func recordInstantRate(
+        _ bytesPerSecond: Double,
+        at timestamp: TimeInterval
+    ) -> Double {
+        let safeRate = (bytesPerSecond.isFinite && bytesPerSecond > 0) ? bytesPerSecond : 0
+        if firstSampleTimestamp == nil {
+            firstSampleTimestamp = timestamp
+        }
+        lastSampleTimestamp = timestamp
+
+        if safeRate > 0 {
+            if hasMeasuredTransfer && smoothedBytesPerSecond > 0 {
+                smoothedBytesPerSecond = smoothingAlpha * safeRate + (1.0 - smoothingAlpha) * smoothedBytesPerSecond
+            } else {
+                smoothedBytesPerSecond = safeRate
+            }
+            hasMeasuredTransfer = true
+            lastTransferTimestamp = timestamp
+            return smoothedBytesPerSecond
+        }
+
+        let referenceTime = lastTransferTimestamp ?? firstSampleTimestamp ?? timestamp
+        if (timestamp - referenceTime) >= stallTimeout {
+            smoothedBytesPerSecond = 0
+            return 0
+        }
+
+        if smoothedBytesPerSecond > 0 {
+            let decayed = smoothedBytesPerSecond * 0.55
+            smoothedBytesPerSecond = decayed >= 1 ? decayed : 0
+        }
+        return smoothedBytesPerSecond
+    }
 }
 
-/// Reusable `@MainActor` tracker that periodically samples `AVPlayerItem.accessLog()` while loading/buffering.
+/// Reusable `@MainActor` live throughput tracker supporting BOTH `AVPlayerItem.accessLog()`
+/// sampling and direct external throughput feeds (e.g. `AetherEngine` live telemetry or
+/// local HLS cache proxy download meters).
 @MainActor
 @Observable
 final class RelayAVPlayerSpeedTracker {
@@ -323,9 +362,19 @@ final class RelayAVPlayerSpeedTracker {
     private(set) var isTracking: Bool = false
 
     @ObservationIgnored private weak var player: AVPlayer?
+    @ObservationIgnored private var externalThroughputProvider: (@MainActor () -> Double?)? = nil
     @ObservationIgnored private var estimator = RelayThroughputEstimator()
+    @ObservationIgnored private var externalEstimator = RelayThroughputEstimator()
+    @ObservationIgnored private var lastExternalSampleTimestamp: TimeInterval? = nil
+    @ObservationIgnored private let nowProvider: @Sendable () -> TimeInterval
     @ObservationIgnored private let sampleTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     @ObservationIgnored private var active = false
+
+    init(
+        nowProvider: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.nowProvider = nowProvider
+    }
 
     deinit {
         let task = sampleTaskLock.withLock { current -> Task<Void, Never>? in
@@ -343,8 +392,54 @@ final class RelayAVPlayerSpeedTracker {
         }
     }
 
+    /// Attaches an external pull throughput provider returning live `bytes/sec` (e.g. from
+    /// `AetherEngine` telemetry). Returning `nil` falls back to `AVPlayerItem.accessLog()`.
+    func attachExternalThroughputProvider(_ provider: (@MainActor () -> Double?)?) {
+        self.externalThroughputProvider = provider
+        if provider == nil {
+            externalEstimator.reset()
+            lastExternalSampleTimestamp = nil
+        }
+        if active {
+            sampleOnce()
+        }
+    }
+
+    /// Directly ingests a live instantaneous throughput sample (`bytes/sec`) from an external
+    /// engine (such as `AetherEngine` live telemetry), updating `bytesPerSecond` and
+    /// `formattedSpeed` immediately with EMA smoothing.
+    func ingestExternalThroughput(
+        bytesPerSecond rawBytesPerSecond: Double,
+        at timestamp: TimeInterval? = nil
+    ) {
+        let now = timestamp ?? nowProvider()
+        lastExternalSampleTimestamp = now
+        let bps = externalEstimator.recordInstantRate(rawBytesPerSecond, at: now)
+        bytesPerSecond = bps
+        formattedSpeed = RelayNetworkSpeedFormatter.formatOptional(bytesPerSecond: bps)
+    }
+
+    /// Directly ingests a cumulative byte counter from an external streaming engine or cache proxy.
+    func ingestExternalTotalBytes(
+        _ totalBytes: Int64,
+        at timestamp: TimeInterval? = nil,
+        observedBitrateFallback: Double? = nil
+    ) {
+        let now = timestamp ?? nowProvider()
+        lastExternalSampleTimestamp = now
+        let bps = externalEstimator.record(
+            totalBytes: totalBytes,
+            at: now,
+            observedBitrateFallback: observedBitrateFallback
+        )
+        bytesPerSecond = bps
+        formattedSpeed = RelayNetworkSpeedFormatter.formatOptional(bytesPerSecond: bps)
+    }
+
     func reset() {
         estimator.reset()
+        externalEstimator.reset()
+        lastExternalSampleTimestamp = nil
         bytesPerSecond = 0
         formattedSpeed = nil
     }
@@ -359,6 +454,8 @@ final class RelayAVPlayerSpeedTracker {
         } else {
             cancelSamplingLoop()
             estimator.reset()
+            externalEstimator.reset()
+            lastExternalSampleTimestamp = nil
             bytesPerSecond = 0
             formattedSpeed = nil
         }
@@ -369,7 +466,10 @@ final class RelayAVPlayerSpeedTracker {
         isTracking = false
         cancelSamplingLoop()
         player = nil
+        externalThroughputProvider = nil
         estimator.reset()
+        externalEstimator.reset()
+        lastExternalSampleTimestamp = nil
         bytesPerSecond = 0
         formattedSpeed = nil
     }
@@ -398,6 +498,34 @@ final class RelayAVPlayerSpeedTracker {
     }
 
     private func sampleOnce() {
+        let now = nowProvider()
+
+        // 1. Pull external throughput provider (e.g. AetherEngine live telemetry)
+        if let provider = externalThroughputProvider, let externalBps = provider() {
+            if (externalBps.isFinite && externalBps > 0) || player?.currentItem == nil {
+                lastExternalSampleTimestamp = now
+                let bps = externalEstimator.recordInstantRate(externalBps, at: now)
+                bytesPerSecond = bps
+                formattedSpeed = RelayNetworkSpeedFormatter.formatOptional(bytesPerSecond: bps)
+                return
+            }
+        }
+
+        // 2. Preserve recently pushed external telemetry; zero it cleanly after stallTimeout if idle
+        if let lastExternal = lastExternalSampleTimestamp {
+            let idleDuration = now - lastExternal
+            if idleDuration < externalEstimator.stallTimeout {
+                return
+            }
+            if player?.currentItem == nil {
+                let bps = externalEstimator.recordInstantRate(0, at: now)
+                bytesPerSecond = bps
+                formattedSpeed = RelayNetworkSpeedFormatter.formatOptional(bytesPerSecond: bps)
+                return
+            }
+        }
+
+        // 3. Fallback to AVPlayerItem.accessLog() sampling
         guard let item = player?.currentItem else {
             bytesPerSecond = 0
             formattedSpeed = nil
@@ -407,7 +535,6 @@ final class RelayAVPlayerSpeedTracker {
             (bytesTransferred: $0.numberOfBytesTransferred, observedBitrate: $0.observedBitrate)
         }
         let snapshot = RelayAccessLogSnapshot.aggregate(events: rawEvents)
-        let now = ProcessInfo.processInfo.systemUptime
         let bps = estimator.record(
             totalBytes: snapshot.totalBytesTransferred,
             at: now,
@@ -417,6 +544,10 @@ final class RelayAVPlayerSpeedTracker {
         formattedSpeed = RelayNetworkSpeedFormatter.formatOptional(bytesPerSecond: bps)
     }
 }
+
+/// Unified alias for `RelayAVPlayerSpeedTracker`, reflecting support for both `AetherEngine`
+/// live telemetry feeds and `AVPlayerItemAccessLog` sampling.
+typealias RelayLiveSpeedTracker = RelayAVPlayerSpeedTracker
 
 // MARK: - Video Player Gesture State Machine & Native UIKit Overlay
 

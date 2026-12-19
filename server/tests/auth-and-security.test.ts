@@ -160,10 +160,18 @@ describe("Auth, Config, Uploads, Bark SSRF, WS Heartbeat & Graceful Shutdown", (
 
       // Allow RELAY_ALLOW_UNAUTHENTICATED=1 on loopback HOST and verify no personal makima.sbs default
       process.env.HOST = "127.0.0.1";
+      delete process.env.TG_DOWNLOAD_POOL_SIZE;
+      delete process.env.TG_STORYBOARD_CACHE_MAX_GB;
+      delete process.env.TG_BACKGROUND_FILL_MAX_GB;
+      delete process.env.TG_BACKGROUND_FILL_ENABLED;
       const cfg = loadConfig();
       assert.equal(cfg.allowUnauthenticated, true);
       assert.equal(cfg.acpPermissionPolicy, "auto_always");
       assert.equal(cfg.stPublicUrl.includes("makima.sbs"), false);
+      assert.equal(cfg.tgDownloadPoolSize, 12);
+      assert.equal(cfg.tgStoryboardCacheMaxBytes, 2 * 1024 * 1024 * 1024);
+      assert.equal(cfg.tgBackgroundFillMaxBytes, 2 * 1024 * 1024 * 1024);
+      assert.equal(cfg.tgBackgroundFillEnabled, true);
 
       // ACP permission policy remains configurable via RELAY_ACP_PERMISSION_POLICY
       process.env.RELAY_ACP_PERMISSION_POLICY = "auto_once";

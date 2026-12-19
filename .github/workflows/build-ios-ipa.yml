@@ -17,7 +17,7 @@ permissions:
 jobs:
   build:
     name: Test & Archive Relay (unsigned)
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 45
     concurrency:
       group: build-ios-ipa-${{ github.ref }}
@@ -45,16 +45,74 @@ jobs:
           echo "ipa_filename=${IPA_FILENAME}" >> "$GITHUB_OUTPUT"
           echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
-      - name: Select newest Xcode (prefer Xcode 26 for Liquid Glass)
+      - name: Select newest Xcode (prefer Xcode 27 / Swift 6.4)
         run: |
           set -euo pipefail
-          NEWEST=$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -E 'Xcode_[0-9]+(\.[0-9]+)*\.app$' | sort -V | tail -n 1 || true)
-          if [ -n "${NEWEST}" ]; then
-            echo "Selecting ${NEWEST}"
-            sudo xcode-select -s "${NEWEST}/Contents/Developer"
+          SELECTED=$(python3 - <<'PY'
+          import glob, os, plistlib, re, sys
+
+          candidates = []
+          seen_realpaths = set()
+          for path in sorted(glob.glob("/Applications/Xcode_*.app") + ["/Applications/Xcode.app"]):
+              if not os.path.isdir(path):
+                  continue
+              real = os.path.realpath(path)
+              if real in seen_realpaths:
+                  continue
+              seen_realpaths.add(real)
+
+              version_str = ""
+              info_plist = os.path.join(real, "Contents", "Info.plist")
+              if os.path.isfile(info_plist):
+                  try:
+                      with open(info_plist, "rb") as f:
+                          info = plistlib.load(f)
+                      version_str = str(info.get("CFBundleShortVersionString", ""))
+                  except Exception:
+                      pass
+              if not version_str:
+                  m = re.search(r"Xcode_([0-9]+(?:\.[0-9]+)*)", os.path.basename(real))
+                  if m:
+                      version_str = m.group(1)
+
+              parts = [int(x) for x in re.findall(r"\d+", version_str)]
+              ver = tuple((parts + [0, 0, 0])[:3]) if parts else (0, 0, 0)
+              base_lower = os.path.basename(real).lower()
+              is_prerelease = any(tok in base_lower for tok in ("beta", "release_candidate", "_rc", "-rc"))
+              candidates.append((ver, not is_prerelease, real))
+
+          def pick(min_major: int, stable_only: bool):
+              pool = [c for c in candidates if c[0][0] >= min_major and (not stable_only or c[1])]
+              if not pool:
+                  return None
+              pool.sort(key=lambda c: (c[0], c[1]), reverse=True)
+              return pool[0]
+
+          chosen = (
+              pick(27, True)
+              or pick(27, False)
+              or pick(26, True)
+              or pick(26, False)
+              or pick(0, False)
+          )
+          if chosen:
+              print(f"Selected Xcode {'.'.join(map(str, chosen[0]))} ({'stable' if chosen[1] else 'prerelease'}): {chosen[2]}", file=sys.stderr)
+              print(chosen[2])
+          PY
+          )
+          if [ -n "${SELECTED}" ]; then
+            sudo xcode-select -s "${SELECTED}/Contents/Developer"
           fi
           xcodebuild -version
           swift --version
+
+      - name: Cache SwiftPM packages
+        uses: actions/cache@v4
+        with:
+          path: ios/build/SourcePackages
+          key: ${{ runner.os }}-spm-${{ hashFiles('ios/project.yml') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
 
       - name: Install XcodeGen
         run: |
@@ -71,6 +129,16 @@ jobs:
           xcodegen generate
           ls -la
 
+      - name: Resolve SwiftPM dependencies
+        run: |
+          set -euo pipefail
+          cd ios
+          mkdir -p build
+          xcodebuild -resolvePackageDependencies \
+            -project Relay.xcodeproj \
+            -scheme Relay \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages"
+
       - name: Run iOS Unit Tests
         run: |
           set -euo pipefail
@@ -78,21 +146,35 @@ jobs:
           mkdir -p build
           SIM_UDID=$(python3 - <<'PY'
           import json, re, subprocess, sys
+          sdk_ver = None
+          try:
+              raw_sdk = subprocess.check_output(
+                  ["xcrun", "--sdk", "iphonesimulator", "--show-sdk-version"],
+                  text=True,
+              ).strip()
+              sdk_nums = [int(x) for x in re.findall(r"(\d+)", raw_sdk)]
+              if sdk_nums:
+                  sdk_ver = tuple((sdk_nums + [0, 0, 0])[:3])
+          except Exception:
+              pass
+
           data = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "available", "-j"]))
           candidates = []
           for runtime, devs in data.get("devices", {}).items():
               if "iOS" not in runtime:
                   continue
               nums = [int(x) for x in re.findall(r"(\d+)", runtime)]
-              ver = tuple(nums[:3]) if nums else (0,)
+              ver = tuple((nums + [0, 0, 0])[:3]) if nums else (0, 0, 0)
               for d in devs:
                   if d.get("isAvailable") and "iPhone" in d.get("name", ""):
                       candidates.append((ver, "Pro" in d.get("name", ""), d["udid"], d["name"], runtime))
           if not candidates:
               raise SystemExit("No available iOS Simulator iPhone device found")
-          candidates.sort(reverse=True)
-          best = candidates[0]
-          print(f"Using simulator: {best[3]} ({best[4]}) -> {best[2]}", file=sys.stderr)
+          compatible = [c for c in candidates if sdk_ver is None or c[0] <= sdk_ver]
+          pool = compatible or candidates
+          pool.sort(reverse=True)
+          best = pool[0]
+          print(f"Using simulator: {best[3]} ({best[4]}) -> {best[2]} (SDK={sdk_ver})", file=sys.stderr)
           print(best[2])
           PY
           )
@@ -100,6 +182,8 @@ jobs:
             -project Relay.xcodeproj \
             -scheme Relay \
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
+            EXCLUDED_ARCHS=x86_64 \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
@@ -118,6 +202,7 @@ jobs:
             -configuration Release \
             -sdk iphoneos \
             -destination "generic/platform=iOS" \
+            -clonedSourcePackagesDirPath "$PWD/build/SourcePackages" \
             -archivePath "$PWD/build/Relay.xcarchive" \
             MARKETING_VERSION="${{ steps.meta.outputs.version }}" \
             CURRENT_PROJECT_VERSION="${{ steps.meta.outputs.build_number }}" \
@@ -140,6 +225,10 @@ jobs:
           SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${APP_PATH}/Info.plist")
           BUILD_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${APP_PATH}/Info.plist")
           echo "Packaged Relay.app version=${SHORT_VER} (${BUILD_VER})"
+          if [ -d "${APP_PATH}/Frameworks" ]; then
+            echo "Embedded frameworks:"
+            ls -la "${APP_PATH}/Frameworks"
+          fi
           rm -rf build/Payload
           mkdir -p build/Payload
           cp -R "${APP_PATH}" build/Payload/
