@@ -34,7 +34,8 @@ const GACHA_ERROR_MESSAGES: Record<string, string> = {
   invalid_params: "链接参数不完整，请在游戏内重新打开破幕记录。",
   invalid_sign: "链接签名无效，请在游戏内重新打开对应卡池的破幕记录。",
   invalid_time: "链接已超时，请在游戏内重新打开破幕记录后立即抓取。",
-  invalid_ticket: "登录票据已失效，请在游戏内重新打开破幕记录。",
+  invalid_ticket:
+    "官方登录票据为一次性票据，已被游戏消费；请先在电脑运行 server/scripts/silver-capture.ps1 抓取并同步。",
   gacha_login_expired: "登录已过期，请在游戏内重新打开破幕记录。",
   network_busy: "官方破幕记录接口繁忙，请稍后再试。",
   query_failed: "破幕记录查询失败，请在游戏内重新打开破幕记录。",
@@ -718,6 +719,14 @@ export function registerSilverRoutes(
     }
 
     const allPulls = db.listSilverPulls();
+    const okCount = poolResults.filter((r) => r.status === "ok").length;
+    let message: string | undefined;
+    if (okCount === 0) {
+      message =
+        allPulls.length > 0
+          ? `cef3.log 中的一次性票据已被游戏消费，已直接同步电脑节点已存档的 ${allPulls.length} 条记录；获取最新抽卡请先在电脑运行 silver-capture.ps1。`
+          : "官方破幕票据为一次性用完即焚，无法事后重放 cef3.log；请先在电脑运行 server/scripts/silver-capture.ps1 抓取，再在手机点击同步。";
+    }
     return {
       ok: true,
       discoveredCount: discovered.length,
@@ -725,6 +734,7 @@ export function registerSilverRoutes(
       pulls: allPulls,
       pullsAdded: totalAdded,
       pullsTotal: allPulls.length,
+      ...(message ? { message } : {}),
     };
   });
 }

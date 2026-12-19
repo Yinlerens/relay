@@ -289,8 +289,10 @@ final class SilverStore {
             lastLocalScanResults = resp.poolResults
             localNodeError = nil
 
+            var mergedAdded = 0
             if !resp.pulls.isEmpty {
                 let merged = await storage.mergePulls(resp.pulls)
+                mergedAdded = merged.added
                 pulls = merged.all
                 rebuildGachaDerivedState()
 
@@ -302,7 +304,14 @@ final class SilverStore {
             await refreshLocalNodeStatus()
 
             if resp.discoveredCount == 0 {
-                let msg = resp.message ?? "电脑日志中未找到破幕链接，请先在游戏内打开各卡池的破幕记录。"
+                if !resp.pulls.isEmpty {
+                    let msg = "已从电脑节点同步存档的 \(resp.pulls.count) 条记录（新增 \(mergedAdded) 条）"
+                    localScanFeedback = msg
+                    localScanFeedbackIsError = false
+                    onBanner?(msg, false)
+                    return true
+                }
+                let msg = resp.message ?? "电脑日志中未找到破幕链接，请先在电脑运行 silver-capture.ps1 抓取。"
                 localScanFeedback = msg
                 localScanFeedbackIsError = true
                 onBanner?(msg, true)
@@ -311,8 +320,16 @@ final class SilverStore {
 
             let okPools = resp.poolResults.filter { $0.status == "ok" }
             let errPools = resp.poolResults.filter { $0.status != "ok" }
-            if okPools.isEmpty, let firstErr = errPools.first {
-                let msg = "电脑节点抓取失败（\(firstErr.poolName)）：\(firstErr.error ?? "链接已过期，请在游戏内重新打开破幕记录")"
+            if okPools.isEmpty {
+                if !resp.pulls.isEmpty {
+                    let msg = "已同步电脑节点已抓取的 \(resp.pulls.count) 条记录（新增 \(mergedAdded) 条）；获取最新抽卡请先在电脑运行 silver-capture.ps1"
+                    localScanFeedback = msg
+                    localScanFeedbackIsError = false
+                    onBanner?(msg, false)
+                    return true
+                }
+                let firstErr = errPools.first
+                let msg = resp.message ?? "电脑节点抓取失败（\(firstErr?.poolName ?? "破幕")）：\(firstErr?.error ?? "官方票据为一次性用完即焚，请先在电脑运行 silver-capture.ps1 抓取")"
                 localScanFeedback = msg
                 localScanFeedbackIsError = true
                 onBanner?(msg, true)

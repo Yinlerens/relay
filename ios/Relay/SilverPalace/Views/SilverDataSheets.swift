@@ -18,6 +18,7 @@ struct SilverGachaImportSheet: View {
                     if silver.localAPIProvider?() != nil {
                         if let status = silver.localNodeStatus {
                             LabeledContent("日志目录状态", value: status.available ? "已就绪" : "未检测到目录")
+                            LabeledContent("电脑节点已存记录", value: "\(status.storedPullCount) 条")
                             if !status.discoveredPools.isEmpty {
                                 ForEach(status.discoveredPools) { pool in
                                     LabeledContent(
@@ -59,7 +60,7 @@ struct SilverGachaImportSheet: View {
                                 if silver.isScanningLocal {
                                     ProgressView()
                                 } else {
-                                    Label("一键扫描电脑日志并同步", systemImage: "desktopcomputer.and.arrow.down")
+                                    Label("从电脑节点同步破幕记录", systemImage: "desktopcomputer.and.arrow.down")
                                         .fontWeight(.semibold)
                                 }
                                 Spacer()
@@ -97,9 +98,9 @@ struct SilverGachaImportSheet: View {
                             .foregroundStyle(Palette.textSecondary)
                     }
                 } header: {
-                    Text("Windows 电脑节点自动抓取（推荐）")
+                    Text("Windows 电脑节点同步")
                 } footer: {
-                    Text("白银之城各卡池破幕链接单独签名，建议在游戏内依次点开限时剧目、限时独白、固定剧目、固定独白、首演剧目的「破幕记录」后扫描。")
+                    Text("官方破幕链接的 ticket 为一次性票据（游戏打开即消费）。请在电脑运行 server/scripts/silver-capture.ps1 一键抓取各卡池记录（自动推送云端与电脑节点），再点「云同步」或上方按钮拉取。")
                 }
 
                 Section {
@@ -227,7 +228,7 @@ struct SilverDataSheet: View {
                             Task { await silver.scanFromLocalNode() }
                         } label: {
                             HStack {
-                                Text("从 Windows 电脑节点扫描日志")
+                                Text("从 Windows 电脑节点同步记录")
                                 Spacer()
                                 if silver.isScanningLocal {
                                     ProgressView().controlSize(.small)

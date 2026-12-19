@@ -342,4 +342,76 @@ describe("silver palace log extraction, gacha fetcher, and sync routes", () => {
     });
     assert.equal(badResp.status, 400);
   });
+
+  it("returns already-captured pulls and actionable message when cef3.log tickets are burned (invalid_ticket)", async () => {
+    const logDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-silver-burned-"));
+    tempDirs.push(logDir);
+    fs.writeFileSync(
+      path.join(logDir, "cef3.log"),
+      "[1:2:1218/030000.000:VERBOSE1] https://pd-release-cn-gacha.happyelement.com.cn/gacha/redirect?pool_id=2001&role_id=88001234&ticket=burned&timestamp=1797530000&sign=sig\n",
+      "utf8"
+    );
+
+    const burnedFetch: typeof fetch = async () => {
+      const resp = new Response("<html></html>", { status: 200 });
+      Object.defineProperty(resp, "url", {
+        value: "https://pd-release-cn-gacha.happyelement.com.cn/c_zh/gacha?result=invalid_ticket",
+      });
+      return resp;
+    };
+
+    const token = "burned-ticket-token";
+    const config = makeTempConfig(token, logDir);
+    tempDirs.push(config.dataDir);
+    const server = await createRelayServer(config, [], { silverFetch: burnedFetch });
+    servers.push(server);
+    const { baseUrl } = await server.listen();
+
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    // Before capture script pushes anything, scan-local explains silver-capture.ps1
+    const emptyScan = await fetch(`${baseUrl}/api/silver/scan-local`, {
+      method: "POST",
+      headers,
+      body: "{}",
+    });
+    assert.equal(emptyScan.status, 200);
+    const emptyJson = (await emptyScan.json()) as {
+      pulls: SilverPullRecord[];
+      message?: string;
+      poolResults: Array<{ status: string; error?: string }>;
+    };
+    assert.equal(emptyJson.pulls.length, 0);
+    assert.equal(emptyJson.poolResults[0]!.status, "error");
+    assert.match(emptyJson.message ?? "", /silver-capture\.ps1/);
+
+    // Simulate silver-capture.ps1 pushing captured records to local PC node
+    const pushResp = await fetch(`${baseUrl}/api/silver/sync`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        pulls: [samplePull("88001234:2001:2026-12-18 12:00:00:灰姑娘:1", "灰姑娘", "2026-12-18 12:00:00", 4, 2001)],
+      }),
+    });
+    assert.equal(pushResp.status, 200);
+
+    // Subsequent scan-local still returns stored pulls along with guidance message
+    const storedScan = await fetch(`${baseUrl}/api/silver/scan-local`, {
+      method: "POST",
+      headers,
+      body: "{}",
+    });
+    assert.equal(storedScan.status, 200);
+    const storedJson = (await storedScan.json()) as {
+      pulls: SilverPullRecord[];
+      pullsTotal: number;
+      message?: string;
+    };
+    assert.equal(storedJson.pullsTotal, 1);
+    assert.equal(storedJson.pulls[0]!.itemName, "灰姑娘");
+    assert.match(storedJson.message ?? "", /已存档的 1 条记录/);
+  });
 });
