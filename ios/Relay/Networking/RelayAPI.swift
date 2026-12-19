@@ -808,13 +808,13 @@ struct RelayAPI: Sendable {
 
     func fetchSilverLocalStatus() async throws -> SilverLocalStatusResponse {
         var request = authorizedRequest("/api/silver/local-status")
-        request.timeoutInterval = 15
+        request.timeoutInterval = 8
         return try await send(request, as: SilverLocalStatusResponse.self)
     }
 
     func scanSilverPalaceLocal() async throws -> SilverLocalScanResponse {
         var request = authorizedRequest("/api/silver/scan-local", method: "POST")
-        request.timeoutInterval = 90
+        request.timeoutInterval = 45
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = Data("{}".utf8)
         return try await send(request, as: SilverLocalScanResponse.self)

@@ -129,7 +129,7 @@ enum SilverCodexAPI {
             persona { id name desc iconUrl }
             breakthrough { level items { id name iconUrl rarity amount } }
             bio { description likes dislikes impressions }
-            preferrableGifts { id name iconUrl rarity amount }
+            preferrableGifts(locale: "zh") { id name iconUrl rarity amount }
           }
         }
         """
@@ -171,19 +171,38 @@ enum SilverCodexAPI {
         req.setValue("Relay/1.0", forHTTPHeaderField: "User-Agent")
         req.httpBody = try JSONEncoder().encode(GraphQLRequestBody(query: query, variables: variables))
 
-        let (data, resp) = try await session.data(for: req)
-        if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw SilverCodexAPIError.httpStatus(http.statusCode)
-        }
+        var lastError: Error?
+        for attempt in 0..<2 {
+            do {
+                let (data, resp) = try await session.data(for: req)
+                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    if http.statusCode >= 500 && attempt == 0 {
+                        try? await Task.sleep(for: .milliseconds(450))
+                        continue
+                    }
+                    throw SilverCodexAPIError.httpStatus(http.statusCode)
+                }
 
-        let envelope = try JSONDecoder().decode(GraphQLResponseEnvelope<T>.self, from: data)
-        if let firstErr = envelope.errors?.first?.message, !firstErr.isEmpty {
-            throw SilverCodexAPIError.graphqlError("资料库接口异常：\(firstErr)")
+                let envelope = try JSONDecoder().decode(GraphQLResponseEnvelope<T>.self, from: data)
+                if let firstErr = envelope.errors?.first?.message, !firstErr.isEmpty {
+                    throw SilverCodexAPIError.graphqlError("资料库接口异常：\(firstErr)")
+                }
+                guard let payload = envelope.data else {
+                    throw SilverCodexAPIError.decodeError("资料库返回数据为空。")
+                }
+                return payload
+            } catch let apiErr as SilverCodexAPIError {
+                throw apiErr
+            } catch {
+                lastError = error
+                if attempt == 0 {
+                    try? await Task.sleep(for: .milliseconds(450))
+                    continue
+                }
+                throw error
+            }
         }
-        guard let payload = envelope.data else {
-            throw SilverCodexAPIError.decodeError("资料库返回数据为空。")
-        }
-        return payload
+        throw lastError ?? SilverCodexAPIError.decodeError("资料库请求失败，请稍后重试。")
     }
 
     // MARK: - Raw GraphQL DTOs & Mapping

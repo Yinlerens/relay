@@ -36,6 +36,10 @@ struct SilverGachaImportSheet: View {
                                     .font(.system(size: 12.5))
                                     .foregroundStyle(Palette.textSecondary)
                             }
+                        } else if let nodeErr = silver.localNodeError {
+                            Label(nodeErr, systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(Palette.danger)
                         } else {
                             Text("已配对局域网 Windows 电脑节点，可直接只读扫描本地 cef3*.log 中的破幕链接。")
                                 .font(.system(size: 12.5))
@@ -43,6 +47,7 @@ struct SilverGachaImportSheet: View {
                         }
 
                         Button {
+                            Haptics.tap()
                             Task {
                                 if await silver.scanFromLocalNode() {
                                     dismiss()
@@ -61,6 +66,15 @@ struct SilverGachaImportSheet: View {
                             }
                         }
                         .disabled(silver.isScanningLocal)
+
+                        if let feedback = silver.localScanFeedback {
+                            Label(
+                                feedback,
+                                systemImage: silver.localScanFeedbackIsError ? "xmark.octagon.fill" : "checkmark.circle.fill"
+                            )
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(silver.localScanFeedbackIsError ? Palette.danger : Palette.success)
+                        }
 
                         if !silver.lastLocalScanResults.isEmpty {
                             ForEach(silver.lastLocalScanResults) { res in
@@ -209,6 +223,7 @@ struct SilverDataSheet: View {
 
                     if silver.localAPIProvider?() != nil {
                         Button {
+                            Haptics.tap()
                             Task { await silver.scanFromLocalNode() }
                         } label: {
                             HStack {
@@ -220,6 +235,19 @@ struct SilverDataSheet: View {
                             }
                         }
                         .disabled(silver.isScanningLocal)
+
+                        if let feedback = silver.localScanFeedback {
+                            Label(
+                                feedback,
+                                systemImage: silver.localScanFeedbackIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+                            )
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(silver.localScanFeedbackIsError ? Palette.danger : Palette.success)
+                        } else if let nodeErr = silver.localNodeError {
+                            Label(nodeErr, systemImage: "exclamationmark.triangle.fill")
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(Palette.danger)
+                        }
                     }
 
                     if silver.relayAPIProvider?() != nil {

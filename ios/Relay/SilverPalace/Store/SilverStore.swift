@@ -33,6 +33,9 @@ final class SilverStore {
     var isScanningLocal = false
     var lastCloudSyncText: String? = nil
     var localNodeStatus: SilverLocalStatusResponse? = nil
+    var localNodeError: String? = nil
+    var localScanFeedback: String? = nil
+    var localScanFeedbackIsError: Bool = false
     var lastLocalScanResults: [SilverLocalPoolScanResult] = []
 
     init(storage: SilverStorage = .shared) {
@@ -252,9 +255,16 @@ final class SilverStore {
     func refreshLocalNodeStatus() async {
         guard let localAPI = localAPIProvider?() else {
             localNodeStatus = nil
+            localNodeError = nil
             return
         }
-        localNodeStatus = try? await localAPI.fetchSilverLocalStatus()
+        do {
+            localNodeStatus = try await localAPI.fetchSilverLocalStatus()
+            localNodeError = nil
+        } catch {
+            localNodeStatus = nil
+            localNodeError = "无法连接电脑节点：\(error.localizedDescription)"
+        }
     }
 
     /// Triggers read-only `cef3*.log` scan on the connected Windows LAN PC node, merges pulls locally,
@@ -262,16 +272,22 @@ final class SilverStore {
     @discardableResult
     func scanFromLocalNode() async -> Bool {
         guard let localAPI = localAPIProvider?() else {
-            onBanner?("请先在设置中配对 Windows 局域网电脑节点。", true)
+            let msg = "请先在设置中配对 Windows 局域网电脑节点。"
+            localScanFeedback = msg
+            localScanFeedbackIsError = true
+            onBanner?(msg, true)
             return false
         }
         guard !isScanningLocal else { return false }
         isScanningLocal = true
+        localScanFeedback = nil
+        localScanFeedbackIsError = false
         defer { isScanningLocal = false }
 
         do {
             let resp = try await localAPI.scanSilverPalaceLocal()
             lastLocalScanResults = resp.poolResults
+            localNodeError = nil
 
             if !resp.pulls.isEmpty {
                 let merged = await storage.mergePulls(resp.pulls)
@@ -286,23 +302,36 @@ final class SilverStore {
             await refreshLocalNodeStatus()
 
             if resp.discoveredCount == 0 {
-                onBanner?(resp.message ?? "电脑日志中未找到破幕链接，请先在游戏内打开各卡池的破幕记录。", true)
+                let msg = resp.message ?? "电脑日志中未找到破幕链接，请先在游戏内打开各卡池的破幕记录。"
+                localScanFeedback = msg
+                localScanFeedbackIsError = true
+                onBanner?(msg, true)
                 return false
             }
 
             let okPools = resp.poolResults.filter { $0.status == "ok" }
             let errPools = resp.poolResults.filter { $0.status != "ok" }
             if okPools.isEmpty, let firstErr = errPools.first {
-                onBanner?("电脑节点抓取失败（\(firstErr.poolName)）：\(firstErr.error ?? "链接已过期，请在游戏内重新打开破幕记录")", true)
+                let msg = "电脑节点抓取失败（\(firstErr.poolName)）：\(firstErr.error ?? "链接已过期，请在游戏内重新打开破幕记录")"
+                localScanFeedback = msg
+                localScanFeedbackIsError = true
+                onBanner?(msg, true)
                 return false
             }
 
             let summary = okPools.map { "\($0.poolName)(\($0.fetched))" }.joined(separator: "、")
             let suffix = errPools.isEmpty ? "" : "；\(errPools.count) 个池需重新点开"
-            onBanner?("电脑节点同步完成：\(summary)，新增 \(resp.pullsAdded) 条\(suffix)", false)
+            let msg = "电脑节点同步完成：\(summary)，新增 \(resp.pullsAdded) 条\(suffix)"
+            localScanFeedback = msg
+            localScanFeedbackIsError = false
+            onBanner?(msg, false)
             return true
         } catch {
-            onBanner?("电脑节点扫描失败：\(error.localizedDescription)", true)
+            let msg = "电脑节点扫描失败：\(error.localizedDescription)"
+            localNodeError = msg
+            localScanFeedback = msg
+            localScanFeedbackIsError = true
+            onBanner?(msg, true)
             return false
         }
     }
