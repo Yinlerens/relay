@@ -1,7 +1,7 @@
 import XCTest
 @testable import Relay
 
-private final class Upstream401MockProtocol: URLProtocol, @unchecked Sendable {
+private final class Upstream401MockProtocol: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {

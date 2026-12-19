@@ -174,13 +174,14 @@ final class WuwaEngineTests: XCTestCase {
         let c6 = try XCTUnwrap(c6Bundle.result)
         XCTAssertGreaterThan(c6.totalDpr, result.totalDpr)
 
-        let multi = try XCTUnwrap(try await WuwaJSEngine.shared.evaluateMultiGold(
+        let rawMulti = try await WuwaJSEngine.shared.evaluateMultiGold(
             presetId: "aimisi-daniya-moning",
             detailsByRoleId: details,
             budgetGold: 2,
             options: WuwaCalcOptions(),
             overrides: [:]
-        ))
+        )
+        let multi = try XCTUnwrap(rawMulti)
         XCTAssertNotNil(multi.multi?.bestPlan)
         XCTAssertGreaterThan(multi.multi?.bestPlan?.gainPct ?? 0, 0)
 
