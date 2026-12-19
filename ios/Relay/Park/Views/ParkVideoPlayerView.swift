@@ -1,6 +1,7 @@
 import AetherEngine
 import AVFoundation
 import AVKit
+import Foundation
 import SwiftUI
 import UIKit
 
@@ -106,6 +107,8 @@ private enum ParkHLSProxySessionLease {
 }
 
 struct ParkVideoPlayerView: View {
+    private static let playbackRates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+
     let workItem: ParkWorkItem
     let episodeId: String
     let episodeTitle: String
@@ -150,8 +153,33 @@ struct ParkVideoPlayerView: View {
     @State private var recoveryTask: Task<Void, Never>?
     @State private var isDismissed = false
 
+    private var activeVideoGravity: AVLayerVideoGravity {
+        fillScreen ? .resizeAspectFill : .resizeAspect
+    }
+
     private var activeFormattedSpeed: String? {
         speedTracker.formattedSpeed ?? coordinator?.formattedLiveSpeed
+    }
+
+    private var displayedBoostRate: Float {
+        let rawBoost = gestureState.activeBoostRate ?? RelayVideoGestureStateMachine.boostRate(for: playbackRate)
+        return min(rawBoost, coordinator?.maxSupportedRate ?? rawBoost)
+    }
+
+    private var currentStreamLabel: String {
+        streams.indices.contains(activeStreamIndex) ? streams[activeStreamIndex].label : "画质"
+    }
+
+    private var displayedBottomTime: Double {
+        if isScrubbing { return scrubPreviewSeconds }
+        if let preview = gestureSeekPreview { return preview }
+        return currentSeconds
+    }
+
+    private var formattedDurationLabel: String {
+        let currentLabel = ParkWorkItem.formatDuration(Int(displayedBottomTime))
+        let totalLabel = durationSeconds > 0 ? ParkWorkItem.formatDuration(Int(durationSeconds)) : "直播/未知"
+        return "\(currentLabel) / \(totalLabel)"
     }
 
     private var bufferingStatusText: String {
@@ -186,73 +214,91 @@ struct ParkVideoPlayerView: View {
         }
         .statusBarHidden(!(showControls || errorMessage != nil) && webVideoFallback == nil)
         .onAppear {
-            isDismissed = false
-            if orientationLeaseId == nil {
-                orientationLeaseId = RelayOrientationLock.unlockForPlayer()
-            }
-            gestureState.setControlsVisible(showControls)
-            let activeCoordinator = ensureCoordinator()
-            activeCoordinator.bindSpeedTracker(speedTracker)
-            wireCoordinatorCallbacks(activeCoordinator)
-            syncSpeedTrackerState()
-            scheduleAutoHideControls()
+            handleOnAppear()
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active, !isDismissed, webVideoFallback == nil {
-                coordinator?.restoreForegroundVideoIfNeeded()
-            }
+            handleScenePhaseChange(newPhase)
         }
         .onDisappear {
-            isDismissed = true
-            controlsHideTask?.cancel()
-            controlsHideTask = nil
-            streamSwitchTask?.cancel()
-            streamSwitchTask = nil
-            recoveryTask?.cancel()
-            recoveryTask = nil
-            cancelLongPressBoostIfNeeded()
-            speedTracker.stop()
-            savePlaybackProgress()
-            parkStore.flushPendingLibrarySaves()
+            handleOnDisappear()
+        }
+        .task {
+            await resolveAndStart(forceFresh: false)
+        }
+    }
 
-            let extractorToShutdown = frameExtractor
-            frameExtractor = nil
-            if let extractorToShutdown {
-                Task { await extractorToShutdown.shutdown() }
-            }
+    // MARK: - Lifecycle Handlers
 
-            if let activeCoordinator = coordinator {
-                if activeCoordinator.isPiPActive {
-                    let detachedLease = proxyLeaseToken
-                    let wasProxied = isCurrentStreamProxied
-                    proxyLeaseToken = nil
-                    activeCoordinator.detachForPiP(
-                        onStopped: wasProxied ? {
-                            ParkHLSProxySessionLease.releaseIfOwned(detachedLease)
-                        } : nil
-                    )
+    private func handleOnAppear() {
+        isDismissed = false
+        if orientationLeaseId == nil {
+            orientationLeaseId = RelayOrientationLock.unlockForPlayer()
+        }
+        gestureState.setControlsVisible(showControls)
+        let activeCoordinator = ensureCoordinator()
+        activeCoordinator.bindSpeedTracker(speedTracker)
+        wireCoordinatorCallbacks(activeCoordinator)
+        syncSpeedTrackerState()
+        scheduleAutoHideControls()
+    }
+
+    private func handleScenePhaseChange(_ newPhase: ScenePhase) {
+        if newPhase == .active, !isDismissed, webVideoFallback == nil {
+            coordinator?.restoreForegroundVideoIfNeeded()
+        }
+    }
+
+    private func handleOnDisappear() {
+        isDismissed = true
+        controlsHideTask?.cancel()
+        controlsHideTask = nil
+        streamSwitchTask?.cancel()
+        streamSwitchTask = nil
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        cancelLongPressBoostIfNeeded()
+        speedTracker.stop()
+        savePlaybackProgress()
+        parkStore.flushPendingLibrarySaves()
+
+        let extractorToShutdown = frameExtractor
+        frameExtractor = nil
+        if let extractorToShutdown {
+            Task { await extractorToShutdown.shutdown() }
+        }
+
+        if let activeCoordinator = coordinator {
+            if activeCoordinator.isPiPActive {
+                let detachedLease = proxyLeaseToken
+                let wasProxied = isCurrentStreamProxied
+                proxyLeaseToken = nil
+                let onPiPStopped: (@MainActor () -> Void)?
+                if wasProxied {
+                    onPiPStopped = {
+                        ParkHLSProxySessionLease.releaseIfOwned(detachedLease)
+                    }
                 } else {
-                    let ownedLease = proxyLeaseToken
-                    activeCoordinator.stop()
-                    coordinator = nil
-                    proxyLeaseToken = nil
-                    isCurrentStreamProxied = false
-                    ParkHLSProxySessionLease.releaseIfOwned(ownedLease)
+                    onPiPStopped = nil
                 }
+                activeCoordinator.detachForPiP(onStopped: onPiPStopped)
             } else {
                 let ownedLease = proxyLeaseToken
+                activeCoordinator.stop()
+                coordinator = nil
                 proxyLeaseToken = nil
                 isCurrentStreamProxied = false
                 ParkHLSProxySessionLease.releaseIfOwned(ownedLease)
             }
-
-            if let leaseId = orientationLeaseId {
-                RelayOrientationLock.restorePortrait(leaseId: leaseId)
-                orientationLeaseId = nil
-            }
+        } else {
+            let ownedLease = proxyLeaseToken
+            proxyLeaseToken = nil
+            isCurrentStreamProxied = false
+            ParkHLSProxySessionLease.releaseIfOwned(ownedLease)
         }
-        .task {
-            await resolveAndStart(forceFresh: false)
+
+        if let leaseId = orientationLeaseId {
+            RelayOrientationLock.restorePortrait(leaseId: leaseId)
+            orientationLeaseId = nil
         }
     }
 
@@ -272,13 +318,15 @@ struct ParkVideoPlayerView: View {
         return fresh
     }
 
+    // MARK: - Player Body & Overlays
+
     private var nativePlayerBody: some View {
         GeometryReader { geo in
             ZStack {
                 if let coordinator {
                     RelayAetherPlayerSurface(
                         coordinator: coordinator,
-                        videoGravity: fillScreen ? .resizeAspectFill : .resizeAspect
+                        videoGravity: activeVideoGravity
                     )
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
@@ -309,63 +357,7 @@ struct ParkVideoPlayerView: View {
                 .ignoresSafeArea()
 
                 topStatusOverlay
-
-                if let preview = gestureSeekPreview, durationSeconds > 0 {
-                    Text("\(ParkWorkItem.formatDuration(Int(preview))) / \(ParkWorkItem.formatDuration(Int(durationSeconds)))")
-                        .font(RelayFont.mono(20, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.72)))
-                        .allowsHitTesting(false)
-                } else if let errorMessage {
-                    VStack(spacing: 14) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 30))
-                            .foregroundStyle(ParkTheme.tint)
-                        Text(errorMessage)
-                            .font(.system(size: 14))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 28)
-
-                        HStack(spacing: 12) {
-                            Button("重试解析") {
-                                Task { await resolveAndStart(forceFresh: true) }
-                            }
-                            .font(.system(size: 13.5, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .background(ParkTheme.tint, in: Capsule())
-
-                            if let hp = ParkJSRuntime.shared.cachedManifest(for: workItem.sourceKey)?.homepage {
-                                Button("改用内置网页播放") {
-                                    switchToWebFallback(ParkWebVideoTarget(dict: ["url": hp]))
-                                }
-                                .font(.system(size: 13.5, weight: .medium))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 8)
-                                .background(.white.opacity(0.18), in: Capsule())
-                            }
-                        }
-                    }
-                } else if isResolving || isBuffering {
-                    VStack(spacing: 8) {
-                        ProgressView()
-                            .tint(.white)
-                            .scaleEffect(1.2)
-                        Text(bufferingStatusText)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(.white.opacity(0.92))
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.62)))
-                    .allowsHitTesting(false)
-                }
+                centerStatusOverlay
 
                 if showControls || errorMessage != nil {
                     VStack {
@@ -380,12 +372,69 @@ struct ParkVideoPlayerView: View {
     }
 
     @ViewBuilder
+    private var centerStatusOverlay: some View {
+        if let preview = gestureSeekPreview, durationSeconds > 0 {
+            Text("\(ParkWorkItem.formatDuration(Int(preview))) / \(ParkWorkItem.formatDuration(Int(durationSeconds)))")
+                .font(RelayFont.mono(20, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.72)))
+                .allowsHitTesting(false)
+        } else if let errorMessage {
+            VStack(spacing: 14) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 30))
+                    .foregroundStyle(ParkTheme.tint)
+                Text(errorMessage)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 28)
+
+                HStack(spacing: 12) {
+                    Button("重试解析") {
+                        retryResolve()
+                    }
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(ParkTheme.tint, in: Capsule())
+
+                    if let hp = ParkJSRuntime.shared.cachedManifest(for: workItem.sourceKey)?.homepage {
+                        Button("改用内置网页播放") {
+                            switchToWebFallback(ParkWebVideoTarget(dict: ["url": hp]))
+                        }
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(.white.opacity(0.18), in: Capsule())
+                    }
+                }
+            }
+        } else if isResolving || isBuffering {
+            VStack(spacing: 8) {
+                ProgressView()
+                    .tint(.white)
+                    .scaleEffect(1.2)
+                Text(bufferingStatusText)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(0.92))
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+            .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.62)))
+            .allowsHitTesting(false)
+        }
+    }
+
     private var topStatusOverlay: some View {
         VStack {
             if gestureState.isLongPressSpeeding {
-                let rawBoost = gestureState.activeBoostRate ?? RelayVideoGestureStateMachine.boostRate(for: playbackRate)
-                let displayedBoost = min(rawBoost, coordinator?.maxSupportedRate ?? rawBoost)
-                RelayLongPressSpeedBadge(rate: displayedBoost)
+                RelayLongPressSpeedBadge(rate: displayedBoostRate)
                     .padding(.top, showControls ? 64 : 18)
                     .transition(.opacity)
             } else if isBuffering,
@@ -432,7 +481,7 @@ struct ParkVideoPlayerView: View {
                 Menu {
                     ForEach(Array(streams.enumerated()), id: \.element.id) { idx, st in
                         Button {
-                            switchToStream(index: idx, keepPosition: true)
+                            _ = switchToStream(index: idx, keepPosition: true)
                         } label: {
                             HStack {
                                 Text("\(st.label) (\(st.format.uppercased()))")
@@ -443,8 +492,7 @@ struct ParkVideoPlayerView: View {
                         }
                     }
                 } label: {
-                    let currentLabel = streams.indices.contains(activeStreamIndex) ? streams[activeStreamIndex].label : "画质"
-                    Text(currentLabel)
+                    Text(currentStreamLabel)
                         .font(.system(size: 12.5, weight: .bold))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -457,12 +505,9 @@ struct ParkVideoPlayerView: View {
 
             // Playback Rate
             Menu {
-                ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
+                ForEach(Self.playbackRates, id: \.self) { rate in
                     Button {
-                        playbackRate = rate
-                        coordinator?.setPreferredRate(rate)
-                        gestureState.updateSelectedRate(rate)
-                        scheduleAutoHideControls()
+                        selectPlaybackRate(rate)
                     } label: {
                         HStack {
                             Text(String(format: "%.2gx", rate))
@@ -496,10 +541,7 @@ struct ParkVideoPlayerView: View {
             }
 
             Button {
-                fillScreen.toggle()
-                coordinator?.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
-                Haptics.selection()
-                scheduleAutoHideControls()
+                toggleFillScreen()
             } label: {
                 Image(systemName: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
                     .font(.system(size: 14, weight: .semibold))
@@ -541,13 +583,7 @@ struct ParkVideoPlayerView: View {
     }
 
     private var bottomControls: some View {
-        let displayTime: Double = {
-            if isScrubbing { return scrubPreviewSeconds }
-            if let preview = gestureSeekPreview { return preview }
-            return currentSeconds
-        }()
-
-        return VStack(spacing: 8) {
+        VStack(spacing: 8) {
             RelayMediaScrubBar(
                 currentTime: gestureSeekPreview ?? currentSeconds,
                 duration: durationSeconds,
@@ -557,30 +593,13 @@ struct ParkVideoPlayerView: View {
                 enableFramePreview: true,
                 frameExtractor: frameExtractor,
                 onScrubStateChanged: { active in
-                    if active {
-                        isScrubbing = true
-                        scrubPreviewSeconds = currentSeconds
-                        controlsHideTask?.cancel()
-                        recoveryTask?.cancel()
-                        recoveryTask = nil
-                        coordinator?.beginScrub()
-                    } else {
-                        isScrubbing = false
-                        coordinator?.endScrubWithoutSeek()
-                        coordinator?.releaseScrubPreviewDecoders()
-                        if showControls {
-                            scheduleAutoHideControls()
-                        }
-                    }
+                    handleScrubStateChanged(active)
                 },
                 onScrubPositionChanged: { previewSec in
                     scrubPreviewSeconds = previewSec
                 },
                 onSeekCommitted: { committedSec in
-                    isScrubbing = false
-                    scrubPreviewSeconds = committedSec
-                    coordinator?.releaseScrubPreviewDecoders()
-                    performSeek(to: committedSec)
+                    handleSeekCommitted(committedSec)
                 }
             )
 
@@ -611,7 +630,7 @@ struct ParkVideoPlayerView: View {
 
                 Spacer()
 
-                Text("\(ParkWorkItem.formatDuration(Int(displayTime))) / \(durationSeconds > 0 ? ParkWorkItem.formatDuration(Int(durationSeconds)) : "直播/未知")")
+                Text(formattedDurationLabel)
                     .font(RelayFont.mono(12.5, weight: .medium))
             }
             .foregroundStyle(.white)
@@ -642,7 +661,52 @@ struct ParkVideoPlayerView: View {
         )
     }
 
-    // MARK: - Gesture Handlers & Playback Helpers
+    // MARK: - Control Actions & Gesture Handlers
+
+    private func retryResolve() {
+        Task { @MainActor in
+            await resolveAndStart(forceFresh: true)
+        }
+    }
+
+    private func selectPlaybackRate(_ rate: Float) {
+        playbackRate = rate
+        coordinator?.setPreferredRate(rate)
+        gestureState.updateSelectedRate(rate)
+        scheduleAutoHideControls()
+    }
+
+    private func toggleFillScreen() {
+        fillScreen.toggle()
+        coordinator?.videoGravity = activeVideoGravity
+        Haptics.selection()
+        scheduleAutoHideControls()
+    }
+
+    private func handleScrubStateChanged(_ active: Bool) {
+        if active {
+            isScrubbing = true
+            scrubPreviewSeconds = currentSeconds
+            controlsHideTask?.cancel()
+            recoveryTask?.cancel()
+            recoveryTask = nil
+            coordinator?.beginScrub()
+        } else {
+            isScrubbing = false
+            coordinator?.endScrubWithoutSeek()
+            coordinator?.releaseScrubPreviewDecoders()
+            if showControls {
+                scheduleAutoHideControls()
+            }
+        }
+    }
+
+    private func handleSeekCommitted(_ committedSec: Double) {
+        isScrubbing = false
+        scrubPreviewSeconds = committedSec
+        coordinator?.releaseScrubPreviewDecoders()
+        performSeek(to: committedSec)
+    }
 
     private func handleSingleTap() {
         guard !isScrubbing, errorMessage == nil else { return }
@@ -744,7 +808,7 @@ struct ParkVideoPlayerView: View {
             isBuffering = true
             syncSpeedTrackerState()
         }
-        coordinator?.seek(
+        _ = coordinator?.seek(
             to: clamped,
             exact: false,
             shouldResume: isPlaying
@@ -877,7 +941,7 @@ struct ParkVideoPlayerView: View {
             recoveryTask = Task { @MainActor in
                 try? await Task.sleep(for: .seconds(delay))
                 guard !Task.isCancelled, !isDismissed else { return }
-                switchToStream(index: targetIndex, keepPosition: true, resetReconnectAttempts: false)
+                _ = switchToStream(index: targetIndex, keepPosition: true, resetReconnectAttempts: false)
             }
             return
         }
@@ -995,7 +1059,7 @@ struct ParkVideoPlayerView: View {
         recoveryTask = nil
         cancelLongPressBoostIfNeeded()
         RelayAetherPlaybackCoordinator.stopActivePiPIfDifferent(from: activeCoordinator)
-        activeCoordinator.prepareForStreamSwitch()
+        _ = activeCoordinator.prepareForStreamSwitch()
 
         activeStreamIndex = index
         errorMessage = nil
@@ -1041,11 +1105,12 @@ struct ParkVideoPlayerView: View {
                 leaseToken = nil
             }
 
+            let isHLSHint: Bool? = isHLSStream ? true : nil
             let playbackURL = await ParkHLSCacheProxy.shared.registerStream(
                 url: streamURL,
                 headers: headers,
                 sourceKey: sourceKey,
-                isHLS: isHLSStream ? true : nil
+                isHLS: isHLSHint
             )
             guard !Task.isCancelled, !isDismissed else {
                 ParkHLSProxySessionLease.releaseIfOwned(leaseToken)
@@ -1061,15 +1126,23 @@ struct ParkVideoPlayerView: View {
             }
             isCurrentStreamProxied = isProxied
 
-            let effectiveHeaders = isProxied ? [:] : headers
-            let loadConfiguration: RelayAetherLoadConfiguration = (isHLSStream || isProxied)
-                ? .preset(.parkRemoteHLS, httpHeaders: effectiveHeaders, autoplay: true)
-                : .preset(.parkDirectStream, httpHeaders: effectiveHeaders, autoplay: true)
+            let effectiveHeaders: [String: String] = isProxied ? [:] : headers
+            let loadConfiguration: RelayAetherLoadConfiguration
+            if isHLSStream || isProxied {
+                loadConfiguration = .preset(.parkRemoteHLS, httpHeaders: effectiveHeaders, autoplay: true)
+            } else {
+                loadConfiguration = .preset(.parkDirectStream, httpHeaders: effectiveHeaders, autoplay: true)
+            }
 
             let previousExtractor = frameExtractor
-            let segmentResolver: RelayAetherFrameExtractorAdapter.LocalSegmentResolver? = isProxied
-                ? { @Sendable seconds in ParkHLSCacheProxy.shared.cachedSegmentFileURL(atSeconds: seconds) }
-                : nil
+            let segmentResolver: RelayAetherFrameExtractorAdapter.LocalSegmentResolver?
+            if isProxied {
+                segmentResolver = { @Sendable (seconds: Double) async -> (url: URL, localOffset: Double)? in
+                    ParkHLSCacheProxy.shared.cachedSegmentFileURL(atSeconds: seconds)
+                }
+            } else {
+                segmentResolver = nil
+            }
             let newExtractor = activeCoordinator.makeScrubFrameExtractor(
                 cacheIdentifier: streamURL.absoluteString,
                 localSegmentResolver: segmentResolver
@@ -1079,8 +1152,8 @@ struct ParkVideoPlayerView: View {
                 Task { await previousExtractor.shutdown() }
             }
 
-            activeCoordinator.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
-            activeCoordinator.load(
+            activeCoordinator.videoGravity = activeVideoGravity
+            _ = activeCoordinator.load(
                 url: playbackURL,
                 startPosition: resumeTarget,
                 configuration: loadConfiguration,

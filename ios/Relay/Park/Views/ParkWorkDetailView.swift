@@ -150,14 +150,11 @@ struct ParkWorkDetailView: View {
             )
         }
         .fullScreenCover(item: $videoLaunch) { ctx in
-            let cached = (preResolvedVideo?.episodeId == ctx.episodeId && preResolvedVideo?.isFresh() == true)
-                ? preResolvedVideo
-                : nil
             ParkVideoPlayerView(
                 workItem: detail?.item ?? initialItem,
                 episodeId: ctx.episodeId,
                 episodeTitle: ctx.title,
-                preResolvedStreams: cached
+                preResolvedStreams: cachedPreResolvedStreams(for: ctx.episodeId)
             )
         }
         .sheet(isPresented: $showVoiceBrowser) {
@@ -177,10 +174,7 @@ struct ParkWorkDetailView: View {
             await fetchDetail()
         }
         .onDisappear {
-            if videoLaunch == nil {
-                prewarmTask?.cancel()
-                prewarmTask = nil
-            }
+            handleOnDisappear()
         }
     }
 
@@ -983,6 +977,20 @@ struct ParkWorkDetailView: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .cardSurface(radius: 16)
+    }
+
+    private func cachedPreResolvedStreams(for episodeId: String) -> ParkPreResolvedVideoStreams? {
+        guard let pre = preResolvedVideo, pre.episodeId == episodeId, pre.isFresh() else {
+            return nil
+        }
+        return pre
+    }
+
+    private func handleOnDisappear() {
+        if videoLaunch == nil {
+            prewarmTask?.cancel()
+            prewarmTask = nil
+        }
     }
 
     private func launchVideo(episodeId: String, title: String, sourceKey: String) {

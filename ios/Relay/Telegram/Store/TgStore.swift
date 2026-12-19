@@ -1,3 +1,4 @@
+import AetherEngine
 import Foundation
 import Observation
 import SwiftUI
@@ -139,8 +140,8 @@ private enum TgStoryboardSheetCache {
     static func registerWithSharedCoordinator() {
         SharedCacheCoordinator.shared.register(
             id: "tg.storyboards",
-            usageBytes: { await shared.diskUsageBytes() },
-            clear: { await shared.clear() }
+            usageBytes: { await TgStoryboardSheetCache.shared.diskUsageBytes() },
+            clear: { await TgStoryboardSheetCache.shared.clear() }
         )
     }
 }
@@ -734,7 +735,7 @@ final class TgStore {
         messageId: Int,
         sig: String? = nil
     ) -> URL? {
-        let items = (sig?.isEmpty == false) ? [URLQueryItem(name: "sig", value: sig)] : nil
+        let items: [URLQueryItem]? = (sig?.isEmpty == false) ? [URLQueryItem(name: "sig", value: sig)] : nil
         return TgImageCache.resolveURL(
             baseURL: baseURL,
             relativePath: "/api/tg/storyboard/\(chatId)/\(messageId)",
@@ -750,7 +751,7 @@ final class TgStore {
         sig: String? = nil
     ) -> URL? {
         let canonical = canonicalStoryboardSheetPath(chatId: chatId, messageId: messageId, sheetPath: sheetPath)
-        let items = (sig?.isEmpty == false) ? [URLQueryItem(name: "sig", value: sig)] : nil
+        let items: [URLQueryItem]? = (sig?.isEmpty == false) ? [URLQueryItem(name: "sig", value: sig)] : nil
         return TgImageCache.resolveURL(
             baseURL: baseURL,
             relativePath: canonical,
@@ -862,7 +863,7 @@ final class TgStore {
 
         let loaded = try? await storyboardSheetCache.load(cacheKey: cacheKey) {
             let sig = await ticketProvider()
-            guard let url = Self.buildStoryboardSheetURL(
+            guard let url = TgStore.buildStoryboardSheetURL(
                 baseURL: api.baseURL,
                 chatId: chatId,
                 messageId: messageId,

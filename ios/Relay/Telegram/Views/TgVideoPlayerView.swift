@@ -1,3 +1,4 @@
+import AetherEngine
 import AVFoundation
 import AVKit
 import Observation
@@ -21,6 +22,8 @@ private final class TgVideoDownloadState {
 // MARK: - Silky-Smooth Fullscreen Telegram AetherEngine Player
 
 struct TgVideoPlayerView: View {
+    private static let supportedPlaybackRates: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
+
     let target: TgPlayingVideoTarget
 
     @Environment(TgStore.self) private var tg
@@ -93,6 +96,19 @@ struct TgVideoPlayerView: View {
         return candidate > 0 ? candidate : nil
     }
 
+    private var bufferedAheadDisplaySeconds: Double {
+        max(bufferedTime - displayedCurrentTime, coordinator?.bufferedAheadSeconds ?? 0)
+    }
+
+    private var currentVideoGravity: AVLayerVideoGravity {
+        fillScreen ? .resizeAspectFill : .resizeAspect
+    }
+
+    private var displayedBoostRate: Float {
+        let rawBoost = gestureState.activeBoostRate ?? RelayVideoGestureStateMachine.boostRate(for: selectedRate)
+        return min(rawBoost, coordinator?.maxSupportedRate ?? 2.0)
+    }
+
     private var canSwitchToRemuxFallback: Bool {
         !usingRemux && (tg.status?.ffmpegAvailable != false)
     }
@@ -119,6 +135,14 @@ struct TgVideoPlayerView: View {
         return displayedCurrentTime <= 0.1 ? "正在加载…" : "缓冲中…"
     }
 
+    private func excludedTopHeight(for geometry: GeometryProxy) -> CGFloat {
+        (showControls || errorMessage != nil) ? (geometry.safeAreaInsets.top + topBarHeight) : 0
+    }
+
+    private func excludedBottomHeight(for geometry: GeometryProxy) -> CGFloat {
+        (showControls || errorMessage != nil) ? (geometry.safeAreaInsets.bottom + bottomControlsHeight) : 0
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack {
@@ -127,33 +151,21 @@ struct TgVideoPlayerView: View {
                 if let coordinator {
                     RelayAetherPlayerSurface(
                         coordinator: coordinator,
-                        videoGravity: fillScreen ? .resizeAspectFill : .resizeAspect
+                        videoGravity: currentVideoGravity
                     )
                     .ignoresSafeArea()
                     .allowsHitTesting(false)
                 }
 
                 RelayVideoGestureOverlay(
-                    onSingleTap: {
-                        handleSingleTap()
-                    },
-                    onDoubleTap: {
-                        handleDoubleTap()
-                    },
-                    onLongPressChanged: { active in
-                        handleLongPressChanged(active)
-                    },
-                    onHorizontalPanChanged: { translationX in
-                        handleHorizontalPanChanged(translationX)
-                    },
-                    onHorizontalPanEnded: { translationX, committed in
-                        handleHorizontalPanEnded(translationX, committed: committed)
-                    },
-                    onVerticalDismissEnded: {
-                        closePlayer()
-                    },
-                    excludedTopHeight: (showControls || errorMessage != nil) ? (geo.safeAreaInsets.top + topBarHeight) : 0,
-                    excludedBottomHeight: (showControls || errorMessage != nil) ? (geo.safeAreaInsets.bottom + bottomControlsHeight) : 0
+                    onSingleTap: { handleSingleTap() },
+                    onDoubleTap: { handleDoubleTap() },
+                    onLongPressChanged: { handleLongPressChanged($0) },
+                    onHorizontalPanChanged: { handleHorizontalPanChanged($0) },
+                    onHorizontalPanEnded: { handleHorizontalPanEnded($0, committed: $1) },
+                    onVerticalDismissEnded: { closePlayer() },
+                    excludedTopHeight: excludedTopHeight(for: geo),
+                    excludedBottomHeight: excludedBottomHeight(for: geo)
                 )
                 .ignoresSafeArea()
 
@@ -164,202 +176,142 @@ struct TgVideoPlayerView: View {
                         .transition(.opacity)
                 }
 
-                // Center gesture seek / error / buffering indicator (rendered above controlsOverlay so errors are never occluded)
-                if let preview = gestureSeekPreview {
-                    Text("\(TgFormatters.formatDuration(preview)) / \(TgFormatters.formatDuration(effectiveDuration))")
-                        .font(.system(size: 20, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 12)
-                        .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.72)))
-                        .allowsHitTesting(false)
-                } else if let err = errorMessage {
-                    VStack(spacing: 14) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .font(.system(size: 32))
-                            .foregroundStyle(.yellow)
-                        Text(err)
-                            .font(.system(size: 14))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .padding(.horizontal, 12)
-
-                        HStack(spacing: 10) {
-                            Button("重试") {
-                                errorMessage = nil
-                                coordinator?.resetRecoveryState()
-                                startStream(
-                                    forceRemux: usingRemux,
-                                    startAt: displayedCurrentTime,
-                                    refreshTicket: true,
-                                    autoPlay: true
-                                )
-                            }
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 9)
-                            .background(Capsule().fill(TgTheme.tint))
-
-                            if canSwitchToRemuxFallback {
-                                Button("切换重封装流") {
-                                    errorMessage = nil
-                                    coordinator?.resetRecoveryState()
-                                    startStream(
-                                        forceRemux: true,
-                                        startAt: displayedCurrentTime,
-                                        refreshTicket: true,
-                                        autoPlay: true
-                                    )
-                                }
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 9)
-                                .background(Capsule().fill(.white.opacity(0.22)))
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 20)
-                    .background(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .fill(.black.opacity(0.78))
-                    )
-                    .padding(.horizontal, 28)
-                } else if isBuffering || isPreparingStream {
-                    VStack(spacing: 8) {
-                        ProgressView()
-                            .tint(.white)
-                            .scaleEffect(1.25)
-                        Text(bufferingStatusText)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .monospacedDigit()
-                            .foregroundStyle(.white.opacity(0.92))
-                    }
-                    .padding(.horizontal, 18)
-                    .padding(.vertical, 14)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.62)))
-                    .allowsHitTesting(false)
-                }
+                centerStatusOverlay
             }
         }
         .statusBarHidden(!(showControls || errorMessage != nil))
         .onChange(of: fillScreen) { _, newValue in
-            coordinator?.videoGravity = newValue ? .resizeAspectFill : .resizeAspect
+            handleFillScreenChange(newValue)
         }
         .onChange(of: scenePhase) { _, newPhase in
-            if newPhase == .active, isViewVisible {
-                coordinator?.restoreForegroundVideoIfNeeded()
-            }
+            handleScenePhaseChange(newPhase)
         }
         .onAppear {
-            isViewVisible = true
-            if orientationLeaseId == nil {
-                orientationLeaseId = RelayOrientationLock.unlockForPlayer()
-            }
-
-            if let existing = coordinator {
-                if tg.activePiPCoordinator === existing {
-                    _ = tg.takeHostedPiPCoordinator(for: target)
-                    existing.reattachFromPiP()
-                }
-                existing.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
-                existing.bindSpeedTracker(speedTracker)
-                bindCoordinatorCallbacks(existing)
-                if scrubFrameExtractor == nil {
-                    rebuildScrubFrameExtractor(for: existing)
-                }
-                startStoryboardLoadingIfNeeded()
-                syncSpeedTrackerState()
-                return
-            }
-
-            if let hosted = tg.takeHostedPiPCoordinator(for: target) {
-                coordinator = hosted
-                usingRemux = hosted.isUsingRemux
-                remuxBaseOffset = hosted.remuxBaseOffset
-                knownDuration = max(hosted.effectiveDurationSeconds, target.media.duration ?? 0)
-                selectedRate = hosted.preferredRate
-                streamGeneration = hosted.streamGeneration
-                currentTime = hosted.currentTime
-                bufferedTime = hosted.isUsingRemux
-                    ? (hosted.remuxBaseOffset + hosted.bufferedTime)
-                    : hosted.bufferedTime
-                isPlaying = hosted.isPlaying || hosted.shouldPlayWhenReady
-                isBuffering = hosted.isBuffering
-                isPreparingStream = false
-                errorMessage = nil
-                hasReachedPlaybackEnd = hosted.hasReachedPlaybackEnd
-                fillScreen = (hosted.videoGravity == .resizeAspectFill)
-                gestureState.setControlsVisible(showControls)
-                gestureState.updateSelectedRate(selectedRate)
-                hosted.bindSpeedTracker(speedTracker)
-                bindCoordinatorCallbacks(hosted)
-                hosted.reattachFromPiP()
-                rebuildScrubFrameExtractor(for: hosted)
-                startStoryboardLoadingIfNeeded()
-                syncSpeedTrackerState()
-                scheduleAutoHideControls()
-                return
-            }
-
-            // Stop any mismatched PiP player before starting a different video to prevent dual audio tracks.
-            tg.stopHostedPiPPlayer()
-            RelayAetherPlaybackCoordinator.stopActivePiP()
-
-            let fresh = RelayAetherPlaybackCoordinator()
-            coordinator = fresh
-            knownDuration = target.media.duration ?? 0
-            usingRemux = false
-            fresh.isUsingRemux = false
-            fresh.lastKnownDuration = knownDuration
-            fresh.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
-            gestureState.setControlsVisible(showControls)
-            fresh.bindSpeedTracker(speedTracker)
-            bindCoordinatorCallbacks(fresh)
-
-            let saved = tg.savedPosition(chatId: target.chatId, messageId: target.messageId)
-            fresh.resetRecoveryState()
-            startStream(forceRemux: false, startAt: saved, refreshTicket: false, autoPlay: true)
-            startStoryboardLoadingIfNeeded()
-            scheduleAutoHideControls()
+            handleOnAppear()
         }
         .onDisappear {
-            isViewVisible = false
-            controlsHideTask?.cancel()
-            remuxSeekDebounceTask?.cancel()
-            streamLoadTask?.cancel()
-            storyboardTask?.cancel()
-            downloadTask?.cancel()
-            cancelLongPressBoostIfNeeded()
-            speedTracker.stop()
-            scrubFrameExtractor?.cancelPending()
-            scrubFrameExtractor = nil
-            storyboardProvider.clear()
-            tg.savePlaybackPosition(
-                chatId: target.chatId,
-                messageId: target.messageId,
-                seconds: displayedCurrentTime,
-                duration: effectiveDuration
-            )
-            if let activeCoordinator = coordinator {
-                activeCoordinator.releaseScrubPreviewDecoders()
-                activeCoordinator.isUsingRemux = usingRemux
-                activeCoordinator.remuxBaseOffset = remuxBaseOffset
-                activeCoordinator.lastKnownDuration = effectiveDuration
-                if activeCoordinator.isPiPActive {
-                    hostCoordinatorInStoreForPiP(activeCoordinator)
-                } else {
-                    activeCoordinator.stop()
-                    coordinator = nil
-                }
+            handleOnDisappear()
+        }
+    }
+
+    // MARK: - View Lifecycle Handlers
+
+    private func handleFillScreenChange(_ newValue: Bool) {
+        coordinator?.videoGravity = newValue ? .resizeAspectFill : .resizeAspect
+    }
+
+    private func handleScenePhaseChange(_ newPhase: ScenePhase) {
+        if newPhase == .active, isViewVisible {
+            coordinator?.restoreForegroundVideoIfNeeded()
+        }
+    }
+
+    private func handleOnAppear() {
+        isViewVisible = true
+        if orientationLeaseId == nil {
+            orientationLeaseId = RelayOrientationLock.unlockForPlayer()
+        }
+
+        if let existing = coordinator {
+            if tg.activePiPCoordinator === existing {
+                _ = tg.takeHostedPiPCoordinator(for: target)
+                existing.reattachFromPiP()
             }
-            if let leaseId = orientationLeaseId {
-                RelayOrientationLock.restorePortrait(leaseId: leaseId)
-                orientationLeaseId = nil
+            existing.videoGravity = currentVideoGravity
+            existing.bindSpeedTracker(speedTracker)
+            bindCoordinatorCallbacks(existing)
+            if scrubFrameExtractor == nil {
+                rebuildScrubFrameExtractor(for: existing)
             }
+            startStoryboardLoadingIfNeeded()
+            syncSpeedTrackerState()
+            return
+        }
+
+        if let hosted = tg.takeHostedPiPCoordinator(for: target) {
+            coordinator = hosted
+            usingRemux = hosted.isUsingRemux
+            remuxBaseOffset = hosted.remuxBaseOffset
+            knownDuration = max(hosted.effectiveDurationSeconds, target.media.duration ?? 0)
+            selectedRate = hosted.preferredRate
+            streamGeneration = hosted.streamGeneration
+            currentTime = hosted.currentTime
+            bufferedTime = hosted.isUsingRemux
+                ? (hosted.remuxBaseOffset + hosted.bufferedTime)
+                : hosted.bufferedTime
+            isPlaying = hosted.isPlaying || hosted.shouldPlayWhenReady
+            isBuffering = hosted.isBuffering
+            isPreparingStream = false
+            errorMessage = nil
+            hasReachedPlaybackEnd = hosted.hasReachedPlaybackEnd
+            fillScreen = (hosted.videoGravity == .resizeAspectFill)
+            gestureState.setControlsVisible(showControls)
+            gestureState.updateSelectedRate(selectedRate)
+            hosted.bindSpeedTracker(speedTracker)
+            bindCoordinatorCallbacks(hosted)
+            hosted.reattachFromPiP()
+            rebuildScrubFrameExtractor(for: hosted)
+            startStoryboardLoadingIfNeeded()
+            syncSpeedTrackerState()
+            scheduleAutoHideControls()
+            return
+        }
+
+        // Stop any mismatched PiP player before starting a different video to prevent dual audio tracks.
+        tg.stopHostedPiPPlayer()
+        RelayAetherPlaybackCoordinator.stopActivePiP()
+
+        let fresh = RelayAetherPlaybackCoordinator()
+        coordinator = fresh
+        knownDuration = target.media.duration ?? 0
+        usingRemux = false
+        fresh.isUsingRemux = false
+        fresh.lastKnownDuration = knownDuration
+        fresh.videoGravity = currentVideoGravity
+        gestureState.setControlsVisible(showControls)
+        fresh.bindSpeedTracker(speedTracker)
+        bindCoordinatorCallbacks(fresh)
+
+        let saved = tg.savedPosition(chatId: target.chatId, messageId: target.messageId)
+        fresh.resetRecoveryState()
+        startStream(forceRemux: false, startAt: saved, refreshTicket: false, autoPlay: true)
+        startStoryboardLoadingIfNeeded()
+        scheduleAutoHideControls()
+    }
+
+    private func handleOnDisappear() {
+        isViewVisible = false
+        controlsHideTask?.cancel()
+        remuxSeekDebounceTask?.cancel()
+        streamLoadTask?.cancel()
+        storyboardTask?.cancel()
+        downloadTask?.cancel()
+        cancelLongPressBoostIfNeeded()
+        speedTracker.stop()
+        scrubFrameExtractor?.cancelPending()
+        scrubFrameExtractor = nil
+        storyboardProvider.clear()
+        tg.savePlaybackPosition(
+            chatId: target.chatId,
+            messageId: target.messageId,
+            seconds: displayedCurrentTime,
+            duration: effectiveDuration
+        )
+        if let activeCoordinator = coordinator {
+            activeCoordinator.releaseScrubPreviewDecoders()
+            activeCoordinator.isUsingRemux = usingRemux
+            activeCoordinator.remuxBaseOffset = remuxBaseOffset
+            activeCoordinator.lastKnownDuration = effectiveDuration
+            if activeCoordinator.isPiPActive {
+                hostCoordinatorInStoreForPiP(activeCoordinator)
+            } else {
+                activeCoordinator.stop()
+                coordinator = nil
+            }
+        }
+        if let leaseId = orientationLeaseId {
+            RelayOrientationLock.restorePortrait(leaseId: leaseId)
+            orientationLeaseId = nil
         }
     }
 
@@ -564,38 +516,131 @@ struct TgVideoPlayerView: View {
     private func hostCoordinatorInStoreForPiP(_ activeCoordinator: RelayAetherPlaybackCoordinator) {
         let store = tg
         let hostedTarget = target
-        activeCoordinator.detachForPiP(
-            onRestore: { [weak store] in
-                guard let store else { return }
-                if store.activeVideo?.id != hostedTarget.id {
-                    store.activeVideo = hostedTarget
-                }
-            },
-            onStopped: { [weak store, weak activeCoordinator] in
-                guard let store, let activeCoordinator else { return }
-                guard store.activePiPCoordinator === activeCoordinator else { return }
-                if activeCoordinator.isRestoringFromPiP || store.activeVideo?.id == hostedTarget.id {
-                    return
-                }
-                store.savePlaybackPosition(
-                    chatId: hostedTarget.chatId,
-                    messageId: hostedTarget.messageId,
-                    seconds: activeCoordinator.effectiveCurrentSeconds,
-                    duration: activeCoordinator.effectiveDurationSeconds
-                )
-                store.stopHostedPiPPlayer()
+        let onRestoreCallback: @MainActor () -> Void = { [weak store] in
+            guard let store else { return }
+            if store.activeVideo?.id != hostedTarget.id {
+                store.activeVideo = hostedTarget
             }
+        }
+        let onStoppedCallback: @MainActor () -> Void = { [weak store, weak activeCoordinator] in
+            guard let store, let activeCoordinator else { return }
+            guard store.activePiPCoordinator === activeCoordinator else { return }
+            if activeCoordinator.isRestoringFromPiP || store.activeVideo?.id == hostedTarget.id {
+                return
+            }
+            store.savePlaybackPosition(
+                chatId: hostedTarget.chatId,
+                messageId: hostedTarget.messageId,
+                seconds: activeCoordinator.effectiveCurrentSeconds,
+                duration: activeCoordinator.effectiveDurationSeconds
+            )
+            store.stopHostedPiPPlayer()
+        }
+        activeCoordinator.detachForPiP(
+            onRestore: onRestoreCallback,
+            onStopped: onStoppedCallback
         )
         store.hostPiPPlayer(activeCoordinator, target: hostedTarget)
+    }
+
+    // MARK: - Status Overlays
+
+    @ViewBuilder
+    private var centerStatusOverlay: some View {
+        // Rendered above controlsOverlay so errors are never occluded.
+        if let preview = gestureSeekPreview {
+            Text("\(TgFormatters.formatDuration(preview)) / \(TgFormatters.formatDuration(effectiveDuration))")
+                .font(.system(size: 20, weight: .bold, design: .monospaced))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 12)
+                .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.72)))
+                .allowsHitTesting(false)
+        } else if let err = errorMessage {
+            errorOverlay(message: err)
+        } else if isBuffering || isPreparingStream {
+            bufferingOverlay
+        }
+    }
+
+    private func errorOverlay(message: String) -> some View {
+        VStack(spacing: 14) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 32))
+                .foregroundStyle(.yellow)
+            Text(message)
+                .font(.system(size: 14))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 12)
+
+            HStack(spacing: 10) {
+                Button("重试") {
+                    errorMessage = nil
+                    coordinator?.resetRecoveryState()
+                    startStream(
+                        forceRemux: usingRemux,
+                        startAt: displayedCurrentTime,
+                        refreshTicket: true,
+                        autoPlay: true
+                    )
+                }
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
+                .background(Capsule().fill(TgTheme.tint))
+
+                if canSwitchToRemuxFallback {
+                    Button("切换重封装流") {
+                        errorMessage = nil
+                        coordinator?.resetRecoveryState()
+                        startStream(
+                            forceRemux: true,
+                            startAt: displayedCurrentTime,
+                            refreshTicket: true,
+                            autoPlay: true
+                        )
+                    }
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 9)
+                    .background(Capsule().fill(.white.opacity(0.22)))
+                }
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 20)
+        .background(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(.black.opacity(0.78))
+        )
+        .padding(.horizontal, 28)
+    }
+
+    private var bufferingOverlay: some View {
+        VStack(spacing: 8) {
+            ProgressView()
+                .tint(.white)
+                .scaleEffect(1.25)
+            Text(bufferingStatusText)
+                .font(.system(size: 12.5, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(.white.opacity(0.92))
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .background(RoundedRectangle(cornerRadius: 14).fill(.black.opacity(0.62)))
+        .allowsHitTesting(false)
     }
 
     @ViewBuilder
     private var topStatusOverlay: some View {
         VStack {
             if gestureState.isLongPressSpeeding {
-                let rawBoost = gestureState.activeBoostRate ?? RelayVideoGestureStateMachine.boostRate(for: selectedRate)
-                let displayedBoost = min(rawBoost, coordinator?.maxSupportedRate ?? 2.0)
-                RelayLongPressSpeedBadge(rate: displayedBoost)
+                RelayLongPressSpeedBadge(rate: displayedBoostRate)
                     .padding(.top, showControls ? 64 : 18)
                     .transition(.opacity)
             } else if downloadState.isDownloading && !showControls {
@@ -625,262 +670,279 @@ struct TgVideoPlayerView: View {
 
     private var controlsOverlay: some View {
         VStack {
-            // Top bar
-            HStack(spacing: 12) {
-                Button {
-                    closePlayer()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.white)
-                        .frame(width: 38, height: 38)
-                        .background(Circle().fill(.black.opacity(0.52)))
-                }
+            topControlsBar
+            Spacer()
+            if errorMessage == nil {
+                centerTransportButtons
+            }
+            Spacer()
+            bottomScrubAndToolsBar
+        }
+    }
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(target.title.isEmpty ? (target.media.fileName ?? "Telegram 视频") : target.title)
+    private var topControlsBar: some View {
+        HStack(spacing: 12) {
+            Button {
+                closePlayer()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 38, height: 38)
+                    .background(Circle().fill(.black.opacity(0.52)))
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(target.title.isEmpty ? (target.media.fileName ?? "Telegram 视频") : target.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+                Text("\(target.senderName) · \(target.media.videoBadgeText)")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            if AVPictureInPictureController.isPictureInPictureSupported() {
+                Button {
+                    coordinator?.togglePiP()
+                } label: {
+                    Image(systemName: "pip.enter")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(.white)
-                        .lineLimit(1)
-                    Text("\(target.senderName) · \(target.media.videoBadgeText)")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.white.opacity(0.72))
-                        .lineLimit(1)
+                        .frame(width: 36, height: 36)
+                        .background(Circle().fill(.black.opacity(0.52)))
+                }
+                .disabled(coordinator == nil || errorMessage != nil)
+            }
+
+            Button {
+                fillScreen.toggle()
+                coordinator?.videoGravity = currentVideoGravity
+                Haptics.selection()
+            } label: {
+                Image(systemName: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(.black.opacity(0.52)))
+            }
+
+            Button {
+                Haptics.tap()
+                RelayOrientationLock.toggleLandscape()
+            } label: {
+                Image(systemName: "rotate.right")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 36, height: 36)
+                    .background(Circle().fill(.black.opacity(0.52)))
+            }
+            .accessibilityLabel("横竖屏切换")
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 12)
+        .background {
+            Color.black.opacity(0.001)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    scheduleAutoHideControls()
+                }
+        }
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { topBarHeight = proxy.size.height }
+                    .onChange(of: proxy.size.height) { _, newVal in topBarHeight = newVal }
+            }
+        )
+    }
+
+    private var centerTransportButtons: some View {
+        HStack(spacing: 46) {
+            Button {
+                Haptics.selection()
+                seek(to: max(0, displayedCurrentTime - 10))
+            } label: {
+                Image(systemName: "gobackward.10")
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(12)
+            }
+
+            Button {
+                togglePlayPause()
+            } label: {
+                Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 36, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 68, height: 68)
+                    .background(Circle().fill(.black.opacity(0.48)))
+            }
+
+            Button {
+                Haptics.selection()
+                let cap = effectiveDuration > 0 ? effectiveDuration : (displayedCurrentTime + 3600)
+                seek(to: min(cap, displayedCurrentTime + 10))
+            } label: {
+                Image(systemName: "goforward.10")
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(12)
+            }
+        }
+    }
+
+    private var bottomScrubAndToolsBar: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Text(TgFormatters.formatDuration(displayedCurrentTime))
+                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white)
+
+                RelayMediaScrubBar(
+                    currentTime: displayedCurrentTime,
+                    duration: scrubMaxDuration,
+                    bufferedTime: scrubBufferedTime,
+                    tintColor: TgTheme.tint,
+                    videoAsset: nil,
+                    enableFramePreview: true,
+                    storyboardProvider: storyboardProvider,
+                    frameExtractor: scrubFrameExtractor,
+                    onScrubStateChanged: { handleScrubStateChanged($0) },
+                    onScrubPositionChanged: { handleScrubPositionChanged($0) },
+                    onSeekCommitted: { handleSeekCommitted($0) }
+                )
+
+                Text(TgFormatters.formatDuration(effectiveDuration))
+                    .font(.system(size: 12.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.82))
+            }
+
+            HStack {
+                if bufferedAheadDisplaySeconds > 1 {
+                    Text("已超前缓冲 +\(Int(bufferedAheadDisplaySeconds))s")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.68))
+                } else {
+                    Text("长按画面可 2x 倍速 · 左右滑快进")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.55))
                 }
 
                 Spacer()
 
-                if AVPictureInPictureController.isPictureInPictureSupported() {
-                    Button {
-                        coordinator?.togglePiP()
-                    } label: {
-                        Image(systemName: "pip.enter")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
-                            .background(Circle().fill(.black.opacity(0.52)))
-                    }
-                    .disabled(coordinator == nil || errorMessage != nil)
-                }
-
-                Button {
-                    fillScreen.toggle()
-                    coordinator?.videoGravity = fillScreen ? .resizeAspectFill : .resizeAspect
-                    Haptics.selection()
-                } label: {
-                    Image(systemName: fillScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(Circle().fill(.black.opacity(0.52)))
-                }
-
-                Button {
-                    Haptics.tap()
-                    RelayOrientationLock.toggleLandscape()
-                } label: {
-                    Image(systemName: "rotate.right")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 36, height: 36)
-                        .background(Circle().fill(.black.opacity(0.52)))
-                }
-                .accessibilityLabel("横竖屏切换")
+                playbackRateMenu
+                saveToPhotosButton
             }
-            .padding(.horizontal, 18)
-            .padding(.top, 12)
-            .background {
+        }
+        .padding(.horizontal, 18)
+        .padding(.bottom, 18)
+        .background {
+            ZStack {
+                LinearGradient(
+                    colors: [.clear, .black.opacity(0.75)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         scheduleAutoHideControls()
                     }
             }
-            .background(
-                GeometryReader { proxy in
-                    Color.clear
-                        .onAppear { topBarHeight = proxy.size.height }
-                        .onChange(of: proxy.size.height) { _, newVal in topBarHeight = newVal }
-                }
-            )
+        }
+        .background(
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear { bottomControlsHeight = proxy.size.height }
+                    .onChange(of: proxy.size.height) { _, newVal in bottomControlsHeight = newVal }
+            }
+        )
+    }
 
-            Spacer()
-
-            // Center transport buttons (hidden when error overlay is displayed so controls never occlude error actions)
-            if errorMessage == nil {
-                HStack(spacing: 46) {
-                    Button {
-                        Haptics.selection()
-                        seek(to: max(0, displayedCurrentTime - 10))
-                    } label: {
-                        Image(systemName: "gobackward.10")
-                            .font(.system(size: 28, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(12)
-                    }
-
-                    Button {
-                        togglePlayPause()
-                    } label: {
-                        Image(systemName: isPlaying ? "pause.fill" : "play.fill")
-                            .font(.system(size: 36, weight: .bold))
-                            .foregroundStyle(.white)
-                            .frame(width: 68, height: 68)
-                            .background(Circle().fill(.black.opacity(0.48)))
-                    }
-
-                    Button {
-                        Haptics.selection()
-                        let cap = effectiveDuration > 0 ? effectiveDuration : (displayedCurrentTime + 3600)
-                        seek(to: min(cap, displayedCurrentTime + 10))
-                    } label: {
-                        Image(systemName: "goforward.10")
-                            .font(.system(size: 28, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(12)
+    private var playbackRateMenu: some View {
+        Menu {
+            ForEach(Self.supportedPlaybackRates, id: \.self) { rate in
+                Button {
+                    selectedRate = rate
+                    coordinator?.setPreferredRate(rate)
+                    gestureState.updateSelectedRate(rate)
+                    scheduleAutoHideControls()
+                } label: {
+                    HStack {
+                        Text(String(format: "%.2gx", rate))
+                        if selectedRate == rate { Image(systemName: "checkmark") }
                     }
                 }
             }
-
-            Spacer()
-
-            // Bottom scrub bar & tools
-            VStack(spacing: 10) {
-                HStack(spacing: 10) {
-                    Text(TgFormatters.formatDuration(displayedCurrentTime))
-                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.white)
-
-                    RelayMediaScrubBar(
-                        currentTime: displayedCurrentTime,
-                        duration: scrubMaxDuration,
-                        bufferedTime: scrubBufferedTime,
-                        tintColor: TgTheme.tint,
-                        videoAsset: nil,
-                        enableFramePreview: true,
-                        storyboardProvider: storyboardProvider,
-                        frameExtractor: scrubFrameExtractor,
-                        onScrubStateChanged: { active in
-                            if active {
-                                scrubTarget = displayedCurrentTime
-                                isScrubbing = true
-                                controlsHideTask?.cancel()
-                                coordinator?.beginScrub()
-                            } else {
-                                isScrubbing = false
-                                coordinator?.endScrubWithoutSeek()
-                                coordinator?.releaseScrubPreviewDecoders()
-                                scheduleAutoHideControls()
-                            }
-                        },
-                        onScrubPositionChanged: { seconds in
-                            scrubTarget = seconds
-                        },
-                        onSeekCommitted: { committedSeconds in
-                            coordinator?.releaseScrubPreviewDecoders()
-                            seek(to: committedSeconds)
-                        }
-                    )
-
-                    Text(TgFormatters.formatDuration(effectiveDuration))
-                        .font(.system(size: 12.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.82))
-                }
-
-                HStack {
-                    let aheadSeconds = max(bufferedTime - displayedCurrentTime, coordinator?.bufferedAheadSeconds ?? 0)
-                    if aheadSeconds > 1 {
-                        Text("已超前缓冲 +\(Int(aheadSeconds))s")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.white.opacity(0.68))
-                    } else {
-                        Text("长按画面可 2x 倍速 · 左右滑快进")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.white.opacity(0.55))
-                    }
-
-                    Spacer()
-
-                    Menu {
-                        ForEach([Float(0.75), 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
-                            Button {
-                                selectedRate = rate
-                                coordinator?.setPreferredRate(rate)
-                                gestureState.updateSelectedRate(rate)
-                                scheduleAutoHideControls()
-                            } label: {
-                                HStack {
-                                    Text(String(format: "%.2gx", rate))
-                                    if selectedRate == rate { Image(systemName: "checkmark") }
-                                }
-                            }
-                        }
-                    } label: {
-                        Text(String(format: "%.2gx", selectedRate))
-                            .font(.system(size: 13, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Capsule().fill(.white.opacity(0.18)))
-                    }
-
-                    Button {
-                        if downloadState.isDownloading {
-                            downloadTask?.cancel()
-                        } else {
-                            downloadTask = Task { await saveVideoToPhotoLibrary() }
-                        }
-                    } label: {
-                        HStack(spacing: 5) {
-                            if downloadState.isDownloading {
-                                ProgressView().tint(.white).controlSize(.mini)
-                                if let dlSpeed = downloadState.formattedSpeed {
-                                    Text("\(Int(downloadState.progress * 100))% · \(dlSpeed)")
-                                        .monospacedDigit()
-                                } else {
-                                    Text("\(Int(downloadState.progress * 100))%")
-                                        .monospacedDigit()
-                                }
-                            } else {
-                                Image(systemName: "arrow.down.to.line")
-                                Text("存相册")
-                            }
-                        }
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .background(Capsule().fill(.white.opacity(0.18)))
-                    }
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.bottom, 18)
-            .background {
-                ZStack {
-                    LinearGradient(
-                        colors: [.clear, .black.opacity(0.75)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    Color.black.opacity(0.001)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            scheduleAutoHideControls()
-                        }
-                }
-            }
-            .background(
-                GeometryReader { proxy in
-                    Color.clear
-                        .onAppear { bottomControlsHeight = proxy.size.height }
-                        .onChange(of: proxy.size.height) { _, newVal in bottomControlsHeight = newVal }
-                }
-            )
+        } label: {
+            Text(String(format: "%.2gx", selectedRate))
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Capsule().fill(.white.opacity(0.18)))
         }
     }
 
-    // MARK: - Gesture Handlers
+    private var saveToPhotosButton: some View {
+        Button {
+            if downloadState.isDownloading {
+                downloadTask?.cancel()
+            } else {
+                downloadTask = Task { await saveVideoToPhotoLibrary() }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if downloadState.isDownloading {
+                    ProgressView().tint(.white).controlSize(.mini)
+                    if let dlSpeed = downloadState.formattedSpeed {
+                        Text("\(Int(downloadState.progress * 100))% · \(dlSpeed)")
+                            .monospacedDigit()
+                    } else {
+                        Text("\(Int(downloadState.progress * 100))%")
+                            .monospacedDigit()
+                    }
+                } else {
+                    Image(systemName: "arrow.down.to.line")
+                    Text("存相册")
+                }
+            }
+            .font(.system(size: 12.5, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(.white.opacity(0.18)))
+        }
+    }
+
+    // MARK: - Scrub & Gesture Handlers
+
+    private func handleScrubStateChanged(_ active: Bool) {
+        if active {
+            scrubTarget = displayedCurrentTime
+            isScrubbing = true
+            controlsHideTask?.cancel()
+            coordinator?.beginScrub()
+        } else {
+            isScrubbing = false
+            coordinator?.endScrubWithoutSeek()
+            coordinator?.releaseScrubPreviewDecoders()
+            scheduleAutoHideControls()
+        }
+    }
+
+    private func handleScrubPositionChanged(_ seconds: Double) {
+        scrubTarget = seconds
+    }
+
+    private func handleSeekCommitted(_ committedSeconds: Double) {
+        coordinator?.releaseScrubPreviewDecoders()
+        seek(to: committedSeconds)
+    }
 
     private func handleSingleTap() {
         guard !isScrubbing, errorMessage == nil else { return }
@@ -1000,9 +1062,10 @@ struct TgVideoPlayerView: View {
         errorMessage = nil
 
         let clampedStart = max(0, startAt.isFinite ? startAt : 0)
+        let initialStartPosition: Double? = (!forceRemux && clampedStart > 1.5) ? clampedStart : nil
         remuxBaseOffset = forceRemux ? clampedStart : 0
         coordinator.remuxBaseOffset = remuxBaseOffset
-        currentTime = forceRemux ? 0 : (clampedStart > 1.5 ? clampedStart : 0)
+        currentTime = initialStartPosition ?? 0
         bufferedTime = forceRemux ? clampedStart : 0
         speedTracker.reset()
         syncSpeedTrackerState()
@@ -1033,7 +1096,7 @@ struct TgVideoPlayerView: View {
                 isPreparingStream = false
                 let loadedGen = coordinator.load(
                     url: url,
-                    startPosition: forceRemux ? nil : (clampedStart > 1.5 ? clampedStart : nil),
+                    startPosition: initialStartPosition,
                     configuration: loadConfig,
                     playbackRate: rate
                 )
@@ -1088,9 +1151,10 @@ struct TgVideoPlayerView: View {
 
             let clampedResume = max(0, resumeAt.isFinite ? resumeAt : 0)
             let forceRemux = usingRemux
+            let initialStartPosition: Double? = (!forceRemux && clampedResume > 1.5) ? clampedResume : nil
             remuxBaseOffset = forceRemux ? clampedResume : 0
             coordinator.remuxBaseOffset = remuxBaseOffset
-            currentTime = forceRemux ? 0 : (clampedResume > 1.5 ? clampedResume : 0)
+            currentTime = initialStartPosition ?? 0
             bufferedTime = forceRemux ? clampedResume : 0
             speedTracker.reset()
             syncSpeedTrackerState()
@@ -1120,7 +1184,7 @@ struct TgVideoPlayerView: View {
                     isPreparingStream = false
                     let loadedGen = coordinator.load(
                         url: url,
-                        startPosition: forceRemux ? nil : (clampedResume > 1.5 ? clampedResume : nil),
+                        startPosition: initialStartPosition,
                         configuration: loadConfig,
                         playbackRate: rate
                     )
